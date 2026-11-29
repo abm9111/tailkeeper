@@ -97,10 +97,14 @@ var wantExit = map[Code]int{
 
 	SignatureRequired: 3,
 	SignatureInvalid:  3,
+	ApprovalDenied:    3,
 
 	PlanExpired: 4,
 	PlanUsed:    4,
 	PlanInvalid: 4,
+
+	KillSwitch:              6,
+	CredentialClassDisabled: 5,
 
 	Internal:       1,
 	OutputWithheld: 1,

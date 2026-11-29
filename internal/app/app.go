@@ -18,6 +18,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/local"
+	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/privacy"
 	"github.com/abm9111/tailkeeper/internal/registry"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
@@ -407,6 +408,53 @@ func (a *App) Record(fields map[string]any) error {
 		return a.Audit.Append("read", fallback)
 	}
 	return nil
+}
+
+// RecordIntent appends the write-ahead intent line for a plan before any child
+// starts (design §4 step 6, §14). It fails closed: a write proceeds only when the
+// line is in the log, so an error here means no write. The line carries the plan
+// ID and the decision metadata, never an argument (§14: values never appear).
+func (a *App) RecordIntent(p plan.Plan) error {
+	if a.Audit == nil {
+		if a.AuditErr != nil {
+			return a.AuditErr
+		}
+		return tkerr.New(tkerr.AuditUnavailable, "the audit log is not open, so the write is refused", "run `tailkeeper doctor`")
+	}
+	return a.Audit.Append("write_intent", a.writeFields(p))
+}
+
+// RecordResult appends the result line after the plan's steps ran (design §4 step
+// 8, §14). The result can be written by another process than the intent, so it
+// waits longer for the log's lock than a read does.
+func (a *App) RecordResult(p plan.Plan, r plan.Result) error {
+	if a.Audit == nil {
+		if a.AuditErr != nil {
+			return a.AuditErr
+		}
+		return tkerr.New(tkerr.AuditUnavailable, "the audit log is not open, so the result cannot be recorded", "run `tailkeeper doctor`")
+	}
+	a.Audit.SetLockWait(30 * time.Second)
+	f := a.writeFields(p)
+	f["step"], f["status"], f["http_status"] = r.Step, r.Status, r.HTTPStatus
+	return a.Audit.Append("write_result", f)
+}
+
+// writeFields is the closed metadata of a plan's intent and result lines:
+// identifiers, the tier and the decision, never an argument, a summary or a
+// result detail.
+func (a *App) writeFields(p plan.Plan) map[string]any {
+	f := map[string]any{
+		"context": a.Context, "tailnet": a.Tailnet,
+		"plan": p.ID, "digest": p.Digest, "tier": p.EffectiveTier,
+	}
+	if len(p.Steps) > 0 && p.Steps[0].Tool != "" {
+		f["tool"] = p.Steps[0].Tool
+	}
+	if p.Approval != nil {
+		f["approver"], f["assurance"] = p.Approval.Approver, p.Approval.Assurance
+	}
+	return f
 }
 
 // RecordObservation is the required audit record of one source a security collection reads

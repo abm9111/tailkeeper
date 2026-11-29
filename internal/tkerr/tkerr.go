@@ -66,6 +66,11 @@ const (
 	PlanUsed          Code = "plan_used"
 	PlanInvalid       Code = "plan_invalid"
 
+	// Gate errors (design §8, §19).
+	KillSwitch              Code = "kill_switch"
+	ApprovalDenied          Code = "approval_denied"
+	CredentialClassDisabled Code = "credential_class_disabled" //nolint:gosec // G101: an error code, not a credential
+
 	Internal       Code = "internal_error"
 	OutputWithheld Code = "output_withheld"
 )
@@ -134,15 +139,15 @@ func ExitCode(err error) int {
 	switch From(err).Code {
 	case Usage, ValidationFailed, FilterRefused, ToolHidden, TooComplex:
 		return 2
-	case ScopeMissing, CredentialUnavailable, TokenRejected, PrivacyKeyUnavailable:
+	case ScopeMissing, CredentialUnavailable, TokenRejected, PrivacyKeyUnavailable, CredentialClassDisabled:
 		return 5
-	case ConfigMissing, ConfigInvalid, ConfigUnsafe:
+	case ConfigMissing, ConfigInvalid, ConfigUnsafe, KillSwitch:
 		return 6
 	case AuditUnavailable:
 		return 7
 	case FindingsPresent:
 		return 8
-	case SignatureRequired, SignatureInvalid:
+	case SignatureRequired, SignatureInvalid, ApprovalDenied:
 		return 3
 	case PlanExpired, PlanUsed, PlanInvalid:
 		return 4

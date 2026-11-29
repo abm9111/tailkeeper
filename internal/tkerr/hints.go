@@ -47,6 +47,10 @@ var programHints = map[Code]string{
 	SignatureRequired: "Do not retry: present a signature from a key in allowed_signers, in the tailkeeper-plan namespace.",
 	SignatureInvalid:  "Do not retry: the signature is malformed or the security key was not touched; sign the plan again.",
 
+	KillSwitch:              "Do not retry: the owner turned writes off with the DISABLED marker; ask them to remove it.",
+	ApprovalDenied:          "Do not retry: the approval does not meet the plan's tier or its signature requirement; make a new plan and approve it as the message says.",
+	CredentialClassDisabled: "Do not retry: the credential class this tool needs is not configured; report it to the owner.",
+
 	PlanExpired: "Do not retry: the plan is older than its lifetime; make a new plan from the current state.",
 	PlanUsed:    "Do not retry: a plan runs once; make a new plan for another change.",
 	PlanInvalid: "Do not retry: the plan file is missing, malformed or altered; make a new plan.",
