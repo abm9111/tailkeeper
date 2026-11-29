@@ -11,9 +11,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"reflect"
 	"regexp"
 	"sort"
 	"time"
+	"unicode/utf8"
+
+	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
 // Version is the plan format this binary writes and reads.
@@ -95,23 +100,161 @@ var idPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
 // space, numbers in the spelling they were decoded from, and no HTML escaping.
 // v is encoded once with encoding/json, so a struct's tags decide its keys, then
 // decoded with UseNumber and written again, so that every object in it is
-// ordered the same way.
+// ordered the same way. A duplicate object key or text that is not valid UTF-8 is
+// refused with plan_invalid: silently keeping the last value, or replacing a byte
+// with U+FFFD, would make two different plans encode the same way.
 func Canonical(v any) ([]byte, error) {
+	if !validText(reflect.ValueOf(v), 0) {
+		return nil, planInvalid("the value holds text that is not valid UTF-8")
+	}
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
+	if !utf8.Valid(raw) {
+		return nil, planInvalid("the value holds text that is not valid UTF-8")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	var value any
-	if err := dec.Decode(&value); err != nil {
+	value, err := decodeCanonical(dec)
+	if err != nil {
 		return nil, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, planInvalid("more than one JSON value was encoded")
 	}
 	var buf bytes.Buffer
 	if err := writeCanonical(&buf, value); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// decodeCanonical reads one JSON value, refusing a duplicate object key at any
+// depth. encoding/json keeps the last value of a duplicate, which would make a
+// hand-written plan mean something other than it says.
+func decodeCanonical(dec *json.Decoder) (any, error) {
+	token, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	return decodeValue(dec, token)
+}
+
+func decodeValue(dec *json.Decoder, token json.Token) (any, error) {
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		object := map[string]any{}
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return nil, planInvalid("an object key is not a string")
+			}
+			if _, duplicate := object[key]; duplicate {
+				return nil, planInvalid("the object key " + key + " appears twice")
+			}
+			value, err := decodeCanonical(dec)
+			if err != nil {
+				return nil, err
+			}
+			object[key] = value
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim('}') {
+			return nil, planInvalid("an object does not end")
+		}
+		return object, nil
+	case '[':
+		var items []any
+		for dec.More() {
+			item, err := decodeCanonical(dec)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, item)
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim(']') {
+			return nil, planInvalid("an array does not end")
+		}
+		return items, nil
+	}
+	return nil, planInvalid("unexpected JSON delimiter")
+}
+
+// validText reports whether every string and raw JSON value reachable from v is
+// valid UTF-8. encoding/json would otherwise replace a bad byte with U+FFFD, and
+// Canonical would publish a plan nobody wrote. Unexported struct fields are
+// skipped: encoding/json does not encode them either.
+func validText(v reflect.Value, depth int) bool {
+	if !v.IsValid() || depth > 64 {
+		return true
+	}
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		return v.IsNil() || validText(v.Elem(), depth+1)
+	case reflect.String:
+		return !v.CanInterface() || utf8.ValidString(v.String())
+	case reflect.Slice:
+		return validSliceText(v, depth)
+	case reflect.Array:
+		return validElementText(v, depth)
+	case reflect.Map:
+		return validMapText(v, depth)
+	case reflect.Struct:
+		return validStructText(v, depth)
+	}
+	return true
+}
+
+func validSliceText(v reflect.Value, depth int) bool {
+	if v.Type() == reflect.TypeFor[json.RawMessage]() {
+		return utf8.Valid(v.Bytes())
+	}
+	if v.Type().Elem().Kind() == reflect.Uint8 {
+		return true
+	}
+	return validElementText(v, depth)
+}
+
+func validElementText(v reflect.Value, depth int) bool {
+	for i := 0; i < v.Len(); i++ {
+		if !validText(v.Index(i), depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func validMapText(v reflect.Value, depth int) bool {
+	iter := v.MapRange()
+	for iter.Next() {
+		if !validText(iter.Key(), depth+1) || !validText(iter.Value(), depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func validStructText(v reflect.Value, depth int) bool {
+	for i := 0; i < v.NumField(); i++ {
+		if v.Type().Field(i).IsExported() && !validText(v.Field(i), depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func planInvalid(message string) error {
+	return tkerr.New(tkerr.PlanInvalid, "plan: "+message, "make a new plan")
 }
 
 func writeCanonical(buf *bytes.Buffer, v any) error {
@@ -242,10 +385,12 @@ func Seal(p *Plan) error {
 
 // NewID returns the plan ID for a request: the first 12 hexadecimal digits of the
 // SHA-256 of the canonical tuple (tool, arguments, context, requester kind,
-// requester client). The same request gets the same ID whatever order its
-// arguments were written in, so a retried call finds the plan it already made
-// (design §8.5).
-func NewID(tool string, args json.RawMessage, context, requesterKind, requesterClient string) string {
+// requester client, creation time). The same request gets the same ID whatever
+// order its arguments were written in, so a retried call finds the plan it already
+// made (design §8.5). The creation time, at second precision in UTC, is part of the
+// tuple, so a request repeated after its plan expired, ran or failed makes a new
+// plan rather than colliding with the old one.
+func NewID(tool string, args json.RawMessage, context, requesterKind, requesterClient string, created time.Time) string {
 	var decoded any
 	if len(args) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(args))
@@ -256,10 +401,11 @@ func NewID(tool string, args json.RawMessage, context, requesterKind, requesterC
 			decoded = string(args)
 		}
 	}
-	canonical, err := Canonical([]any{tool, decoded, context, requesterKind, requesterClient})
+	stamp := created.UTC().Format(time.RFC3339)
+	canonical, err := Canonical([]any{tool, decoded, context, requesterKind, requesterClient, stamp})
 	if err != nil {
 		// Unreachable for strings and decoded JSON, but an ID must always exist.
-		canonical = []byte(tool + "\x00" + string(args) + "\x00" + context + "\x00" + requesterKind + "\x00" + requesterClient)
+		canonical = []byte(tool + "\x00" + string(args) + "\x00" + context + "\x00" + requesterKind + "\x00" + requesterClient + "\x00" + stamp)
 	}
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])[:12]

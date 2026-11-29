@@ -234,7 +234,7 @@ func tagPlan(ctx context.Context, env *registry.Env, device string, desired, cur
 	now := env.Clock()
 	p := plan.Plan{
 		Version:       plan.Version,
-		ID:            plan.NewID("device_set_tags", args, ctxName, requester.Kind, requester.Client),
+		ID:            plan.NewID("device_set_tags", args, ctxName, requester.Kind, requester.Client, now),
 		Context:       ctxName,
 		TailnetID:     tailnet,
 		Requester:     requester,

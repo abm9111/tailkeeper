@@ -19,10 +19,11 @@ const (
 
 // Sig is what tailkeeper reads from an SSHSIG armour before it decides the
 // assurance a signature earns: the key type, and for a security key the flags
-// byte of the signature.
+// byte and counter of the signature.
 type Sig struct {
 	KeyType  string
 	Flags    byte
+	Counter  uint32
 	HasFlags bool
 }
 
@@ -71,7 +72,9 @@ func ParseSig(armoured []byte) (Sig, error) {
 }
 
 // parseSigBlob reads the wire-format signature: an algorithm, the signature
-// value and, for a security key, one byte of flags after them.
+// value and, for a security key, one byte of flags and a uint32 counter after them
+// (ssh-ed25519-sk.c, PROTOCOL.u2f). Both are read, so a signature that stops after
+// its flags is refused rather than misread.
 func parseSigBlob(keyType string, blob []byte) (Sig, error) {
 	sr := &sigReader{data: blob}
 	if _, err := sr.str(); err != nil {
@@ -85,10 +88,14 @@ func parseSigBlob(keyType string, blob []byte) (Sig, error) {
 		if err != nil {
 			return Sig{}, sigError("the security-key signature has no flags byte")
 		}
-		if sr.remaining() != 0 {
-			return Sig{}, sigError("the signature has bytes after its flags")
+		counter, err := sr.u32()
+		if err != nil {
+			return Sig{}, sigError("the security-key signature has no counter")
 		}
-		return Sig{KeyType: keyType, Flags: flags, HasFlags: true}, nil
+		if sr.remaining() != 0 {
+			return Sig{}, sigError("the signature has bytes after its counter")
+		}
+		return Sig{KeyType: keyType, Flags: flags, Counter: counter, HasFlags: true}, nil
 	}
 	if sr.remaining() != 0 {
 		return Sig{}, sigError("the signature has bytes after its signature value")

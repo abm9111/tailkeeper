@@ -90,15 +90,20 @@ func approvedPlan(t *testing.T, st plan.Store, approved bool, current, desired [
 			Operations: []string{"POST /api/v2/device/" + childDevice + "/tags"},
 		}},
 	}
-	if approved {
-		p.Approval = &plan.Approval{Approver: "signature", Principal: "owner@example.com",
-			Assurance: "session", At: now}
-	}
 	if err := plan.Seal(&p); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Save(p); err != nil {
 		t.Fatal(err)
+	}
+	if approved {
+		p.Approval = &plan.Approval{Approver: "signature", Principal: "owner@example.com",
+			Assurance: "session", At: now}
+		loaded, err := st.Approve(p.ID, *p.Approval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loaded
 	}
 	return p
 }

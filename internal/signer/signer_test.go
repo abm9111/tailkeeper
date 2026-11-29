@@ -216,6 +216,28 @@ func TestSKWithoutPresenceIsRefused(t *testing.T) {
 		t.Fatal("a security-key signature without user presence was accepted")
 	}
 	wantCode(t, err, tkerr.SignatureInvalid)
+	if e := tkerr.From(err); !strings.Contains(e.Message, "user presence") {
+		t.Errorf("error %q does not name the missing user presence", e.Message)
+	}
+}
+
+// A security-key signature carries flags and a uint32 counter after the inner
+// signature (PROTOCOL.u2f); the parser reads both and then requires the end of the
+// signature blob.
+func TestParseSKSignatureReadsFlagsAndCounter(t *testing.T) {
+	info, err := ParseSig(readFixture(t, "sk-presence.sig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.KeyType != "sk-ssh-ed25519@openssh.com" || !info.HasFlags || info.Flags != 0x01 || info.Counter != 7 {
+		t.Errorf("ParseSig = %+v, want sk-ssh-ed25519@openssh.com with flags 0x01 and counter 7", info)
+	}
+}
+
+func TestSKSignatureWithDataAfterTheCounterIsRefused(t *testing.T) {
+	if _, err := ParseSig(readFixture(t, "sk-trailing.sig")); err == nil {
+		t.Fatal("ParseSig accepted bytes after the security-key signature's counter")
+	}
 }
 
 func TestSKWithPresenceIsPresence(t *testing.T) {

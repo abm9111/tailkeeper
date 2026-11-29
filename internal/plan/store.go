@@ -37,6 +37,10 @@ func (s Store) Save(p Plan) error {
 	if !idPattern.MatchString(p.ID) {
 		return invalidID(p.ID)
 	}
+	if p.Approval != nil || len(p.Results) > 0 {
+		return tkerr.New(tkerr.PlanInvalid, "the plan carries an approval or a result, which are written beside it",
+			"save the sealed plan; approve it, or record its result, with the store's own method")
+	}
 	if p.Digest == "" {
 		return tkerr.New(tkerr.PlanInvalid, "the plan has no digest", "seal the plan with plan.Seal before saving it")
 	}
@@ -80,6 +84,15 @@ func (s Store) Load(id string) (Plan, error) {
 	if err := endsAtEOF(dec); err != nil {
 		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the plan file holds more than one JSON value", "make a new plan")
 	}
+	if p.ID != id {
+		return Plan{}, tkerr.New(tkerr.PlanInvalid, "the plan file's ID does not match its name",
+			"make a new plan; the file at "+id+".json names another plan")
+	}
+	if p.Version != Version {
+		return Plan{}, tkerr.New(tkerr.PlanInvalid,
+			fmt.Sprintf("the plan file's version is %d, want %d", p.Version, Version),
+			"make a new plan with this tailkeeper")
+	}
 	canonical, err := Canonical(p)
 	if err != nil {
 		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "make a new plan")
@@ -99,6 +112,86 @@ func (s Store) Load(id string) (Plan, error) {
 	}
 	return p, nil
 }
+
+// SaveResult writes the results a plan's steps produced beside the plan, as
+// canonical JSON in a private file. A result is written after the plan is sealed,
+// so it never enters the plan file or its digest. The file is replaced atomically:
+// a plan can be run once, and a later write may record what happened after a lost
+// answer.
+func (s Store) SaveResult(id string, results []Result) error {
+	if !idPattern.MatchString(id) {
+		return invalidID(id)
+	}
+	data, err := Canonical(results)
+	if err != nil {
+		return tkerr.Wrap(tkerr.PlanInvalid, err, "the results cannot be encoded as canonical JSON", "")
+	}
+	if err := s.prepareDir(); err != nil {
+		return err
+	}
+	return replacePrivate(s.resultPath(id), data)
+}
+
+// LoadResult reads the results saved beside a plan. A file that is not the
+// canonical encoding of a result list is refused rather than guessed at.
+func (s Store) LoadResult(id string) ([]Result, error) {
+	if !idPattern.MatchString(id) {
+		return nil, invalidID(id)
+	}
+	data, err := safefile.ReadPrivate(s.resultPath(id))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, tkerr.New(tkerr.PlanInvalid, "plan "+id+" has no result", "run the plan before reading its result")
+		}
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var results []Result
+	if err := dec.Decode(&results); err != nil {
+		return nil, tkerr.Wrap(tkerr.PlanInvalid, err, "the result file is not a result list", "")
+	}
+	if err := endsAtEOF(dec); err != nil {
+		return nil, tkerr.Wrap(tkerr.PlanInvalid, err, "the result file holds more than one JSON value", "")
+	}
+	canonical, err := Canonical(results)
+	if err != nil {
+		return nil, tkerr.Wrap(tkerr.PlanInvalid, err, "the results cannot be encoded as canonical JSON", "")
+	}
+	if !bytes.Equal(canonical, data) {
+		return nil, tkerr.New(tkerr.PlanInvalid, "the result file is not in canonical form", "")
+	}
+	return results, nil
+}
+
+// SaveSignature writes a plan's signature beside it, replacing any earlier file:
+// the owner may have signed with the wrong key, and a rejected signature must not
+// block a good one. The write is a temporary file renamed in the private plans
+// directory. An existing symbolic link is refused, so a replacement cannot be
+// pointed somewhere else.
+func (s Store) SaveSignature(id string, sig []byte) error {
+	if !idPattern.MatchString(id) {
+		return invalidID(id)
+	}
+	if len(sig) == 0 {
+		return tkerr.New(tkerr.PlanInvalid, "the signature is empty", "sign the plan again")
+	}
+	if err := s.prepareDir(); err != nil {
+		return err
+	}
+	path := s.SignedPath(id)
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil && info.Mode()&os.ModeSymlink != 0:
+		return tkerr.New(tkerr.ConfigUnsafe, "the signature path is a symbolic link: "+path,
+			"remove the link, then sign the plan again")
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return tkerr.Wrap(tkerr.Internal, err, "cannot inspect the signature path", "")
+	}
+	return replacePrivate(path, sig)
+}
+
+func (s Store) resultPath(id string) string { return filepath.Join(s.Dir, id+".result.json") }
 
 // Approve records a plan's approval beside its digest, which does not cover it
 // (design §9.4). The file is replaced atomically in the private plans directory.
