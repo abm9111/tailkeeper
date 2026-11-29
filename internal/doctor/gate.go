@@ -16,6 +16,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/gate"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/registry"
 	"github.com/abm9111/tailkeeper/internal/safefile"
 	"github.com/abm9111/tailkeeper/internal/signer"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
@@ -68,7 +69,7 @@ func gateChecks(ctx context.Context, r *Report, a *app.App) {
 		return
 	}
 	keygenCheck(ctx, r, cfg.SSHKeygen)
-	allowedSignersCheck(r, cfg.AllowedSigners, write)
+	allowedSignersCheck(r, cfg.AllowedSigners, write, cfg)
 	writeClassCheck(r, provider, write)
 	writeScopesCheck(ctx, r, a, provider, write)
 	killSwitchCheck(r, a.Loaded.Dirs.State)
@@ -103,7 +104,7 @@ func keygenCheck(ctx context.Context, r *Report, configured string) {
 // the parser refuses one that does not, so a key listed for plans cannot sign
 // something else by accident (design §8.2). A list with no security key still
 // approves plans, at session assurance instead of presence, and says so.
-func allowedSignersCheck(r *Report, path string, writeConfigured bool) {
+func allowedSignersCheck(r *Report, path string, writeConfigured bool, cfg config.Gate) {
 	if path == "" {
 		s, detail := NA, "not configured; no plan can be approved"
 		if writeConfigured {
@@ -139,11 +140,30 @@ func allowedSignersCheck(r *Report, path string, writeConfigured bool) {
 	}
 	switch hardware {
 	case 0:
-		r.add("allowed_signers", Warn, fmt.Sprintf("%d key(s), none hardware-backed: every approval carries session assurance, not presence", len(signers)),
+		detail := fmt.Sprintf("%d key(s), none hardware-backed: every approval carries session assurance, not presence", len(signers))
+		// The prompt is not the barrier; the key is. With a session minimum, code
+		// running as the owner and able to read the key can sign a plan itself.
+		if tiers := sessionMinimum(cfg); len(tiers) > 0 {
+			detail += fmt.Sprintf("; %s needs only session, so an agent with a shell and access to the signing key can sign a plan as you: use an sk- key with verify-required, or a passphrase key never added to ssh-agent, and raise gate.minAssurance to presence",
+				strings.Join(tiers, " and "))
+		}
+		r.add("allowed_signers", Warn, detail,
 			"add a security key with `ssh-keygen -t ed25519-sk -O verify-required`, then list its public key with namespaces=\""+signer.NamespacePlan+"\"")
 	default:
 		r.add("allowed_signers", OK, fmt.Sprintf("%d key(s), %d hardware-backed; a signature from one earns presence assurance", len(signers), hardware), "")
 	}
+}
+
+// sessionMinimum lists the write tiers whose minimum assurance is session: the
+// default, and the level a software key earns (design §8.3).
+func sessionMinimum(cfg config.Gate) []string {
+	var out []string
+	for _, tier := range []string{string(registry.TierEscalation), string(registry.TierIrreversible)} {
+		if gate.MinAssurance(cfg, tier) == config.AssuranceSession {
+			out = append(out, tier)
+		}
+	}
+	return out
 }
 
 // writeClassCheck reports the selected context's write credential. The provider
@@ -213,7 +233,7 @@ func writeScopesCheck(ctx context.Context, r *Report, a *app.App, p config.Provi
 			"create the write client with "+writeClientScope+" and "+writeClientTag+" only (docs/recipes/write-setup.md)")
 		return
 	}
-	r.add(name, OK, writeClientScope+" and "+writeClientTag+" only", "")
+	r.add(name, OK, writeClientScope+" and "+writeClientTag+" only; the oidc token is unscoped until the exchange endpoint accepts narrower scopes, so this identity must serve no other credential class", "")
 }
 
 func containsString(list []string, want string) bool {

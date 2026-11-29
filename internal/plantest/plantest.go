@@ -53,10 +53,10 @@ func NewKeyIn(t *testing.T, dir string) Key {
 	t.Helper()
 	keygen := Keygen(t)
 	path := filepath.Join(dir, "id_ed25519")
-	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", path).CombinedOutput(); err != nil {
+	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", path).CombinedOutput(); err != nil { //nolint:gosec // G204: the binary is the test's ssh-keygen and the arguments are fixed
 		t.Fatalf("ssh-keygen: %v\n%s", err, out)
 	}
-	pub, err := os.ReadFile(path + ".pub")
+	pub, err := os.ReadFile(path + ".pub") //nolint:gosec // G304: the path is the test's own temporary directory
 	if err != nil {
 		t.Fatal(err)
 	}

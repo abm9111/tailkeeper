@@ -321,3 +321,99 @@ func TestADanglingKillSwitchSymlinkWarns(t *testing.T) {
 		t.Errorf("kill switch = %+v, want a warning that it is on", c)
 	}
 }
+
+// A session minimum with no hardware signer is stated plainly: the prompt is not
+// the barrier, the key is, and code running as the owner can use it.
+func TestASessionMinimumWithNoHardwareKeyWarnsThatAnAgentCouldSign(t *testing.T) {
+	withFakeSSHVersion(t, fakeVersion, nil)
+	g := newGateFixture(t)
+	g.signers(t, gateSoftSigner+"\n")
+	c := checkOf(t, g.run(), "allowed_signers")
+	if c.Status != Warn {
+		t.Fatalf("allowed_signers = %+v, want a warning", c)
+	}
+	for _, want := range []string{"escalation", "session", "agent with a shell", "verify-required", "ssh-agent"} {
+		if !strings.Contains(c.Detail+" "+c.Hint, want) {
+			t.Errorf("allowed_signers = %q / %q, want it to mention %q", c.Detail, c.Hint, want)
+		}
+	}
+	// Raising both tiers to presence removes the sentence about an agent signing.
+	g.a.Loaded.Config.Gate.MinAssurance = map[string]string{"escalation": "presence", "irreversible": "presence"}
+	c = checkOf(t, g.run(), "allowed_signers")
+	if strings.Contains(c.Detail, "agent with a shell") {
+		t.Errorf("a presence minimum still warns that an agent could sign: %q", c.Detail)
+	}
+}
+
+// The oidc row says what design §7.4 says: the exchange endpoint's scope narrowing
+// is unverified, so the token is unscoped until it is.
+func TestTheOIDCWriteRowSaysTheTokenIsUnscoped(t *testing.T) {
+	withFakeSSHVersion(t, fakeVersion, nil)
+	g := newGateFixture(t)
+	c := checkOf(t, g.run(), "write scopes")
+	if c.Status != OK || !strings.Contains(c.Detail, "unscoped") {
+		t.Fatalf("write scopes = %+v, want an ok row naming the unscoped token", c)
+	}
+}
+
+// A log left under $XDG_STATE_HOME by an older release is named, with the setting
+// that keeps it: silently reading a new, empty log would look like a clean chain.
+func TestDoctorWarnsAboutAnOlderLogUnderXDGStateHome(t *testing.T) {
+	withFakeSSHVersion(t, fakeVersion, nil)
+	g := newGateFixture(t)
+	stateHome := t.TempDir()
+	old := filepath.Join(stateHome, "tailkeeper")
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "audit.jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := auditEnv
+	auditEnv = func() (string, func(string) string) {
+		return "linux", func(k string) string {
+			if k == "XDG_STATE_HOME" {
+				return stateHome
+			}
+			return ""
+		}
+	}
+	t.Cleanup(func() { auditEnv = previous })
+	c := checkOf(t, g.run(), "audit log path")
+	if c.Status != Warn || !strings.Contains(c.Hint, "audit.file") || !strings.Contains(c.Detail, "audit.jsonl") {
+		t.Fatalf("audit log path = %+v, want a warning naming the older log and audit.file", c)
+	}
+}
+
+// The older-log check is a Linux check: another platform has no such path, and a
+// log that is the configured one is not "older".
+func TestTheOlderLogCheckAppliesOnlyOnLinuxAndOnlyWhenItDiffers(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "tailkeeper")
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(old, "audit.jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := auditEnv
+	t.Cleanup(func() { auditEnv = previous })
+	for _, goos := range []string{"darwin", "windows", "linux"} {
+		auditEnv = func() (string, func(string) string) {
+			return goos, func(k string) string {
+				if k == "XDG_STATE_HOME" {
+					return dir
+				}
+				return ""
+			}
+		}
+		got, ok := oldAuditPath("/somewhere/else/audit.jsonl")
+		if wantFound := goos == "linux"; ok != wantFound || (ok && got != path) {
+			t.Errorf("on %s: oldAuditPath = %q, %v; want found %v", goos, got, ok, wantFound)
+		}
+		if _, ok := oldAuditPath(path); ok {
+			t.Errorf("on %s: the configured log is reported as an older one", goos)
+		}
+	}
+}

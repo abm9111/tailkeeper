@@ -145,7 +145,7 @@ func TestWithResultsKeepsTheOutcomeInTheError(t *testing.T) {
 	if WithResults(nil, p) != nil {
 		t.Error("WithResults invented an error")
 	}
-	if got := WithResults(base, plan.Plan{ID: p.ID}); got != base {
+	if got := WithResults(base, plan.Plan{ID: p.ID}); got == nil || got.Error() != base.Error() {
 		t.Errorf("WithResults changed an error for a plan with no result: %v", got)
 	}
 }

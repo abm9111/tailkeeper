@@ -82,8 +82,11 @@ type Meta struct {
 	Stage      Stage
 	PlanGate   string // documented plan gating; "" means all plans
 	Credential Credential
-	// Plans says the tool builds a plan and returns a PlanReceipt instead of
-	// performing the write itself (design §4, §8.5).
+	// Plans says the tool belongs to the plan-gated write path: it either builds a
+	// plan and returns a PlanReceipt instead of performing the write itself
+	// (device_set_tags), or runs an approved plan and returns its result (plan_apply).
+	// checkTier requires it of every write tier, so a write tool cannot be registered
+	// outside the gate by forgetting it (design §4, §8.5).
 	Plans bool
 	// CoreOnly keeps a tool out of the reads profile even when its tier would
 	// otherwise be in it: plan control belongs to core and full, so the reads
