@@ -606,7 +606,7 @@ No parameters.
 
 ### `plan_apply`
 
-Run an approved plan after re-checking the gate.
+Run an approved plan after re-checking the gate; returns the plan's status (applied, failed or outcome_unknown) and its results.
 
 - CLI: `tailkeeper plan apply`
 - Tier: escalation; stage: ga

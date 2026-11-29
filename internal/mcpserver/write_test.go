@@ -2,12 +2,17 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/abm9111/tailkeeper/internal/api/apitest"
 	"github.com/abm9111/tailkeeper/internal/app"
 	"github.com/abm9111/tailkeeper/internal/config"
+	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/registry"
 )
 
@@ -140,5 +145,105 @@ func TestWriteToolAnnotationsFollowTier(t *testing.T) {
 		if got := d.Meta["anthropic/requiresUserInteraction"] == true; got != c.requiresInteract {
 			t.Errorf("%s requiresUserInteraction = %v, want %v", c.name, got, c.requiresInteract)
 		}
+	}
+}
+
+// Write tools are hidden when the SELECTED context has no write credential, even
+// if another configured context has one: the server advertises what this session
+// could actually run.
+func TestWriteToolHiddenWhenSelectedContextHasNoWriteCredential(t *testing.T) {
+	a := newApp(t, nil)
+	a.Context = "test"
+	a.Loaded = &config.Loaded{Config: config.Config{Contexts: map[string]config.Context{
+		"test":  {TailnetID: apitest.Tailnet, Credentials: config.Credentials{Read: config.Provider{Provider: "env"}}},
+		"other": {TailnetID: apitest.Tailnet, Credentials: config.Credentials{Write: &config.Provider{Provider: "exec", Command: []string{"/bin/true"}}}},
+	}}}
+	addWriteProbe(t, a)
+	cs := connect(t, a, Options{Profile: "full"})
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == "zz_write_probe" {
+			t.Fatal("a write tool is advertised although the selected context has no write credential")
+		}
+	}
+	// Plan control is not a read: it stays out of the reads profile even though
+	// plan_status needs no credential, and core advertises it.
+	reads := connect(t, a, Options{Profile: "reads"})
+	res, err = reads.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == "plan_status" || tool.Name == "plan_apply" {
+			t.Fatalf("plan control %s is advertised in the reads profile", tool.Name)
+		}
+	}
+	core := connect(t, a, Options{Profile: "core"})
+	res, err = core.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tool := range res.Tools {
+		found = found || tool.Name == "plan_status"
+	}
+	if !found {
+		t.Fatal("plan_status is not advertised in the core profile")
+	}
+}
+
+// plan_apply never approves itself: a signature file that does not verify is
+// refused before the gate or the executor is reached.
+func TestMCPApplyPlanRefusesAnInvalidSignature(t *testing.T) {
+	plansDir := filepath.Join(t.TempDir(), "plans")
+	if err := os.Mkdir(plansDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(t.TempDir(), "allowed_signers")
+	line := `owner@example.com namespaces="tailkeeper-plan" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f` + "\n"
+	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	p := plan.Plan{
+		Version: plan.Version, ID: "0123456789ab", Context: "test", TailnetID: apitest.Tailnet,
+		Requester: plan.Requester{Kind: "cli", Client: "tailkeeper"},
+		Created:   now, Expires: now.Add(time.Hour), EffectiveTier: "escalation", Flags: []string{},
+		Steps: []plan.Step{{
+			Tool: "device_set_tags", Effects: []string{"access_grant"}, Tier: "escalation", Credential: "write",
+			Scopes: []string{"devices:core"}, Args: json.RawMessage(`{"device":"nAAAA11CNTRL","tags":["tag:b"]}`),
+			Precondition: plan.Precondition{Kind: "projection", Value: "sha256:00"},
+			PreImage:     json.RawMessage(`["tag:a"]`), Undo: "restore_pre_image", Summary: "Set tags",
+			Operations: []string{"POST /api/v2/device/nAAAA11CNTRL/tags"},
+		}},
+	}
+	// The plan file carries an approval. It is not the authority: only the signature
+	// beside the file is, and that signature does not verify.
+	p.Approval = &plan.Approval{Approver: "signature", Principal: "owner@example.com",
+		Assurance: "presence", At: now}
+	if err := plan.Seal(&p); err != nil {
+		t.Fatal(err)
+	}
+	data, err := plan.Canonical(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plansDir, p.ID+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := plan.Store{Dir: plansDir}
+	if err := st.SaveSignature(p.ID, []byte("not a signature\n")); err != nil {
+		t.Fatal(err)
+	}
+	a := writeEnabledApp(t)
+	a.Loaded.Config.Gate = config.Gate{PlansDir: plansDir, AllowedSigners: allowed}
+	a.Env.ApplyPlan = a.ApplyPlan
+	cs := connect(t, a, Options{Profile: "full"})
+	res := callTool(t, cs, "plan_apply", map[string]any{"planId": p.ID})
+	if !res.IsError || !strings.Contains(strings.ToLower(text(res, 0)), "signature") {
+		t.Fatalf("plan_apply with an invalid signature = %v, want a signature refusal", text(res, 0))
 	}
 }

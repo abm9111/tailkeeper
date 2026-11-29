@@ -1,12 +1,15 @@
 package executor_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/gate"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/signer"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
@@ -31,6 +35,24 @@ func testStore(t *testing.T) plan.Store {
 
 func testConfig(t *testing.T) *config.Loaded {
 	t.Helper()
+	const keygen = "/usr/bin/ssh-keygen"
+	if _, err := os.Stat(keygen); err != nil {
+		t.Skip("/usr/bin/ssh-keygen is not installed")
+	}
+	state := t.TempDir()
+	key := filepath.Join(state, "test-key")
+	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+	pub, err := os.ReadFile(key + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(state, "allowed_signers")
+	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
+	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return &config.Loaded{
 		Config: config.Config{
 			Contexts: map[string]config.Context{"p": {
@@ -40,8 +62,29 @@ func testConfig(t *testing.T) *config.Loaded {
 					Write: &config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}},
 				},
 			}},
+			Gate: config.Gate{AllowedSigners: allowed, SSHKeygen: keygen},
 		},
-		Dirs: config.Dirs{State: t.TempDir()},
+		Dirs: config.Dirs{State: state},
+	}
+}
+
+// signPlan signs the sealed plan file bytes with the key testConfig made.
+func signPlan(t *testing.T, cfg *config.Loaded, st plan.Store, id string) {
+	t.Helper()
+	p, err := st.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := executor.SealedBytes(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := signer.Keygen{Path: cfg.Config.Gate.SSHKeygen}.Sign(context.Background(), filepath.Join(cfg.Dirs.State, "test-key"), data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSignature(id, sig); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -65,9 +108,10 @@ func projection(tags []string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// approvedPlan saves a one-step device_set_tags plan. approved adds the
-// signature approval; without it the plan is pending.
-func approvedPlan(t *testing.T, st plan.Store, approved bool, current, desired []string) plan.Plan {
+// approvedPlan saves a one-step device_set_tags plan. approved signs the plan file
+// bytes with cfg's key and writes the intent marker, so the parent and the child
+// can verify and run it; without it the plan is unsigned.
+func approvedPlan(t *testing.T, cfg *config.Loaded, st plan.Store, approved bool, current, desired []string) plan.Plan {
 	t.Helper()
 	args, err := json.Marshal(map[string]any{"device": childDevice, "tags": desired})
 	if err != nil {
@@ -97,13 +141,10 @@ func approvedPlan(t *testing.T, st plan.Store, approved bool, current, desired [
 		t.Fatal(err)
 	}
 	if approved {
-		p.Approval = &plan.Approval{Approver: "signature", Principal: "owner@example.com",
-			Assurance: "session", At: now}
-		loaded, err := st.Approve(p.ID, *p.Approval)
-		if err != nil {
+		signPlan(t, cfg, st, p.ID)
+		if err := st.MarkIntent(p.ID); err != nil {
 			t.Fatal(err)
 		}
-		return loaded
 	}
 	return p
 }
@@ -139,13 +180,13 @@ func newStub(t *testing.T) *stubApp {
 
 func TestApplyRefusesUnsignedPlan(t *testing.T) {
 	st := testStore(t)
-	approvedPlan(t, st, false, []string{"tag:a"}, []string{"tag:b"})
+	approvedPlan(t, nil, st, false, []string{"tag:a"}, []string{"tag:b"})
 	spawned := 0
 	a := newStub(t)
 	_, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab",
-		func(context.Context, []string, string, []string) ([]byte, error) {
+		func(context.Context, []string, string, []string) ([]byte, []byte, error) {
 			spawned++
-			return nil, nil
+			return nil, nil, nil
 		})
 	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.SignatureRequired {
 		t.Fatalf("err = %v, want signature_required", err)
@@ -163,14 +204,14 @@ func TestChildRechecksTheGate(t *testing.T) {
 	f.SetDevice(childDevice, []string{"tag:a"})
 	cfg := testConfig(t)
 	st := testStore(t)
-	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
 	a := newStub(t)
-	a.state = cfg.Dirs.State
-	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, error) {
+	a.state, a.gate = cfg.Dirs.State, cfg.Config.Gate
+	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, []byte, error) {
 		if err := writeFile(gate.KillSwitchPath(cfg.Dirs.State)); err != nil {
 			t.Fatal(err)
 		}
-		return childOutput(ctx, cfg, st, "0123456789ab", f), nil
+		return childOutput(ctx, cfg, st, "0123456789ab", f), nil, nil
 	}
 	p, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab", spawn)
 	if err != nil {
@@ -194,7 +235,7 @@ func TestDriftAbortsWithPreconditionFailed(t *testing.T) {
 	f.SetDevice(childDevice, []string{"tag:a"})
 	cfg := testConfig(t)
 	st := testStore(t)
-	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
 	f.SetDevice(childDevice, []string{"tag:other"})
 	r := executor.RunChildWith(context.Background(), cfg, st, "0123456789ab", writeEnv, options(f))
 	if r.Status != "failed" || r.Detail != string(tkerr.PreconditionFailed) {
@@ -211,7 +252,7 @@ func TestChildSendsOnlyThePlansOperation(t *testing.T) {
 	f.SetDevice(childDevice, []string{"tag:a"})
 	cfg := testConfig(t)
 	st := testStore(t)
-	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
 	r := executor.RunChildWith(context.Background(), cfg, st, "0123456789ab", writeEnv, options(f))
 	if r.Status != "applied" {
 		t.Fatalf("result = %+v, want applied", r)
@@ -244,7 +285,7 @@ func TestOutcomeUnknownReReadsOnce(t *testing.T) {
 	f.JSON("POST", api.Path("device/%s/tags", childDevice), 503, `{"message":"temporarily unavailable"}`)
 	cfg := testConfig(t)
 	st := testStore(t)
-	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
 	r := executor.RunChildWith(context.Background(), cfg, st, "0123456789ab", writeEnv, options(f))
 	if r.Status != "outcome_unknown" {
 		t.Fatalf("result = %+v, want outcome_unknown", r)
@@ -269,14 +310,22 @@ func TestSecondApplyIsPlanUsed(t *testing.T) {
 	f.SetDevice(childDevice, []string{"tag:a"})
 	cfg := testConfig(t)
 	st := testStore(t)
-	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
 	a := newStub(t)
-	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, error) {
-		return childOutput(ctx, cfg, st, "0123456789ab", f), nil
+	a.state, a.gate = cfg.Dirs.State, cfg.Config.Gate
+	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, []byte, error) {
+		return childOutput(ctx, cfg, st, "0123456789ab", f), nil, nil
 	}
 	p, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab", spawn)
 	if err != nil || len(p.Results) != 1 || p.Results[0].Status != "applied" {
 		t.Fatalf("ApplyWith = %+v, %v", p, err)
+	}
+	if a.results != 1 {
+		t.Errorf("RecordResult calls = %d, want 1", a.results)
+	}
+	saved, err := st.LoadResult("0123456789ab")
+	if err != nil || len(saved) != 1 || saved[0].Status != "applied" {
+		t.Errorf("persisted result = %+v, %v, want one applied result", saved, err)
 	}
 	_, err = executor.ApplyWith(context.Background(), a, st, "0123456789ab", spawn)
 	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.PlanUsed {
@@ -295,7 +344,7 @@ func TestChildOutputHasNoSecret(t *testing.T) {
 	f.SetDevice(childDevice, []string{"tag:a"})
 	cfg := testConfig(t)
 	st := testStore(t)
-	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
 	b := childOutput(context.Background(), cfg, st, "0123456789ab", f)
 	s := strings.ToLower(string(b))
 	for _, canary := range []string{strings.ToLower(apitest.ClientSecret), "secret", "bearer", "token", "tskey-"} {
@@ -310,15 +359,17 @@ func TestIntentFailureMeansNoWrite(t *testing.T) {
 	f := apitest.New(t)
 	f.Scope = "devices:core"
 	f.SetDevice(childDevice, []string{"tag:a"})
+	cfg := testConfig(t)
 	st := testStore(t)
-	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
 	a := newStub(t)
+	a.state, a.gate = cfg.Dirs.State, cfg.Config.Gate
 	a.intentErr = errors.New("the audit log is full")
 	spawned := 0
 	_, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab",
-		func(context.Context, []string, string, []string) ([]byte, error) {
+		func(context.Context, []string, string, []string) ([]byte, []byte, error) {
 			spawned++
-			return nil, nil
+			return nil, nil, nil
 		})
 	if err == nil {
 		t.Fatal("ApplyWith = nil error, want the audit failure")
@@ -326,7 +377,140 @@ func TestIntentFailureMeansNoWrite(t *testing.T) {
 	if spawned != 0 {
 		t.Errorf("spawned %d children, want 0", spawned)
 	}
+	if st.Used("0123456789ab") {
+		t.Error("a failed intent left the plan used")
+	}
 	if len(f.Writes()) != 0 {
 		t.Errorf("%d writes, want 0", len(f.Writes()))
+	}
+}
+
+// A 2xx whose read-back does not hold the plan's tags is outcome_unknown: the
+// write may have landed somewhere else or been undone, and the result must not
+// claim it failed.
+func TestReadBackMismatchIsOutcomeUnknown(t *testing.T) {
+	f := apitest.New(t)
+	f.Scope = "devices:core"
+	f.SetDevice(childDevice, []string{"tag:a"})
+	f.JSON("POST", api.Path("device/%s/tags", childDevice), http.StatusOK, `{}`)
+	cfg := testConfig(t)
+	st := testStore(t)
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	r := executor.RunChildWith(context.Background(), cfg, st, "0123456789ab", writeEnv, options(f))
+	if r.Status != "outcome_unknown" || !strings.Contains(r.Detail, "read-back") {
+		t.Fatalf("result = %+v, want outcome_unknown naming the read-back", r)
+	}
+}
+
+// The child runs only a plan whose parent recorded the intent. A direct caller
+// that made a plan file cannot make the child write it.
+func TestChildRefusesWithoutIntent(t *testing.T) {
+	f := apitest.New(t)
+	f.Scope = "devices:core"
+	f.SetDevice(childDevice, []string{"tag:a"})
+	cfg := testConfig(t)
+	st := testStore(t)
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	if err := os.Remove(filepath.Join(st.Dir, "0123456789ab.intent")); err != nil {
+		t.Fatal(err)
+	}
+	r := executor.RunChildWith(context.Background(), cfg, st, "0123456789ab", writeEnv, options(f))
+	if r.Status != "failed" || r.Detail != string(tkerr.PlanInvalid) {
+		t.Fatalf("result = %+v, want failed plan_invalid", r)
+	}
+	if len(f.Writes()) != 0 {
+		t.Errorf("%d writes, want 0", len(f.Writes()))
+	}
+}
+
+// The run marker is taken once: a second child is refused with plan_used before
+// it sends anything.
+func TestSecondChildRunIsPlanUsed(t *testing.T) {
+	f := apitest.New(t)
+	f.Scope = "devices:core"
+	f.SetDevice(childDevice, []string{"tag:a"})
+	cfg := testConfig(t)
+	st := testStore(t)
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	first := executor.RunChildWith(context.Background(), cfg, st, "0123456789ab", writeEnv, options(f))
+	if first.Status != "applied" {
+		t.Fatalf("first run = %+v, want applied", first)
+	}
+	second := executor.RunChildWith(context.Background(), cfg, st, "0123456789ab", writeEnv, options(f))
+	if second.Status != "failed" || second.Detail != string(tkerr.PlanUsed) {
+		t.Fatalf("second run = %+v, want failed plan_used", second)
+	}
+	if len(f.Writes()) != 1 {
+		t.Errorf("%d writes, want 1", len(f.Writes()))
+	}
+}
+
+// A child that wrote no result line leaves outcome_unknown, and its standard error,
+// capped and sanitized, is persisted with it.
+func TestChildStderrIsCappedSanitizedAndPersisted(t *testing.T) {
+	cfg := testConfig(t)
+	st := testStore(t)
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	a := newStub(t)
+	a.state, a.gate = cfg.Dirs.State, cfg.Config.Gate
+	stderr := append([]byte("\x1b[31m"), bytes.Repeat([]byte("x"), 5000)...)
+	spawn := func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+		return []byte("not a result\n"), stderr, nil
+	}
+	p, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab", spawn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Results) != 1 || p.Results[0].Status != "outcome_unknown" {
+		t.Fatalf("results = %+v, want one outcome_unknown", p.Results)
+	}
+	if strings.Contains(p.Results[0].Detail, "\x1b") {
+		t.Errorf("detail holds a raw escape: %q", p.Results[0].Detail)
+	}
+	if len(p.Results[0].Detail) > 4*1024+200 {
+		t.Errorf("detail is %d bytes, want it capped near 4 KiB", len(p.Results[0].Detail))
+	}
+	saved, err := st.LoadResult("0123456789ab")
+	if err != nil || len(saved) != 1 || saved[0].Detail != p.Results[0].Detail {
+		t.Errorf("persisted result = %+v, %v, want the same detail", saved, err)
+	}
+}
+
+// A plan for a context this process did not select is refused before verification
+// or the gate: the change would land somewhere else.
+func TestApplyRefusesAPlanForAnotherContext(t *testing.T) {
+	cfg := testConfig(t)
+	st := testStore(t)
+	p := approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	other := p
+	other.ID = "0123456789ac"
+	other.Context = "other"
+	if err := plan.Seal(&other); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(other); err != nil {
+		t.Fatal(err)
+	}
+	_, err := executor.ApplyWith(context.Background(), newStub(t), st, other.ID, nil)
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.ConfigInvalid {
+		t.Fatalf("ApplyWith = %v, want config_invalid", err)
+	}
+}
+
+// A failed verification yields no approval at all: the gate must never see a
+// half-built one and accept it.
+func TestVerifySignatureErrorNeverYieldsAnApproval(t *testing.T) {
+	cfg := testConfig(t)
+	st := testStore(t)
+	p := approvedPlan(t, cfg, st, false, []string{"tag:a"}, []string{"tag:b"})
+	if err := st.SaveSignature(p.ID, []byte("not a signature\n")); err != nil {
+		t.Fatal(err)
+	}
+	approval, err := executor.VerifySignature(context.Background(), st, cfg.Config.Gate, p, time.Now())
+	if err == nil {
+		t.Fatal("VerifySignature accepted a malformed signature")
+	}
+	if approval != (plan.Approval{}) {
+		t.Errorf("approval = %+v, want the zero value", approval)
 	}
 }

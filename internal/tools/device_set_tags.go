@@ -100,10 +100,21 @@ func readDeviceForPlan(ctx context.Context, env *registry.Env, id string) (devic
 	return d, nil
 }
 
-// userOwned reports whether the device still belongs to a person. Tagging it
-// drops that identity, which is an irreversible change (design §5.2).
+// userOwned reports whether the device still belongs to a person. A device with no
+// user is still not owned by the tag set, and tagging it may drop the identity it
+// had, so it is treated as user-owned: an irreversible change (design §5.2).
 func userOwned(d deviceForPlan) bool {
-	return d.User != "" && d.User != "tagged-devices"
+	return d.User != "tagged-devices"
+}
+
+// writeConfigured reports whether the named context has a write credential. A plan
+// whose context has none could never run, so the planner refuses to make one.
+func writeConfigured(env *registry.Env, contextName string) bool {
+	if env == nil || env.Config == nil {
+		return false
+	}
+	cctx, ok := env.Config.Config.Contexts[contextName]
+	return ok && cctx.Credentials.Write != nil
 }
 
 // planStore is the plans directory of the loaded configuration.
@@ -144,6 +155,15 @@ func planContext(env *registry.Env) (string, error) {
 }
 
 func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput) (registry.PlanReceipt, error) {
+	ctxName, err := planContext(env)
+	if err != nil {
+		return registry.PlanReceipt{}, err
+	}
+	if !writeConfigured(env, ctxName) {
+		return registry.PlanReceipt{}, tkerr.New(tkerr.CredentialClassDisabled,
+			"the selected context has no write credential, so it cannot build a plan that will run",
+			"configure the context's write provider as exec or oidc")
+	}
 	desired, err := normalizeTags(in.Tags)
 	if err != nil {
 		return registry.PlanReceipt{}, err
@@ -309,14 +329,16 @@ func planTools() []registry.Tool {
 			Tier:       registry.TierLocal,
 			Stage:      registry.StageGA,
 			Credential: registry.CredNone,
+			CoreOnly:   true,
 		}, planStatus),
 		registry.Define(registry.Meta{
 			Name: "plan_apply", Area: "plan", Verb: "apply",
-			Summary:    "Run an approved plan after re-checking the gate.",
+			Summary:    "Run an approved plan after re-checking the gate; returns the plan's status (applied, failed or outcome_unknown) and its results.",
 			Tier:       registry.TierEscalation,
 			Stage:      registry.StageGA,
 			Credential: registry.CredWrite,
 			Plans:      true,
+			CoreOnly:   true,
 			Scopes:     []string{"devices:core"},
 			Operations: []string{"POST /device/{deviceId}/tags"},
 		}, planApply),
@@ -359,7 +381,7 @@ type PlanStatusInput struct {
 // arguments.
 type PlanStatusOutput struct {
 	PlanID        string   `json:"planId"`
-	Status        string   `json:"status" jsonschema:"pending, approved, applied, failed, expired or used"`
+	Status        string   `json:"status" jsonschema:"pending, applied, failed, outcome_unknown, expired or used"`
 	EffectiveTier string   `json:"effectiveTier,omitempty"`
 	Summary       string   `json:"summary,omitempty" tk:"untrusted"`
 	Digest        string   `json:"digest,omitempty"`
@@ -373,6 +395,16 @@ func planStatus(_ context.Context, env *registry.Env, in PlanStatusInput) (PlanS
 		return PlanStatusOutput{}, err
 	}
 	out := PlanStatusOutput{PlanID: in.PlanID}
+	if results, err := st.LoadResult(in.PlanID); err == nil {
+		if len(results) > 0 {
+			out.Status = results[len(results)-1].Status
+		}
+	} else if e, ok := tkerr.As(err); !ok || e.Code != tkerr.PlanInvalid {
+		return PlanStatusOutput{}, err
+	}
+	if out.Status != "" {
+		return out, nil
+	}
 	if st.Used(in.PlanID) {
 		out.Status = "used"
 		return out, nil
@@ -390,19 +422,7 @@ func planStatus(_ context.Context, env *registry.Env, in PlanStatusInput) (PlanS
 	if len(p.Steps) > 0 {
 		out.Summary = p.Steps[0].Summary
 	}
-	switch {
-	case len(p.Results) > 0:
-		switch p.Results[len(p.Results)-1].Status {
-		case "applied":
-			out.Status = "applied"
-		default:
-			out.Status = "failed"
-		}
-	case p.Approval != nil:
-		out.Status = "approved"
-	default:
-		out.Status = "pending"
-		out.ApproveVia = []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID}
-	}
+	out.Status = "pending"
+	out.ApproveVia = []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID}
 	return out, nil
 }

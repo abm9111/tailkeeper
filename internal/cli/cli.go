@@ -72,6 +72,10 @@ type Runner struct {
 	Ask func(prompt string) (string, error)
 	// Spawn runs a plan's child; nil runs it as a real process.
 	Spawn executor.Spawner
+	// API is the child's API options. It is empty in a release binary; only a
+	// binary built with -tags testapi names another host, for the executor's
+	// end-to-end test.
+	API api.Options
 }
 
 func (r *Runner) buildTool(ctx context.Context, name string, credential registry.Credential) (*app.App, error) {

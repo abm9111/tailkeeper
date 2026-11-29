@@ -164,6 +164,63 @@ func (s Store) LoadResult(id string) ([]Result, error) {
 	return results, nil
 }
 
+// MarkIntent writes the marker that says the parent recorded a write-ahead intent
+// for this plan. It is idempotent: a second attempt to start a plan that never ran
+// may record its intent again. The child refuses to run without it.
+func (s Store) MarkIntent(id string) error {
+	if !idPattern.MatchString(id) {
+		return invalidID(id)
+	}
+	if err := s.prepareDir(); err != nil {
+		return err
+	}
+	marker := filepath.Join(s.Dir, id+".intent")
+	err := safefile.WritePrivate(marker, []byte("intent\n"), nil)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Lstat(marker); statErr == nil {
+		return nil
+	}
+	return err
+}
+
+// Intent reports whether the parent recorded the plan's intent marker.
+func (s Store) Intent(id string) bool {
+	if !idPattern.MatchString(id) {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(s.Dir, id+".intent"))
+	return err == nil
+}
+
+// ClaimRun takes the plan's run marker with O_EXCL, so exactly one child sends the
+// plan's requests. A second child is refused with plan_used.
+func (s Store) ClaimRun(id string) error {
+	if !idPattern.MatchString(id) {
+		return invalidID(id)
+	}
+	if err := s.prepareDir(); err != nil {
+		return err
+	}
+	path := filepath.Join(s.Dir, id+".ran")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return used(id)
+		}
+		return tkerr.Wrap(tkerr.Internal, err, "cannot take the plan's run marker", "")
+	}
+	if _, err := f.Write([]byte("ran\n")); err != nil {
+		_ = f.Close()
+		return tkerr.Wrap(tkerr.Internal, err, "cannot write the plan's run marker", "")
+	}
+	if err := f.Close(); err != nil {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot close the plan's run marker", "")
+	}
+	return nil
+}
+
 // SaveSignature writes a plan's signature beside it, replacing any earlier file:
 // the owner may have signed with the wrong key, and a rejected signature must not
 // block a good one. The write is a temporary file renamed in the private plans
@@ -192,32 +249,6 @@ func (s Store) SaveSignature(id string, sig []byte) error {
 }
 
 func (s Store) resultPath(id string) string { return filepath.Join(s.Dir, id+".result.json") }
-
-// Approve records a plan's approval beside its digest, which does not cover it
-// (design §9.4). The file is replaced atomically in the private plans directory.
-// A plan that already has an approval is not approved twice.
-func (s Store) Approve(id string, a Approval) (Plan, error) {
-	p, err := s.Load(id)
-	if err != nil {
-		return Plan{}, err
-	}
-	if p.Approval != nil {
-		return Plan{}, tkerr.New(tkerr.ApprovalDenied, "plan "+id+" already has an approval",
-			"make a new plan for another change")
-	}
-	p.Approval = &a
-	data, err := Canonical(p)
-	if err != nil {
-		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the approved plan cannot be encoded as canonical JSON", "make a new plan")
-	}
-	if err := s.prepareDir(); err != nil {
-		return Plan{}, err
-	}
-	if err := replacePrivate(s.path(id), data); err != nil {
-		return Plan{}, err
-	}
-	return p, nil
-}
 
 // replacePrivate writes data over path in one step where the platform allows it,
 // keeping the file private. It is used only for a file this package made.

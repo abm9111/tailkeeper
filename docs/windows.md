@@ -86,6 +86,7 @@ One subtest skips outside CI only, so it is in neither list: the `symlink` case 
 - `TestLiveDocumentMatchesThePin` (`internal/api/openapi`): compares with a copy of Tailscale's live OpenAPI document; skipped on every platform unless `TAILKEEPER_OPENAPI_LIVE` names one.
 - `TestUnsafeConfigurationRefusesEverything` (`internal/app`): Windows has no strict mode (`docs/design.md` §4).
 - `TestOpenTightensExistingModes` (`internal/audit`): Windows reports no POSIX modes: `os.Chmod` only sets the read-only attribute there.
+- `TestExecSpawnerKeepsTheWrapperAndMarksTheChild` (`internal/executor`): starts a POSIX shell script to show the child's environment and argv.
 - `TestAuditRotate` (`internal/cli`): `audit rotate` needs the file lock, which Windows does not have yet.
 - `TestAuditVerifyWarnsAboutAMissingArchive` (`internal/cli`): `audit rotate` needs the file lock, which Windows does not have yet.
 - `TestAuditVerifyEscapesTheNamesItPrints` (`internal/cli`): Windows refuses a control character in a directory name, which the test creates.

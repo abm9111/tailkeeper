@@ -124,12 +124,12 @@ func TestTheWholeCeremonyAgainstTheFake(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
-	r.Spawn = func(ctx context.Context, _ []string, _ string, args []string) ([]byte, error) {
+	r.Spawn = func(ctx context.Context, _ []string, _ string, args []string) ([]byte, []byte, error) {
 		id := args[len(args)-1]
 		res := executor.RunChildWith(ctx, loaded, st, id, writeCfg,
 			api.Options{BaseURL: f.URL(), Sleep: func(context.Context, time.Duration) error { return nil }})
 		b, err := json.Marshal(res)
-		return append(b, '\n'), err
+		return append(b, '\n'), nil, err
 	}
 	if code := r.Run(context.Background(), []string{"--json", "plan", "apply", planID}); code != 0 {
 		t.Fatalf("apply exit %d: %s", code, errOut)

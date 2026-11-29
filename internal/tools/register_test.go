@@ -54,8 +54,8 @@ func TestReadsProfileHidesAlphaUnlessEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(without) != 47 || len(with) != 49 {
-		t.Fatalf("reads profile: %d tools without alpha, %d with; want 47 and 49", len(without), len(with))
+	if len(without) != 46 || len(with) != 48 {
+		t.Fatalf("reads profile: %d tools without alpha, %d with; want 46 and 48", len(without), len(with))
 	}
 	for _, tool := range without {
 		if tool.Meta.Stage == registry.StageAlpha {
@@ -111,7 +111,7 @@ func TestM072RegistrySnapshotUnchangedForReads(t *testing.T) {
 		"local_serve_status": "local", "local_status": "local", "local_syspolicy": "local",
 		"local_version": "local", "local_whoami": "local", "local_whois": "local",
 		"log_streaming_get": "read", "network_flow_logs": "read", "oauth_app_get": "read",
-		"oauth_apps_list": "read", "plan_status": "local", "posture_integration_get": "read", "posture_integrations_list": "read",
+		"oauth_apps_list": "read", "posture_integration_get": "read", "posture_integrations_list": "read",
 		"security_scan": "read", "service_get": "read", "services_list": "read", "settings_get": "read",
 		"tailkeeper_info": "offline", "user_get": "read", "user_invite_get": "read",
 		"user_invites_list": "read", "users_list": "read", "webhook_get": "read", "webhooks_list": "read",

@@ -34,8 +34,17 @@ func planEnv(t *testing.T, user string, tags []string) (*apitest.Fake, *registry
 	state := t.TempDir()
 	dir := filepath.Join(state, "plans")
 	loaded := &config.Loaded{
-		Config: config.Config{Gate: config.Gate{PlansDir: dir}},
-		Dirs:   config.Dirs{State: state},
+		Config: config.Config{
+			Contexts: map[string]config.Context{"prod": {
+				TailnetID: apitest.Tailnet,
+				Credentials: config.Credentials{
+					Read:  config.Provider{Provider: "env"},
+					Write: &config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}},
+				},
+			}},
+			Gate: config.Gate{PlansDir: dir},
+		},
+		Dirs: config.Dirs{State: state},
 	}
 	env := &registry.Env{API: f.Client(t), Config: loaded, Context: "prod", Tailnet: apitest.Tailnet,
 		Now: func() time.Time { return now }}
@@ -217,5 +226,98 @@ func TestPlanStatusRefusesAMalformedID(t *testing.T) {
 	_, err := call(t, newRegistry(t), env, "plan_status", `{"planId":"../../etc/passwd"}`)
 	if code(err) != tkerr.PlanInvalid {
 		t.Fatalf("err = %v, want plan_invalid", err)
+	}
+}
+
+// A device with no user is still not owned by the tag set: tagging it is an
+// irreversible identity change, not an escalation.
+func TestAnUntaggedDeviceIsUserOwnedEvenWithNoUser(t *testing.T) {
+	_, env, st := planEnv(t, "", nil)
+	r := setTags(t, env, "tag:prod")
+	p := mustPlan(t, st, r.PlanID)
+	wantTier(t, p, registry.TierIrreversible)
+	if !hasEffect(p, "identity_change") {
+		t.Errorf("effects = %v, want identity_change", p.Steps[0].Effects)
+	}
+	if p.Steps[0].Undo != "not_possible" {
+		t.Errorf("undo = %q, want not_possible", p.Steps[0].Undo)
+	}
+}
+
+// A tag is not a free field: uppercase, spaces, dots and text outside ASCII never
+// reach a plan.
+func TestHostileTagStringsAreRefusedBeforeAPlan(t *testing.T) {
+	for _, tag := range []string{"tag:A", "tag:a b", "tag:..", "tag:ü", "tag:a,b", "tag:"} {
+		t.Run(tag, func(t *testing.T) {
+			_, env, st := planEnv(t, "tagged-devices", []string{"tag:a"})
+			in, err := json.Marshal(map[string]any{"device": planDevice, "tags": []string{tag}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = call(t, newRegistry(t), env, "device_set_tags", string(in))
+			if code(err) != tkerr.ValidationFailed {
+				t.Fatalf("err = %v, want validation_failed", err)
+			}
+			if entries, _ := os.ReadDir(st.Dir); len(entries) != 0 {
+				t.Errorf("plans directory holds %d entries, want none", len(entries))
+			}
+		})
+	}
+	// A context with no write credential refuses the request before a plan exists,
+	// so even a valid tag never reaches the read or the plan store.
+	_, env, _ := planEnv(t, "tagged-devices", []string{"tag:a"})
+	cctx := env.Config.Config.Contexts["prod"]
+	cctx.Credentials.Write = nil
+	env.Config.Config.Contexts["prod"] = cctx
+	in, err := json.Marshal(map[string]any{"device": planDevice, "tags": []string{"tag:prod"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := call(t, newRegistry(t), env, "device_set_tags", string(in)); code(err) != tkerr.CredentialClassDisabled {
+		t.Fatalf("no write credential = %v, want credential_class_disabled", err)
+	}
+}
+
+// A plan whose context has no write credential could never run, so the planner
+// answers credential_class_disabled instead of making one.
+func TestPlannerRefusesWithoutAWriteCredential(t *testing.T) {
+	_, env, st := planEnv(t, "owner@example.com", nil)
+	cctx := env.Config.Config.Contexts["prod"]
+	cctx.Credentials.Write = nil
+	env.Config.Config.Contexts["prod"] = cctx
+	in, err := json.Marshal(map[string]any{"device": planDevice, "tags": []string{"tag:prod"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = call(t, newRegistry(t), env, "device_set_tags", string(in))
+	if code(err) != tkerr.CredentialClassDisabled {
+		t.Fatalf("err = %v, want credential_class_disabled", err)
+	}
+	if entries, _ := os.ReadDir(st.Dir); len(entries) != 0 {
+		t.Errorf("plans directory holds %d entries, want none", len(entries))
+	}
+}
+
+// plan_status reads the result persisted beside the plan, not an approval or a
+// result that a plan file might carry.
+func TestPlanStatusReadsThePersistedResult(t *testing.T) {
+	for _, status := range []string{"applied", "failed", "outcome_unknown"} {
+		t.Run(status, func(t *testing.T) {
+			_, env, st := planEnv(t, "owner@example.com", nil)
+			r := setTags(t, env, "tag:prod")
+			if err := st.SaveResult(r.PlanID, []plan.Result{{Step: 0, Status: status, HTTPStatus: 200}}); err != nil {
+				t.Fatal(err)
+			}
+			out, err := call(t, newRegistry(t), env, "plan_status", `{"planId":"`+r.PlanID+`"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Status string `json:"status"`
+			}
+			if err := json.Unmarshal([]byte(out), &got); err != nil || got.Status != status {
+				t.Fatalf("status = %q, %v, want %s", got.Status, err, status)
+			}
+		})
 	}
 }

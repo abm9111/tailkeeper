@@ -83,8 +83,12 @@ type Meta struct {
 	Credential Credential
 	// Plans says the tool builds a plan and returns a PlanReceipt instead of
 	// performing the write itself (design §4, §8.5).
-	Plans  bool
-	Scopes []string // minimal OAuth scopes, companions included
+	Plans bool
+	// CoreOnly keeps a tool out of the reads profile even when its tier would
+	// otherwise be in it: plan control belongs to core and full, so the reads
+	// profile stays within its byte budget (design §5.4).
+	CoreOnly bool
+	Scopes   []string // minimal OAuth scopes, companions included
 	// PartialScopes means each scope reads part of the result (settings fields,
 	// key types): a missing one narrows the result instead of failing the tool.
 	PartialScopes bool
@@ -638,7 +642,7 @@ func (r *Registry) ProfileWith(profile string, enableAlpha, writeEnabled bool) (
 			continue
 		}
 		if profile == "" || profile == "reads" {
-			if write || t.Meta.Tier != TierRead && t.Meta.Tier != TierLocal && t.Meta.Tier != TierOffline {
+			if write || t.Meta.CoreOnly || t.Meta.Tier != TierRead && t.Meta.Tier != TierLocal && t.Meta.Tier != TierOffline {
 				continue
 			}
 		}

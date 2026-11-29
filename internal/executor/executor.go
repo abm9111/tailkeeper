@@ -25,6 +25,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/gate"
 	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/safefile"
+	"github.com/abm9111/tailkeeper/internal/sanitize"
 	"github.com/abm9111/tailkeeper/internal/signer"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
@@ -45,9 +46,9 @@ type App interface {
 	ContextName() string
 }
 
-// Spawner starts the child and returns what it wrote to standard output. Tests
-// replace it with one that runs the child in process.
-type Spawner func(ctx context.Context, wrapper []string, self string, args []string) (stdout []byte, err error)
+// Spawner starts the child and returns what it wrote to standard output and
+// standard error. Tests replace it with one that runs the child in process.
+type Spawner func(ctx context.Context, wrapper []string, self string, args []string) (stdout, stderr []byte, err error)
 
 // Apply loads an approved plan, re-checks the gate, claims it, records the intent,
 // runs its child and records the result. A plan is single-use: the claim is taken
@@ -57,32 +58,43 @@ func Apply(ctx context.Context, a App, st plan.Store, id string) (plan.Plan, err
 }
 
 // ApplyWith is Apply with an injectable spawner; nil runs the child as a real
-// process. It returns the plan with its results attached.
+// process. It returns the plan with its results attached. The order is the one the
+// design sets (§4 step 5-7): load, verify the signature beside the plan, re-check
+// the gate with that approval, record the intent, take the single-use and intent
+// markers, then spawn. A failed intent record leaves the plan unused.
 func ApplyWith(ctx context.Context, a App, st plan.Store, id string, spawn Spawner) (plan.Plan, error) {
 	p, err := st.Load(id)
 	if err != nil {
 		return plan.Plan{}, err
 	}
+	if name := a.ContextName(); p.Context != name {
+		return plan.Plan{}, tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+name,
+			"select the plan's context and apply it again")
+	}
 	gateCfg, stateDir := a.GateConfig()
-	if err := gate.Check(p, planApproval(p), time.Now(), gateCfg, stateDir); err != nil {
+	approval, err := VerifySignature(ctx, st, gateCfg, p, time.Now())
+	if err != nil {
 		return plan.Plan{}, err
 	}
-	if err := st.MarkUsed(id); err != nil {
+	if err := gate.Check(p, approval, time.Now(), gateCfg, stateDir); err != nil {
 		return plan.Plan{}, err
 	}
 	if err := a.RecordIntent(p); err != nil {
 		return plan.Plan{}, err
 	}
-	out, err := spawnChild(ctx, a, spawn, id)
-	if err != nil {
-		r := plan.Result{Status: "outcome_unknown", Detail: "the child did not report a result"}
-		_ = a.RecordResult(p, r)
+	if err := st.MarkIntent(id); err != nil {
 		return plan.Plan{}, err
 	}
-	var r plan.Result
-	line := lastJSONLine(out)
-	if err := json.Unmarshal(line, &r); err != nil {
-		return plan.Plan{}, tkerr.Wrap(tkerr.Internal, err, "the plan's child wrote no result line", "this is a tailkeeper bug; report it")
+	if err := st.MarkUsed(id); err != nil {
+		return plan.Plan{}, err
+	}
+	out, errOut, err := spawnChild(ctx, a, spawn, id)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	r := resultFromChild(out, errOut)
+	if err := st.SaveResult(id, []plan.Result{r}); err != nil {
+		return plan.Plan{}, err
 	}
 	if err := a.RecordResult(p, r); err != nil {
 		return plan.Plan{}, err
@@ -91,11 +103,42 @@ func ApplyWith(ctx context.Context, a App, st plan.Store, id string, spawn Spawn
 	return p, nil
 }
 
+// maxChildDetail bounds what a child's standard error adds to a result.
+const maxChildDetail = 4 << 10
+
+// resultFromChild turns the child's output into one result. An answer that cannot
+// be read, or a child that failed, is outcome_unknown: the write may have landed,
+// and only a read of the target can say. Standard error, capped and sanitized,
+// lands in the detail.
+func resultFromChild(out, stderr []byte) plan.Result {
+	var r plan.Result
+	if err := json.Unmarshal(lastJSONLine(out), &r); err != nil {
+		return plan.Result{Status: "outcome_unknown", Detail: childDetail(stderr, "the child did not report a result")}
+	}
+	if text := sanitize.String(strings.TrimSpace(string(stderr)), maxChildDetail); text != "" {
+		if r.Detail == "" {
+			r.Detail = text
+		} else {
+			r.Detail = sanitize.String(r.Detail+": "+text, maxChildDetail)
+		}
+	}
+	return r
+}
+
+// childDetail is the sanitized, capped detail for a child that did not report one.
+func childDetail(stderr []byte, fallback string) string {
+	text := sanitize.String(strings.TrimSpace(string(stderr)), maxChildDetail)
+	if text == "" {
+		return fallback
+	}
+	return fallback + ": " + text
+}
+
 // spawnChild builds the child's argv from the write provider and runs it.
-func spawnChild(ctx context.Context, a App, spawn Spawner, id string) ([]byte, error) {
+func spawnChild(ctx context.Context, a App, spawn Spawner, id string) ([]byte, []byte, error) {
 	provider, ok := a.WriteProvider()
 	if !ok {
-		return nil, tkerr.New(tkerr.CredentialClassDisabled,
+		return nil, nil, tkerr.New(tkerr.CredentialClassDisabled,
 			"the selected context has no write credential, so this plan cannot run",
 			"configure the context's write provider as exec or oidc")
 	}
@@ -104,7 +147,7 @@ func spawnChild(ctx context.Context, a App, spawn Spawner, id string) ([]byte, e
 	}
 	self, err := os.Executable()
 	if err != nil {
-		return nil, tkerr.Wrap(tkerr.CredentialUnavailable, err, "cannot locate the tailkeeper binary to run the plan", "")
+		return nil, nil, tkerr.Wrap(tkerr.CredentialUnavailable, err, "cannot locate the tailkeeper binary to run the plan", "")
 	}
 	var wrapper []string
 	if provider.Provider == "exec" {
@@ -118,17 +161,22 @@ func spawnChild(ctx context.Context, a App, spawn Spawner, id string) ([]byte, e
 }
 
 // execSpawner runs wrapper... self args... with TAILKEEPER_REEXEC=1, so the child
-// knows it was started by the executor and not typed by a person.
-func execSpawner(ctx context.Context, wrapper []string, self string, args []string) ([]byte, error) {
+// knows it was started by the executor and not typed by a person. The child gets a
+// pipe on standard input, never nil and never the parent's terminal: os/exec makes
+// the pipe for a non-file reader, and the child's own isatty check then sees a pipe.
+func execSpawner(ctx context.Context, wrapper []string, self string, args []string) ([]byte, []byte, error) {
 	argv := append(append(append([]string{}, wrapper...), self), args...)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // G204: the wrapper is the owner's configured provider and the ID is a plan ID
 	cmd.Env = reexecEnv(os.Environ())
+	cmd.Stdin = strings.NewReader("")
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
-	if err := cmd.Run(); err != nil {
-		return out.Bytes(), tkerr.Wrap(tkerr.UpstreamUnavailable, err, "the plan's child failed", "read the target; the result says whether the change landed")
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		return out.Bytes(), errOut.Bytes(), tkerr.Wrap(tkerr.UpstreamUnavailable, err, "the plan's child could not be started", "")
 	}
-	return out.Bytes(), nil
+	return out.Bytes(), errOut.Bytes(), nil
 }
 
 // reexecEnv replaces every TAILKEEPER_REEXEC entry with 1, so a duplicate from
@@ -171,25 +219,42 @@ func RunChildWith(ctx context.Context, cfg *config.Loaded, st plan.Store, id str
 	if err != nil {
 		return failed(codeOf(err))
 	}
-	if err := gate.Check(p, planApproval(p), time.Now(), cfg.Config.Gate, cfg.Dirs.State); err != nil {
+	if !st.Intent(id) {
+		return failed(string(tkerr.PlanInvalid))
+	}
+	if err := st.ClaimRun(id); err != nil {
+		return failed(codeOf(err))
+	}
+	approval, err := VerifySignature(ctx, st, cfg.Config.Gate, p, time.Now())
+	if err != nil {
+		return failed(codeOf(err))
+	}
+	if err := gate.Check(p, approval, time.Now(), cfg.Config.Gate, cfg.Dirs.State); err != nil {
 		return failed(codeOf(err))
 	}
 	return runStep(ctx, cfg, p, getenv, opt)
 }
 
-// runStep performs the plan's one step: resolve the write credential, re-read,
-// check the projection, write once and read back.
+// tagArgs is the one input this slice's child accepts.
+type tagArgs struct {
+	Device string   `json:"device"`
+	Tags   []string `json:"tags"`
+}
+
+// runStep performs the plan's one step: check that the step is the one this slice
+// runs, resolve the write credential, re-read, check the projection, write once and
+// read back.
 func runStep(ctx context.Context, cfg *config.Loaded, p plan.Plan, getenv func(string) string, opt api.Options) plan.Result {
 	if len(p.Steps) != 1 {
 		return failed("this slice runs plans of one step")
 	}
 	step := p.Steps[0]
-	var in struct {
-		Device string   `json:"device"`
-		Tags   []string `json:"tags"`
-	}
+	var in tagArgs
 	if err := json.Unmarshal(step.Args, &in); err != nil || in.Device == "" {
 		return failed("the plan's arguments are not a tag request")
+	}
+	if err := checkStep(step, in); err != nil {
+		return failed(string(tkerr.PlanInvalid))
 	}
 	provider, err := writeProvider(cfg, p.Context)
 	if err != nil {
@@ -223,9 +288,26 @@ func runStep(ctx context.Context, cfg *config.Loaded, p plan.Plan, getenv func(s
 		return plan.Result{Status: "outcome_unknown", HTTPStatus: status, Detail: "the write was sent; the read-back failed"}
 	}
 	if !sameTags(after, in.Tags) {
-		return plan.Result{Status: "failed", HTTPStatus: status, Detail: "the read-back does not hold the plan's tags"}
+		// The API answered 2xx, but the target does not hold what the plan set. The
+		// write may have landed somewhere else or been undone; only a read can say.
+		return plan.Result{Status: "outcome_unknown", HTTPStatus: status, Detail: "the read-back does not hold the plan's tags"}
 	}
 	return plan.Result{Status: "applied", HTTPStatus: status}
+}
+
+// checkStep refuses anything but the exact step this slice knows how to run: the
+// tag planner's tool, the write credential, a projection precondition and one tag
+// operation for the device the arguments name. A plan that says otherwise never
+// reaches the API.
+func checkStep(step plan.Step, in tagArgs) error {
+	if step.Tool != "device_set_tags" || step.Credential != "write" || step.Precondition.Kind != "projection" {
+		return tkerr.New(tkerr.PlanInvalid, "the plan's step is not a tag change this slice runs", "make a new plan")
+	}
+	want := "POST " + api.Path("device/%s/tags", in.Device)
+	if len(step.Operations) != 1 || step.Operations[0] != want {
+		return tkerr.New(tkerr.PlanInvalid, "the plan's operation is not the one tag write for "+in.Device, "make a new plan")
+	}
+	return nil
 }
 
 // writeFailure names a failed write: a 5xx or a lost transport answer is unknown,
@@ -281,17 +363,6 @@ func sameTags(a, b []string) bool {
 	sort.Strings(x)
 	sort.Strings(y)
 	return slices.Equal(x, y)
-}
-
-// planApproval is the approval a plan carries today. Task 13 replaces it with the
-// result of verifying the signature beside the plan; until then it keeps the
-// parent and child passing an approval to gate.Check rather than letting the gate
-// read the plan file.
-func planApproval(p plan.Plan) plan.Approval {
-	if p.Approval == nil {
-		return plan.Approval{}
-	}
-	return *p.Approval
 }
 
 func failed(detail string) plan.Result {
@@ -365,7 +436,8 @@ func VerifySignature(ctx context.Context, st plan.Store, cfg config.Gate, p plan
 }
 
 // SealedBytes is the canonical plan as it was saved: no approval and no results,
-// which is what a signature covers.
+// which are written beside it, but with the digest, which the file carries. A
+// signature covers exactly the bytes a later apply reads from the file.
 func SealedBytes(p plan.Plan) ([]byte, error) {
 	q := p
 	q.Approval, q.Results = nil, nil

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -101,5 +102,38 @@ func TestProfileWithHidesWriteWithoutCredential(t *testing.T) {
 		if found != enabled {
 			t.Errorf("ProfileWith(full, writeEnabled=%v) lists the write tool: %v", enabled, found)
 		}
+	}
+}
+
+// Plan control belongs to core and full, not reads: it is not a read a host pays
+// for on every turn. CoreOnly keeps a local-tier tool out of the reads profile.
+func TestCoreOnlyToolIsNotInTheReadsProfile(t *testing.T) {
+	r := New()
+	tool := Define(Meta{
+		Name: "plan_status", Area: "plan", Verb: "status", Summary: "show a plan",
+		Tier: TierLocal, Stage: StageGA, Credential: CredNone, CoreOnly: true,
+	}, func(context.Context, *Env, struct{}) (struct{}, error) { return struct{}{}, nil })
+	if err := r.Add(tool); err != nil {
+		t.Fatal(err)
+	}
+	reads, err := r.Profile("reads", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range reads {
+		if tool.Meta.Name == "plan_status" {
+			t.Fatal("a CoreOnly tool is in the reads profile")
+		}
+	}
+	core, err := r.Profile("core", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tool := range core {
+		found = found || tool.Meta.Name == "plan_status"
+	}
+	if !found {
+		t.Fatal("a CoreOnly tool is not in the core profile")
 	}
 }

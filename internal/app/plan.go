@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"path/filepath"
-	"time"
 
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/executor"
@@ -52,32 +51,13 @@ func (a *App) WriteProvider() (config.Provider, bool) {
 	return *cctx.Credentials.Write, true
 }
 
-// ApplyPlan verifies a plan's signature when it has no approval yet, records the
-// approval beside the sealed digest, then runs the executor. It is what the MCP
-// plan_apply tool calls: the owner signs on the command line, and the agent applies.
+// ApplyPlan runs a plan: the executor verifies the signature beside it and
+// re-checks the gate with that approval. It is what the MCP plan_apply tool calls:
+// the owner signs on the command line, and the agent applies.
 func (a *App) ApplyPlan(ctx context.Context, id string) (plan.Plan, error) {
 	st, err := a.PlanStore()
 	if err != nil {
 		return plan.Plan{}, err
 	}
-	p, err := st.Load(id)
-	if err != nil {
-		return plan.Plan{}, err
-	}
-	if p.Approval == nil {
-		approval, err := executor.VerifySignature(ctx, st, a.GateConfigOrZero(), p, time.Now())
-		if err != nil {
-			return plan.Plan{}, err
-		}
-		if _, err := st.Approve(id, approval); err != nil {
-			return plan.Plan{}, err
-		}
-	}
 	return executor.Apply(ctx, a, st, id)
-}
-
-// GateConfigOrZero is GateConfig without the state directory.
-func (a *App) GateConfigOrZero() config.Gate {
-	g, _ := a.GateConfig()
-	return g
 }
