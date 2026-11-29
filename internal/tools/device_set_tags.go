@@ -301,7 +301,44 @@ func planTools() []registry.Tool {
 			Stage:      registry.StageGA,
 			Credential: registry.CredNone,
 		}, planStatus),
+		registry.Define(registry.Meta{
+			Name: "plan_apply", Area: "plan", Verb: "apply",
+			Summary:    "Run an approved plan after re-checking the gate.",
+			Tier:       registry.TierEscalation,
+			Stage:      registry.StageGA,
+			Credential: registry.CredWrite,
+			Plans:      true,
+			Scopes:     []string{"devices:core"},
+			Operations: []string{"POST /device/{deviceId}/tags"},
+		}, planApply),
 	}
+}
+
+// PlanApplyInput names the plan to run.
+type PlanApplyInput struct {
+	PlanID string `json:"planId" jsonschema:"the approved plan's ID"`
+}
+
+// PlanApplyOutput says what the plan's step did.
+type PlanApplyOutput struct {
+	PlanID  string        `json:"planId"`
+	Status  string        `json:"status" jsonschema:"applied, failed or outcome_unknown"`
+	Results []plan.Result `json:"results"`
+}
+
+func planApply(ctx context.Context, env *registry.Env, in PlanApplyInput) (PlanApplyOutput, error) {
+	if env.ApplyPlan == nil {
+		return PlanApplyOutput{}, tkerr.New(tkerr.Internal, "this surface cannot apply plans", "run the plan with `tailkeeper plan apply`")
+	}
+	p, err := env.ApplyPlan(ctx, in.PlanID)
+	if err != nil {
+		return PlanApplyOutput{}, err
+	}
+	status := "applied"
+	if len(p.Results) > 0 {
+		status = p.Results[len(p.Results)-1].Status
+	}
+	return PlanApplyOutput{PlanID: p.ID, Status: status, Results: p.Results}, nil
 }
 
 // PlanStatusInput names one plan.

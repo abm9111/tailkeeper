@@ -20,6 +20,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/api"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/local"
+	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/privacy"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
 	"github.com/abm9111/tailkeeper/internal/security"
@@ -158,6 +159,10 @@ type Env struct {
 	RecordObservation func(context.Context, security.CollectionEvent) error
 	// RecordPack appends required shape-gated pack metadata for the current call.
 	RecordPack func(context.Context, PackRecord) error
+	// ApplyPlan runs an approved plan; the surface wires it to the executor so that
+	// a plan-control tool never imports the application package. nil means this
+	// surface cannot apply plans.
+	ApplyPlan func(context.Context, string) (plan.Plan, error)
 }
 
 // ResultStringMax is the byte cap on one untrusted string in a result. Pseudonym

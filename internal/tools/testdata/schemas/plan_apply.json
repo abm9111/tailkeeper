@@ -1,0 +1,64 @@
+{
+  "input": {
+    "additionalProperties": false,
+    "properties": {
+      "planId": {
+        "description": "the approved plan's ID",
+        "type": "string"
+      }
+    },
+    "required": [
+      "planId"
+    ],
+    "type": "object"
+  },
+  "output": {
+    "additionalProperties": false,
+    "properties": {
+      "planId": {
+        "type": "string"
+      },
+      "results": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "http_status": {
+              "type": "integer"
+            },
+            "status": {
+              "type": "string"
+            },
+            "step": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "step",
+            "status",
+            "http_status",
+            "detail"
+          ],
+          "type": "object"
+        },
+        "type": [
+          "null",
+          "array"
+        ]
+      },
+      "status": {
+        "description": "applied, failed or outcome_unknown",
+        "type": "string"
+      }
+    },
+    "required": [
+      "planId",
+      "status",
+      "results"
+    ],
+    "type": "object"
+  },
+  "tool": "plan_apply"
+}

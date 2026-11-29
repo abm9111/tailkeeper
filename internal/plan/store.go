@@ -100,6 +100,71 @@ func (s Store) Load(id string) (Plan, error) {
 	return p, nil
 }
 
+// Approve records a plan's approval beside its digest, which does not cover it
+// (design §9.4). The file is replaced atomically in the private plans directory.
+// A plan that already has an approval is not approved twice.
+func (s Store) Approve(id string, a Approval) (Plan, error) {
+	p, err := s.Load(id)
+	if err != nil {
+		return Plan{}, err
+	}
+	if p.Approval != nil {
+		return Plan{}, tkerr.New(tkerr.ApprovalDenied, "plan "+id+" already has an approval",
+			"make a new plan for another change")
+	}
+	p.Approval = &a
+	data, err := Canonical(p)
+	if err != nil {
+		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the approved plan cannot be encoded as canonical JSON", "make a new plan")
+	}
+	if err := s.prepareDir(); err != nil {
+		return Plan{}, err
+	}
+	if err := replacePrivate(s.path(id), data); err != nil {
+		return Plan{}, err
+	}
+	return p, nil
+}
+
+// replacePrivate writes data over path in one step where the platform allows it,
+// keeping the file private. It is used only for a file this package made.
+func replacePrivate(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".plan-*")
+	if err != nil {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot create a temporary plan file", "")
+	}
+	temp := f.Name()
+	defer func() { _ = os.Remove(temp) }()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return tkerr.Wrap(tkerr.Internal, err, "cannot set the plan file's mode", "")
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return tkerr.Wrap(tkerr.Internal, err, "cannot write the plan file", "")
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return tkerr.Wrap(tkerr.Internal, err, "cannot sync the plan file", "")
+	}
+	if err := f.Close(); err != nil {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot close the plan file", "")
+	}
+	if err := os.Rename(temp, path); err == nil {
+		return nil
+	}
+	// Windows refuses a rename over an existing file. Removing first is not atomic
+	// there, but a plan file is read again by Load, which refuses a missing one.
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot replace the plan file", "")
+	}
+	if err := os.Rename(temp, path); err != nil {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot replace the plan file", "")
+	}
+	return nil
+}
+
 // Exists reports whether a plan file with this ID is present. A malformed ID
 // names no path and so no plan.
 func (s Store) Exists(id string) bool {

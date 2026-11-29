@@ -104,7 +104,12 @@ var wantExit = map[Code]int{
 	PlanInvalid: 4,
 
 	KillSwitch:              6,
+	ApprovalRequired:        10,
 	CredentialClassDisabled: 5,
+
+	PreconditionFailed: 4,
+	TargetGone:         4,
+	OutcomeUnknown:     11,
 
 	Internal:       1,
 	OutputWithheld: 1,

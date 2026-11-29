@@ -173,7 +173,7 @@ func Build(ctx context.Context, o Options) (*App, error) {
 	}
 	a := &App{Registry: registry.New(), AuditReads: "metadata"}
 	tools.Register(a.Registry)
-	a.Env = &registry.Env{Now: o.Now, RecordObservation: a.RecordObservation, RecordPack: a.RecordPack}
+	a.Env = &registry.Env{Now: o.Now, RecordObservation: a.RecordObservation, RecordPack: a.RecordPack, ApplyPlan: a.ApplyPlan}
 
 	loaded, err := config.Load(*dirs, o.Check)
 	switch {

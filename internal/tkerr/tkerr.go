@@ -68,8 +68,14 @@ const (
 
 	// Gate errors (design §8, §19).
 	KillSwitch              Code = "kill_switch"
+	ApprovalRequired        Code = "approval_required"
 	ApprovalDenied          Code = "approval_denied"
 	CredentialClassDisabled Code = "credential_class_disabled" //nolint:gosec // G101: an error code, not a credential
+
+	// Write outcomes and preconditions (design §9.2, §9.5).
+	PreconditionFailed Code = "precondition_failed"
+	TargetGone         Code = "target_gone"
+	OutcomeUnknown     Code = "outcome_unknown"
 
 	Internal       Code = "internal_error"
 	OutputWithheld Code = "output_withheld"
@@ -149,8 +155,12 @@ func ExitCode(err error) int {
 		return 8
 	case SignatureRequired, SignatureInvalid, ApprovalDenied:
 		return 3
-	case PlanExpired, PlanUsed, PlanInvalid:
+	case PlanExpired, PlanUsed, PlanInvalid, PreconditionFailed, TargetGone:
 		return 4
+	case ApprovalRequired:
+		return 10
+	case OutcomeUnknown:
+		return 11
 	default:
 		return 1
 	}

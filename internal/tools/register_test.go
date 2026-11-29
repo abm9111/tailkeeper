@@ -13,7 +13,7 @@ import (
 var wantTools = []string{
 	"acl_diff", "acl_get", "acl_history", "acl_test", "acl_validate", "audit_log", "contacts_get", "device_get", "device_invite_get", "device_invites_list",
 	"device_posture_attributes", "device_routes", "device_set_tags", "devices_list", "dns_get", "key_get", "keys_list",
-	"log_streaming_get", "network_flow_logs", "oauth_app_get", "oauth_apps_list", "plan_status",
+	"log_streaming_get", "network_flow_logs", "oauth_app_get", "oauth_apps_list", "plan_apply", "plan_status",
 	"posture_integration_get", "posture_integrations_list", "service_get", "services_list",
 	"settings_get", "user_get", "user_invite_get", "user_invites_list", "users_list",
 	"webhook_get", "webhooks_list", "tailkeeper_info", "security_scan",
@@ -39,8 +39,8 @@ func TestRegisterAll(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("registered tools differ:\n got %v\nwant %v", got, want)
 	}
-	if tiers[registry.TierRead] != 32 || tiers[registry.TierLocal] != 16 || tiers[registry.TierOffline] != 1 || tiers[registry.TierReversible] != 1 || len(tiers) != 4 {
-		t.Fatalf("tiers = %v, want 32 read, 16 local, 1 offline and 1 reversible", tiers)
+	if tiers[registry.TierRead] != 32 || tiers[registry.TierLocal] != 16 || tiers[registry.TierOffline] != 1 || tiers[registry.TierReversible] != 1 || tiers[registry.TierEscalation] != 1 || len(tiers) != 5 {
+		t.Fatalf("tiers = %v, want 32 read, 16 local, 1 offline, 1 reversible and 1 escalation", tiers)
 	}
 }
 

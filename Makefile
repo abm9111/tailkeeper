@@ -164,7 +164,7 @@ mutate:
 # scripts/live-check.sh fails the run if a live test skipped (it checked nothing) or
 # did not reach its closing line, and prints only the lines that hold no tailnet value.
 #
-# The go test timeout is 1500s. Each of the 57 calls may take up to 90s (live_test.go),
+# The go test timeout is 1500s. Each of the 58 calls may take up to 90s (live_test.go),
 # so a run in which most calls time out needs longer; a run that runs out of time ends
 # without a pass line, which fails, and the log is withheld. 55 is the most processes a
 # run starts: one for each tool; the calls made on their answers (the version pair's diff,
