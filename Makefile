@@ -77,11 +77,12 @@ cover: cover-pkg
 			printf "coverage: %.2f%% of %d statements (minimum %s%%)\n", 100 * c / n, n, m; exit !(100 * c >= m * n) }' "$$root/cover.out"
 
 # The packages whose own tests must cover COVER_PKG_MIN percent of their statements: the
-# engine and its guard, which the end-to-end runs reach only in part and whose gaps the
-# aggregate figure above would hide. Each package is measured on its own, with only its own
-# tests. Fails closed: a package with no statements in its profile, or whose tests fail,
-# fails the target.
-COVER_PKGS    ?= ./internal/acl ./internal/guard ./internal/securitypack ./internal/releasebundle
+# engine and its guard, the security catalogues, and the write path (executor, signer, plan
+# and gate), which the end-to-end runs reach only in part and whose gaps the aggregate
+# figure above would hide. Each package is measured on its own, with only its own tests.
+# Fails closed: a package with no statements in its profile, or whose tests fail, fails
+# the target.
+COVER_PKGS    ?= ./internal/acl ./internal/guard ./internal/securitypack ./internal/releasebundle ./internal/executor ./internal/signer ./internal/plan ./internal/gate
 COVER_PKG_MIN ?= 95
 
 cover-pkg:

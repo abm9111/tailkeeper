@@ -455,4 +455,63 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestWriteToolHiddenWithoutWriteCredential` (`internal/mcpserver`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestApplyRefusesAnAllowedSignersFileOthersCanWrite` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestSaveOnceReturnsThePlanThatIsAlreadyThere` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestParseSigRefusesEachMalformedField` (`internal/signer`): the write path needs ssh-keygen and private signature files, which this slice does not support on Windows.
+- `TestParseSigRefusesAnOversizeSignature` (`internal/signer`): the write path needs ssh-keygen and private signature files, which this slice does not support on Windows.
+- `TestKeygenPathResolvesTheConfiguredBinary` (`internal/signer`): the write path needs ssh-keygen and private signature files, which this slice does not support on Windows.
+- `TestKeygenVerifyRefusesMissingAndMalformedSignatures` (`internal/signer`): the write path needs ssh-keygen and private signature files, which this slice does not support on Windows.
+- `TestKeygenVerifyRefusesWhenTheSignatureFileCannotBeMade` (`internal/signer`): the write path needs ssh-keygen and private signature files, which this slice does not support on Windows.
+- `TestKeygenSignReportsWhySshKeygenRefused` (`internal/signer`): the write path needs ssh-keygen and private signature files, which this slice does not support on Windows.
+- `TestKeygenSignRefusesEmptyOrMalformedOutput` (`internal/signer`): the write path needs ssh-keygen and private signature files, which this slice does not support on Windows.
+- `TestAllowedSignersRefusesALineWithoutAKeyOrBase64` (`internal/signer`): the write path needs ssh-keygen and private signature files, which this slice does not support on Windows.
+- `TestCanonicalHandlesNilsArraysBytesAndBadValues` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestDecodeCanonicalRefusesMalformedStructures` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestWriteCanonicalRefusesValuesItCannotEncode` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestValidTextStopsAtItsDepthBound` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestSealReportsAPlanItCannotEncode` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestNewIDHashesArgumentsThatAreNotJSON` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestAuditFieldsCarriesOnlyIdentifiersAndApproval` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestStoreResolvesItsDirectoryAndClock` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestSaveRefusesAnUnboundPlan` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestPendingForCountsOnlyLivePlans` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestRemoveRefusesAFileItCannotDelete` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestPruneHandlesMissingDirectoriesAndStrayFiles` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestLoadRefusesMissingAndUnreadablePlanFiles` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestStateReportsAStoreFaultItCannotExplain` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestSaveResultAndMarkIntentRefuseUnencodableText` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestLoadResultRefusesMalformedFiles` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestMarkIntentKeepsAnExistingMarkerAndIntentRefusesGarbage` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestClaimRunTakesTheMarkerOnce` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestSaveSignatureRefusesEmptyAndUninspectablePaths` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestReplacePrivateRefusesAMissingDirectory` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestMarkUsedRefusesAStoreItCannotWrite` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestReleaseUsedRefusesABadIDAndAnUnremovableMarker` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestPrepareDirRefusesAPathThroughAFile` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestEndsAtEOFRefusesATrailingSyntaxError` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestMarkIntentReportsAMarkerItCouldNotWrite` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestMarkUsedReportsAMarkerItCouldNotWrite` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestClaimRunRefusesABadIDAndAnUnwritableDirectory` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestReplacePrivateFallsBackWhenRenameIsRefused` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestApplyRefusesAnUnsignedPlanBeforeSpawning` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestApplyWithRefusesAPlanItCannotLoad` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestApplyWithStopsWhenTheClaimCannotBeTaken` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestApplyWithStopsWhenTheIntentMarkerCannotBeWritten` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestApplyWithReportsASpawnFailureThatIsNotATkerrError` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestWithResultsKeepsTheResultDetail` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestResultFromChildKeepsTheChildsDetailAndStderr` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestSpawnChildRefusesAContextWithNoWriteProvider` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestExecSpawnerReportsAChildItCannotStart` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestCappedBufferWithNoRoomKeepsNothing` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestLastJSONLineSkipsBlankLines` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestRunChildRefusesNoConfigurationAndAnUnreadablePlan` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestAppendDetailJoinsAndSanitizesNotes` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestRunStepRefusesPlansItCannotRun` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestWriteFailureNamesAVanishedTargetAndARefusal` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestProjectionRefusesATagListItCannotEncode` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestVerifySignatureReportsASignaturePathItCannotRead` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestVerifySignatureRequiresAReadableSignerList` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestVerifySignatureRefusesAPlanItCannotEncode` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestVerifySignatureReportsWhatTheSignerListSays` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestChildSendsNothingWhenItsIntentLineIsWithheld` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestChildReportsAResultLineItCouldNotWrite` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestKillProcessGroupHandlesAnExitedChild` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 <!-- windows-excluded:end -->
