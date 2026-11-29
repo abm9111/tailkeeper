@@ -219,11 +219,17 @@ func TestTheGateChecksReportEveryGateRow(t *testing.T) {
 				want = tc.windows
 			}
 			for name, want := range want {
+				if runtime.GOOS == "windows" && name == "plans directory" {
+					want = Info // Windows reports no POSIX modes; the row says to check access by hand
+				}
 				if c := checkOf(t, r, name); c.Status != want {
 					t.Errorf("%s = %+v, want status %s", name, c, want)
 				}
 			}
 			for name, text := range tc.says {
+				if runtime.GOOS == "windows" && name == "plans directory" {
+					continue
+				}
 				if c := checkOf(t, r, name); !strings.Contains(c.Detail+" "+c.Hint, text) {
 					t.Errorf("%s = %+v, want it to mention %q", name, c, text)
 				}
@@ -267,8 +273,12 @@ func TestThePlansDirectoryIsCheckedWithoutAWriteProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := g.run()
-	if c := checkOf(t, r, "plans directory"); c.Status != OK {
-		t.Errorf("plans directory = %+v, want OK for a private directory", c)
+	want := OK
+	if runtime.GOOS == "windows" {
+		want = Info // no POSIX modes to check
+	}
+	if c := checkOf(t, r, "plans directory"); c.Status != want {
+		t.Errorf("plans directory = %+v, want %s for a private directory", c, want)
 	}
 }
 

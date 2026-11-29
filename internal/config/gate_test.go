@@ -16,6 +16,24 @@ func configWithContext(body string) []byte {
 	return []byte(`{"contexts":{"p":{"tailnetId":"T1234CNTRL","credentials":{"read":{"provider":"env"}}}}` + body + `}`)
 }
 
+// testAbs is p, an absolute slash path, made absolute on this platform: Windows needs a drive.
+func testAbs(p string) string {
+	if runtime.GOOS == "windows" {
+		return `C:` + filepath.FromSlash(p)
+	}
+	return p
+}
+
+// jsonString is s quoted for a JSON document.
+func jsonString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 // configWithWrite is the same context with a write provider.
 func configWithWrite(write string) []byte {
 	return []byte(`{"contexts":{"p":{"tailnetId":"T1234CNTRL","credentials":{"read":{"provider":"env"},"write":` + write + `}}}}`)
@@ -39,7 +57,7 @@ func TestWriteProviderEnvAndFileRefused(t *testing.T) {
 		}
 	}
 	for name, c := range map[string]struct{ write, provider string }{
-		"exec": {`{"provider":"exec","command":["/usr/bin/env","--"]}`, "exec"},
+		"exec": {`{"provider":"exec","command":[` + jsonString(t, testAbs("/usr/bin/env")) + `,"--"]}`, "exec"},
 		"oidc": {`{"provider":"oidc","clientId":"test-client-id"}`, "oidc"},
 	} {
 		cfg, err := Parse(configWithWrite(c.write))
@@ -145,7 +163,7 @@ func TestDefaultDirsStateIgnoresXDGStateHome(t *testing.T) {
 // A configuration written for 0.7.2 keeps loading: nothing in this slice changes
 // what the read class, the ACL settings or the local tools read.
 func TestA072ConfigStillLoads(t *testing.T) {
-	const old = `{
+	old := `{
 	  "contexts": {"prod": {"tailnetId": "T1234CNTRL", "credentials": {"read": {"provider": "exec", "command": ["/usr/bin/env", "--"]}}}},
 	  "defaultContext": "prod",
 	  "local": {"tailscaleBinary": "/opt/homebrew/bin/tailscale", "socket": "/var/run/tailscaled.socket", "dnsQueryAllowlist": ["example.test"]},
@@ -154,12 +172,15 @@ func TestA072ConfigStillLoads(t *testing.T) {
 	  "acl": {"invariantsFile": "/etc/tailkeeper/invariants.hujson", "validatePerMinute": 30},
 	  "personalData": "mask",
 	}`
+	for _, p := range []string{"/usr/bin/env", "/opt/homebrew/bin/tailscale", "/var/run/tailscaled.socket", "/etc/tailkeeper/invariants.hujson"} {
+		old = strings.ReplaceAll(old, `"`+p+`"`, jsonString(t, testAbs(p)))
+	}
 	c, err := Parse([]byte(old))
 	if err != nil {
 		t.Fatalf("a 0.7.2 configuration no longer loads: %v", err)
 	}
 	if c.DefaultContext != "prod" || c.Contexts["prod"].Credentials.Read.Provider != "exec" ||
-		c.ACL.ValidateRate() != 30 || c.Local.TailscaleBinary != "/opt/homebrew/bin/tailscale" {
+		c.ACL.ValidateRate() != 30 || c.Local.TailscaleBinary != testAbs("/opt/homebrew/bin/tailscale") {
 		t.Errorf("the 0.7.2 configuration read back as %+v", c)
 	}
 }
@@ -189,7 +210,7 @@ func TestDefaultDirsKeepsTheMacOSAuditLogInLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "/Users/tester/Library/Logs/tailkeeper"; d.Logs != want {
+	if want := filepath.Join("/Users/tester", "Library", "Logs", "tailkeeper"); d.Logs != want {
 		t.Errorf("logs = %q, want %q", d.Logs, want)
 	}
 }
@@ -208,12 +229,13 @@ func TestAuditFileMustBeAbsolute(t *testing.T) {
 // directory. A log left at XDG_STATE_HOME's old path is read only when the
 // configuration names that path.
 func TestAuditPathPrefersTheConfiguredFile(t *testing.T) {
-	cfg, err := Parse(configWithContext(`,"audit":{"file":"/tmp/elsewhere/audit.jsonl"}`))
+	file := testAbs("/tmp/elsewhere/audit.jsonl")
+	cfg, err := Parse(configWithContext(`,"audit":{"file":` + jsonString(t, file) + `}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	l := &Loaded{Config: cfg, Dirs: Dirs{Logs: "/tmp/logs"}}
-	if got, want := l.AuditPath(), "/tmp/elsewhere/audit.jsonl"; got != want {
+	if got, want := l.AuditPath(), file; got != want {
 		t.Errorf("AuditPath = %q, want %q", got, want)
 	}
 	l = &Loaded{Dirs: Dirs{Logs: "/tmp/logs"}}
