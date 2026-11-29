@@ -100,6 +100,7 @@ One subtest skips outside CI only, so it is in neither list: the `symlink` case 
 - `TestIndirectionRejectsSymlinkAndReplacement` (`internal/creds`): Windows symlink creation requires privileges; checked-reader reparse tests cover rejection separately.
 - `TestASystemWithoutReadSecretFileStillReadsThroughTheCheckedFile` (`internal/creds`): Windows has no strict mode (`docs/design.md` §4).
 - `TestUnknownDaemonVersionWarns` (`internal/doctor`): the stand-in `tailscale` CLI is a POSIX shell script.
+- `TestAPlanFileOpenToOtherUsersFailsThePlansRow` (`internal/doctor`): Windows reports no POSIX modes, so the row checks no file mode.
 - `TestEnvironmentIsBuiltNotInherited` (`internal/local`): the stand-in `tailscale` CLI is a POSIX shell script.
 - `TestArgvAndSocket` (`internal/local`): the stand-in `tailscale` CLI is a POSIX shell script.
 - `TestTimeoutKillsProcessGroup` (`internal/local`): the stand-in `tailscale` CLI is a POSIX shell script.

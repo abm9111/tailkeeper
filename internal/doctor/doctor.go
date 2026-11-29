@@ -150,6 +150,7 @@ func run(ctx context.Context, in Input) Report {
 		r.addErr("configuration", Fail, a.Env.APIErr)
 		r.skipped("no configuration", credentialCheckNames(in)...)
 		r.skipped("no configuration", "privacy key")
+		r.skipped("no configuration", gateRowNames...)
 	} else {
 		if strictModeEnforced {
 			r.add("configuration", OK, fmt.Sprintf("%s configuration %s; strict-mode ownership and permissions verified", a.Loaded.Source, a.Loaded.Path), "")
@@ -167,6 +168,7 @@ func run(ctx context.Context, in Input) Report {
 		}
 		credentialChecks(ctx, &r, a, in)
 		privacyCheck(&r, a)
+		gateChecks(ctx, &r, a)
 	}
 	localChecks(ctx, &r, a)
 	catalogChecks(ctx, &r, a, in.Now)

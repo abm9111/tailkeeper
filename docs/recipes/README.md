@@ -6,6 +6,7 @@ tailkeeper's `exec` credential provider re-runs tailkeeper under a wrapper comma
 - `proton-pass.md`: with the Proton Pass CLI (`pass-cli run`).
 - `github-actions.md`: check a policy change on a pull request.
 - `cron.md`: check the live policy on a schedule.
+- `write-setup.md`: set up the first gated write, `device_set_tags`, with its own write client, signing key and `allowed_signers` file.
 
 Any secret manager with an equivalent "run with secrets in the environment" command works the same way.
 

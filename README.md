@@ -2,9 +2,9 @@
 
 A Tailscale command line and MCP server for agents and the people who supervise them.
 
-**Status: 0.x pre-release, read-only.** tailkeeper reads the Tailscale API (32 tools, two of them for alpha features, which MCP lists only with `--enable-alpha`) and this node's Tailscale state (16 tools). It cannot change a tailnet: apart from the credential's own token request, the only API request it sends other than GET is `POST .../acl/validate`, to which `acl_test`, `acl_validate` and `doctor --probe` send a test, the live policy, a proposed policy or a synthetic document for validation, which Tailscale documents as never changing the policy, and nothing else; the API client refuses any other. Write tools arrive in milestone M2, behind an approval gate. Until 1.0, a minor release may change the CLI or the MCP tool list (see `CHANGELOG.md`).
+**Status: 0.x pre-release. It reads a tailnet, and writes only through the gate.** tailkeeper reads the Tailscale API (32 tools, two of them for alpha features, which MCP lists only with `--enable-alpha`) and this node's Tailscale state (16 tools). 0.8.0 ships the first slice of milestone M2: one write, `device_set_tags`, which builds a plan, waits for the owner's SSH signature, and runs once after re-checking the gate, the target and the kill switch, with a write-ahead audit record. Together with it come `plan_status`, `plan_apply` and the `tailkeeper plan show|sign|apply|status` commands. Nothing else writes: apart from the credential's own token request, the API requests other than GET are `POST .../acl/validate`, to which `acl_test`, `acl_validate` and `doctor --probe` send a test, the live policy, a proposed policy or a synthetic document for validation, which Tailscale documents as never changing the policy, and the one plan's `POST .../device/{id}/tags`. Until 1.0, a minor release may change the CLI or the MCP tool list (see `CHANGELOG.md`).
 
-**Personal mode protects against misuse through tool calls, not against code that runs as you.** tailkeeper runs as your user, so an agent with an unsandboxed shell can rewrite its configuration and audit log. Run your agent in a sandbox that cannot write tailkeeper's configuration directory. Hardened mode, which moves tailkeeper to its own service account, is on the roadmap.
+**Personal mode protects against misuse through tool calls, not against code that runs as you.** tailkeeper runs as your user, so an agent with an unsandboxed shell can rewrite its configuration and audit log, edit `allowed_signers` and the gate configuration, remove the kill switch and run the whole approval ceremony itself. Personal mode stops misuse that arrives through tool calls; it does not stop code running as you. Run your agent in a sandbox that cannot write tailkeeper's configuration directory or reach the secret store, and keep the read and write credentials separate. Hardened mode (M6), which moves tailkeeper's write credentials, gate configuration and audit key into a service account, is the answer to same-user code.
 
 This build also has one credential-free build-info tool.
 To identify the installed Tailkeeper build without loading configuration or credentials,
@@ -16,7 +16,7 @@ See [security coverage](docs/security/coverage.md) for evidence and deployment l
 
 ## Quick start
 
-Tailkeeper lets you inspect your Tailscale network from the command line or an MCP client. For example, after setup, ask your assistant to list your tailnet's devices. Tailkeeper only reads: apart from the credential's token request, its only request other than GET asks Tailscale to validate a policy, which changes nothing (see the status line above). Review the privacy limits above and below before connecting an agent.
+Tailkeeper lets you inspect your Tailscale network from the command line or an MCP client. For example, after setup, ask your assistant to list your tailnet's devices. Tailkeeper reads by default: apart from the credential's token request, its requests other than GET ask Tailscale to validate a policy, which changes nothing (see the status line above). The one exception is a plan you signed: `device_set_tags` sends one tag write. Review the privacy limits above and below before connecting an agent.
 
 1. **Install.** With Go 1.27.4 or later, run:
 
@@ -187,6 +187,17 @@ The context is chosen by `--context NAME` (before the command, or after `mcp`), 
 
 tailkeeper sends its API requests only to `api.tailscale.com`, over HTTPS. It honours `HTTPS_PROXY` and `NO_PROXY` as Go programs do; a proxy sees the host name and the encrypted connection, not the requests. The `local` tools run the `tailscale` command line instead, and the `oidc` provider, inside GitHub Actions, also asks the job's token endpoint for an identity token.
 
+### One gated write
+
+The first write slice changes one device's tag set, and only after you sign the plan. The full owner steps, with the policy change included, are in [docs/recipes/write-setup.md](docs/recipes/write-setup.md). In short:
+
+1. Create a second OAuth client for writes, holding only `devices:core` and the tag `tag:tailkeeper`, and keep its secret in its own secret-manager item. Configure it as `credentials.write` with the `exec` or `oidc` provider. The read client stays read-only, and tailkeeper never resolves the write secret in the resident process.
+2. Generate a signing key (`ssh-keygen -t ed25519-sk -O verify-required` for presence assurance) and list it in an `allowed_signers` file with `namespaces="tailkeeper-plan"` on every line. Point `gate.allowedSigners` at that file. `tailkeeper doctor` reports the binary, the signer list, the write client's scopes and tag, the kill switch and the plans directory.
+3. Call `device_set_tags`. Nothing changes: the tool returns `approval_required` with a plan ID, its digest and its expiry. Read the plan (`tailkeeper plan show <id>`), sign it in a terminal (`tailkeeper plan sign <id> --key <key>`), then apply it (`tailkeeper plan apply <id>`, or the `plan_apply` MCP tool). The child re-reads the device, refuses a changed tag list with `precondition_failed`, sends only the plan's own `POST .../device/{id}/tags`, and records the result. A plan runs once and expires after 24 hours.
+4. `touch <state>/DISABLED` stops every write until you remove it. On macOS the state directory is `~/Library/Application Support/tailkeeper`; on Linux it is `$XDG_STATE_HOME/tailkeeper`, by default `~/.local/state/tailkeeper`.
+
+**Personal mode stops misuse through tool calls only.** Code running as you can edit `allowed_signers`, the gate configuration and the plans directory, remove the kill switch and resolve the write secret through its provider; it can therefore approve and run a plan without you. Sandbox your agent and keep the read and write clients separate; hardened mode (M6) is the answer to same-user code.
+
 ## Use
 
 ```
@@ -254,7 +265,7 @@ Other MCP hosts start the same stdio server. Give them the absolute path of the 
   args = ["mcp"]
   ```
 
-`tailkeeper mcp` takes `--profile reads|core|full` (default: `mcp.profile` from the configuration, else `reads`) and `--enable-alpha` (also advertise the tools for alpha Tailscale features; the configuration's `mcp.enableAlpha` does the same). In 0.x every tool reads, so the three profiles list the same tools; `core` and `full` gain the write tools in M2.
+`tailkeeper mcp` takes `--profile reads|core|full` (default: `mcp.profile` from the configuration, else `reads`) and `--enable-alpha` (also advertise the tools for alpha Tailscale features; the configuration's `mcp.enableAlpha` does the same). `reads` lists the read, local and plan-status tools. `core` and `full` also list the write tools, but only when the selected context has a write credential; without one, MCP hides them and the CLI answers `credential_class_disabled`.
 
 ### Exit codes
 
@@ -269,7 +280,7 @@ Other MCP hosts start the same stdio server. Give them the absolute path of the 
 | 8 | A check you asked for found something (`findings_present`): `doctor` found a failing check, a policy command's `--fail-on` named a kind that its result has, `security explain` found an expectation `unmet`, or `security scan` found an affected or potentially affected finding at or above its threshold, whether or not the scan is complete. That is a deliberate exception for these two commands: 8 outranks 1 here, where the policy commands put 1 first, because most real scans are partial and 1 over 8 would hide their findings, and an unmet expectation is the answer even when others are unknown. |
 | 9 | `acl test` ran, and at least one destination or SSH user did not behave as asked (an `--accept` it cannot reach, or a `--deny` it can); or `acl validate` ran, and a test of the policy or of the invariants failed. That is a failed assertion. |
 
-The design reserves 3, 4, 10 and 11 (denied, precondition failed, approval required, outcome unknown) for the write tools; nothing returns them yet.
+The write slice uses the design's reserved codes: 3 for a denied or invalid approval, 4 for a precondition that failed or a plan that expired or was used, 10 while a plan waits for its signature (`approval_required` is a status, not a failure), and 11 when the child did not report whether the write landed. The other write tools are still to come.
 
 ### Not shown by a live run
 

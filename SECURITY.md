@@ -2,6 +2,21 @@
 
 tailkeeper gives agents read access to a Tailscale tailnet, so a defect in it can expose that tailnet. Please report one privately.
 
+## The write gate in personal mode
+
+0.8.0 adds one write, `device_set_tags`, behind a sealed plan and the `signature` approver. In personal mode the gate's files belong to your user, so **the gate stops misuse that arrives through tool calls; it is not a boundary against code that runs as you** (design §3 and §26). Code with your shell can:
+
+- edit `gate.allowedSigners` or `allowed_signers`, adding a key it controls;
+- edit the gate configuration (`gate.minAssurance`, `gate.plansDir`, the write provider) and the plans directory, replacing a plan between review and signature;
+- delete the kill switch, `<state>/DISABLED`, and start writes again;
+- resolve the write secret through the provider that releases it and use the OAuth client directly.
+
+It can then approve and run a plan without you. What is enforced regardless is the shape of the write: the resident process never holds the write credential; the child re-checks the kill switch, the plan's expiry, its approval and the assurance against the tier; the plan is single-use; the write guard allows GET and exactly the plan's own operation; and the intent and the result are recorded in the audit log. Those controls stop a bug, a retry and an injected tool call; they do not stop the same user. Run agents in a sandbox that cannot write tailkeeper's configuration, state and plans directories or read the secret store, and keep the read and write OAuth clients separate. Hardened mode (M6) moves the write credentials, the gate configuration and the audit key into `tailkeeperd` running as `_tailkeeper`, which is the answer to same-user code.
+
+The plans directory and the files in it hold personal data from the tailnet. tailkeeper creates the directory 0700 and each plan 0600, refuses a directory other users can reach (`config_unsafe`), and `tailkeeper doctor` reports both the directory's mode and any plan file that is not 0600.
+
+`docs/recipes/write-setup.md` gives the owner steps: a write OAuth client holding only `devices:core` and `tag:tailkeeper`, the policy change that lets it own the tags it applies, its own secret-manager item, an `exec` or `oidc` write provider, a security key (`ssh-keygen -t ed25519-sk -O verify-required`) and an `allowed_signers` line with `namespaces="tailkeeper-plan"`.
+
 ## Credential file references
 
 All credential `file:` references, OIDC `tokenFile` inputs and privacy-key file references use the same checked reader as the primary credential file. It refuses symbolic links (on Windows, any reparse point), replaced or non-regular files and files larger than 1 MiB, bounds the read, and checks descriptor metadata again after reading. Hard links are not detected: a second name for a private file is read as the file, and only a process that runs as the same user can make one, so it belongs to the same-user concern below. On Unix the file must be owned by the current user or root, with owner-only permissions; its immediate directory must be owned by the current user or root and not writable by group/others. This is not protection from same-user code or root.

@@ -1,0 +1,290 @@
+package doctor
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/abm9111/tailkeeper/internal/api/apitest"
+	"github.com/abm9111/tailkeeper/internal/app"
+	"github.com/abm9111/tailkeeper/internal/config"
+)
+
+// The two keys a gate fixture lists: one security key, which earns presence, and
+// one software key, which earns only session.
+const (
+	gateSKSigner   = `alice namespaces="tailkeeper-plan" sk-ssh-ed25519@openssh.com AAAA`
+	gateSoftSigner = `bob namespaces="tailkeeper-plan" ssh-ed25519 AAAA`
+)
+
+// fakeVersion is the OpenSSH line the tests give the version seam, so that no test
+// runs a binary from the host.
+const fakeVersion = "OpenSSH_9.9p1, LibreSSL 3.3.6"
+
+// withFakeSSHVersion replaces the version seam for one test.
+func withFakeSSHVersion(t *testing.T, out string, err error) {
+	t.Helper()
+	old := sshVersionFn
+	sshVersionFn = func(context.Context, string) (string, error) { return out, err }
+	t.Cleanup(func() { sshVersionFn = old })
+}
+
+// gateFixture builds an app with a gate configured, a write client record the fake
+// API serves, and every path under one temporary directory. A test changes what it
+// needs and asks Run for the rows.
+type gateFixture struct {
+	f     *apitest.Fake
+	a     *app.App
+	dir   string
+	state string
+	plans string
+}
+
+func newGateFixture(t *testing.T) *gateFixture {
+	t.Helper()
+	dir := t.TempDir()
+	keygen := filepath.Join(dir, "ssh-keygen")
+	if err := os.WriteFile(keygen, []byte("not run; the version seam stands in for it\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	signers := filepath.Join(dir, "allowed_signers")
+	if err := os.WriteFile(signers, []byte(gateSKSigner+"\n"+gateSoftSigner+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plans := filepath.Join(dir, "plans")
+	if err := os.Mkdir(plans, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plans, "0123456789ab.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(dir, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, a := newApp(t, allReadScopes(t))
+	f.JSON("GET", keyPath, 200, `{"id":"test-client-id","keyType":"client"}`)
+	f.JSON("GET", "/api/v2/tailnet/T1234CNTRL/keys/wclient", 200,
+		`{"id":"wclient","keyType":"client","scopes":["devices:core"],"tags":["tag:tailkeeper"]}`)
+	write := &config.Provider{Provider: "oidc", ClientID: "wclient"}
+	a.Loaded = &config.Loaded{
+		Source: config.SourceUser, Path: "/home/u/config.hujson",
+		Dirs: config.Dirs{State: state},
+		Config: config.Config{
+			Gate: config.Gate{AllowedSigners: signers, SSHKeygen: keygen, PlansDir: plans},
+			Contexts: map[string]config.Context{
+				"test": {TailnetID: apitest.Tailnet, Credentials: config.Credentials{Write: write}},
+			},
+		},
+	}
+	a.Context = "test"
+	return &gateFixture{f: f, a: a, dir: dir, state: state, plans: plans}
+}
+
+func (g *gateFixture) signers(t *testing.T, body string) {
+	t.Helper()
+	if err := os.WriteFile(g.a.Loaded.Config.Gate.AllowedSigners, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (g *gateFixture) provider(t *testing.T, p *config.Provider) {
+	t.Helper()
+	a := g.a.Loaded.Config.Contexts["test"]
+	a.Credentials.Write = p
+	g.a.Loaded.Config.Contexts["test"] = a
+}
+
+func (g *gateFixture) run() Report {
+	return Run(context.Background(), Input{App: g.a, Now: now})
+}
+
+// TestTheGateChecksReportEveryGateRow is the table of gate rows: each case changes
+// one part of a configured gate and the table says what the row must then read.
+func TestTheGateChecksReportEveryGateRow(t *testing.T) {
+	withFakeSSHVersion(t, fakeVersion, nil)
+
+	cases := []struct {
+		name   string
+		change func(t *testing.T, g *gateFixture)
+		want   map[string]Status
+		says   map[string]string
+		// windows, when set, replaces want on Windows, which reports no POSIX modes.
+		windows map[string]Status
+	}{
+		{
+			name:   "a configured gate passes every row",
+			change: func(*testing.T, *gateFixture) {},
+			want: map[string]Status{
+				"ssh-keygen": OK, "allowed_signers": OK, "write credential": OK,
+				"write scopes": OK, "kill switch": OK, "plans directory": OK,
+			},
+			says: map[string]string{
+				"ssh-keygen": fakeVersion, "allowed_signers": "hardware-backed",
+				"write scopes": "devices:core", "plans directory": "0700",
+			},
+		},
+		{
+			name: "one software key warns, and asks for a hardware key",
+			change: func(t *testing.T, g *gateFixture) {
+				g.signers(t, gateSoftSigner+"\n")
+			},
+			want: map[string]Status{"allowed_signers": Warn},
+			says: map[string]string{"allowed_signers": "presence"},
+		},
+		{
+			name: "a line without namespaces fails the signer check",
+			change: func(t *testing.T, g *gateFixture) {
+				g.signers(t, "alice ssh-ed25519 AAAA\n")
+			},
+			want: map[string]Status{"allowed_signers": Fail},
+			says: map[string]string{"allowed_signers": "namespaces"},
+		},
+		{
+			name: "an extra scope on the write client warns",
+			change: func(t *testing.T, g *gateFixture) {
+				g.f.JSON("GET", "/api/v2/tailnet/T1234CNTRL/keys/wclient", 200,
+					`{"id":"wclient","keyType":"client","scopes":["devices:core","policy_file"],"tags":["tag:tailkeeper"]}`)
+			},
+			want: map[string]Status{"write scopes": Warn},
+			says: map[string]string{"write scopes": "policy_file"},
+		},
+		{
+			name: "a write client with no tag warns",
+			change: func(t *testing.T, g *gateFixture) {
+				g.f.JSON("GET", "/api/v2/tailnet/T1234CNTRL/keys/wclient", 200,
+					`{"id":"wclient","keyType":"client","scopes":["devices:core"]}`)
+			},
+			want: map[string]Status{"write scopes": Warn},
+			says: map[string]string{"write scopes": "tag:tailkeeper"},
+		},
+		{
+			name: "an exec write client cannot have its scopes listed here",
+			change: func(t *testing.T, g *gateFixture) {
+				g.provider(t, &config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}})
+			},
+			want: map[string]Status{"write credential": OK, "write scopes": Info},
+			says: map[string]string{"write scopes": "tag:tailkeeper"},
+		},
+		{
+			name: "no write credential says writes are off",
+			change: func(t *testing.T, g *gateFixture) {
+				g.provider(t, nil)
+			},
+			want: map[string]Status{"write credential": Info, "write scopes": NA},
+		},
+		{
+			name: "the kill switch being on stops writes",
+			change: func(t *testing.T, g *gateFixture) {
+				if err := os.WriteFile(filepath.Join(g.state, "DISABLED"), []byte("on\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: map[string]Status{"kill switch": Warn},
+			says: map[string]string{"kill switch": "DISABLED"},
+		},
+		{
+			name: "a plans directory other users can reach fails",
+			change: func(t *testing.T, g *gateFixture) {
+				if err := os.Chmod(g.plans, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want:    map[string]Status{"plans directory": Fail},
+			windows: map[string]Status{"plans directory": Info},
+			says:    map[string]string{"plans directory": "chmod 700"},
+		},
+		{
+			name: "a keygen that is not there fails",
+			change: func(t *testing.T, g *gateFixture) {
+				if err := os.Remove(g.a.Loaded.Config.Gate.SSHKeygen); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: map[string]Status{"ssh-keygen": Fail},
+			says: map[string]string{"ssh-keygen": "gate.sshKeygen"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGateFixture(t)
+			tc.change(t, g)
+			r := g.run()
+			want := tc.want
+			if runtime.GOOS == "windows" && tc.windows != nil {
+				want = tc.windows
+			}
+			for name, want := range want {
+				if c := checkOf(t, r, name); c.Status != want {
+					t.Errorf("%s = %+v, want status %s", name, c, want)
+				}
+			}
+			for name, text := range tc.says {
+				if c := checkOf(t, r, name); !strings.Contains(c.Detail+" "+c.Hint, text) {
+					t.Errorf("%s = %+v, want it to mention %q", name, c, text)
+				}
+			}
+		})
+	}
+}
+
+// A gate that names neither a write credential nor an allowed_signers file is not
+// checked: every row says it was skipped, and none reads as a pass.
+func TestAnUnconfiguredGateSkipsItsRows(t *testing.T) {
+	withFakeSSHVersion(t, fakeVersion, nil)
+	f, a := newApp(t, allReadScopes(t))
+	f.JSON("GET", keyPath, 200, `{"id":"test-client-id","keyType":"client"}`)
+	r := Run(context.Background(), Input{App: a, Now: now})
+	for _, name := range []string{"ssh-keygen", "allowed_signers", "write credential", "write scopes", "kill switch", "plans directory"} {
+		if c := checkOf(t, r, name); c.Status != NA || !strings.Contains(c.Detail, "skipped") {
+			t.Errorf("%s = %+v, want a skipped row", name, c)
+		}
+	}
+}
+
+// A version that cannot be read warns with the reason, and never with a value.
+func TestAnUnreadableSSHVersionWarns(t *testing.T) {
+	withFakeSSHVersion(t, "", errors.New("exit status 127"))
+	g := newGateFixture(t)
+	r := g.run()
+	c := checkOf(t, r, "ssh-keygen")
+	if c.Status != Warn || !strings.Contains(c.Detail, "version") || !strings.Contains(c.Detail, "exit status 127") {
+		t.Errorf("ssh-keygen = %+v", c)
+	}
+}
+
+// With no write provider the plans directory is still created and read: a person
+// checks the gate before they provision the client.
+func TestThePlansDirectoryIsCheckedWithoutAWriteProvider(t *testing.T) {
+	withFakeSSHVersion(t, fakeVersion, nil)
+	g := newGateFixture(t)
+	g.provider(t, nil)
+	if err := os.WriteFile(filepath.Join(g.plans, "0123456789ab.used"), []byte("used\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := g.run()
+	if c := checkOf(t, r, "plans directory"); c.Status != OK {
+		t.Errorf("plans directory = %+v, want OK for a private directory", c)
+	}
+}
+
+// A plans file another user can read fails the directory row: a plan holds
+// personal data (design §9.6).
+func TestAPlanFileOpenToOtherUsersFailsThePlansRow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports no POSIX modes")
+	}
+	withFakeSSHVersion(t, fakeVersion, nil)
+	g := newGateFixture(t)
+	if err := os.Chmod(filepath.Join(g.plans, "0123456789ab.json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := checkOf(t, g.run(), "plans directory")
+	if c.Status != Fail || !strings.Contains(c.Detail, "0600") || !strings.Contains(c.Hint, "chmod 600") {
+		t.Errorf("plans directory = %+v, want a failure naming the file mode", c)
+	}
+}
