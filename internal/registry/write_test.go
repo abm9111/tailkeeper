@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/abm9111/tailkeeper/internal/platform"
 )
 
 // writeMeta is a complete write tool: the write credential, a plan receipt and
@@ -64,7 +66,7 @@ func TestReadsProfileListsNoWriteTool(t *testing.T) {
 	for _, c := range []struct {
 		profile string
 		want    bool
-	}{{"reads", false}, {"core", true}, {"full", true}} {
+	}{{"reads", false}, {"core", platform.Plans}, {"full", platform.Plans}} {
 		list, err := r.Profile(c.profile, false)
 		if err != nil {
 			t.Fatal(err)
@@ -99,8 +101,8 @@ func TestProfileWithHidesWriteWithoutCredential(t *testing.T) {
 				found = true
 			}
 		}
-		if found != enabled {
-			t.Errorf("ProfileWith(full, writeEnabled=%v) lists the write tool: %v", enabled, found)
+		if want := enabled && platform.Plans; found != want {
+			t.Errorf("ProfileWith(full, writeEnabled=%v) lists the write tool: %v, want %v", enabled, found, want)
 		}
 	}
 }
@@ -133,7 +135,7 @@ func TestCoreOnlyToolIsNotInTheReadsProfile(t *testing.T) {
 	for _, tool := range core {
 		found = found || tool.Meta.Name == "plan_status"
 	}
-	if !found {
-		t.Fatal("a CoreOnly tool is not in the core profile")
+	if found != platform.Plans {
+		t.Fatalf("a CoreOnly tool in the core profile: %v, want %v (plans run on this platform: %v)", found, platform.Plans, platform.Plans)
 	}
 }
