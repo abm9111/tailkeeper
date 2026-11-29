@@ -59,6 +59,11 @@ const (
 	LocalRateLimited        Code = "local_rate_limited"
 	LocalCommandFailed      Code = "local_command_failed"
 
+	// Plan errors (design §9).
+	PlanExpired Code = "plan_expired"
+	PlanUsed    Code = "plan_used"
+	PlanInvalid Code = "plan_invalid"
+
 	Internal       Code = "internal_error"
 	OutputWithheld Code = "output_withheld"
 )
@@ -135,6 +140,8 @@ func ExitCode(err error) int {
 		return 7
 	case FindingsPresent:
 		return 8
+	case PlanExpired, PlanUsed, PlanInvalid:
+		return 4
 	default:
 		return 1
 	}

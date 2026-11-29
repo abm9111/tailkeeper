@@ -44,6 +44,10 @@ var programHints = map[Code]string{
 	LocalRateLimited:        "Wait a minute, then retry once: local commands are limited to 30 per minute.",
 	LocalCommandFailed:      "Read the message and do not retry the same call unchanged.",
 
+	PlanExpired: "Do not retry: the plan is older than its lifetime; make a new plan from the current state.",
+	PlanUsed:    "Do not retry: a plan runs once; make a new plan for another change.",
+	PlanInvalid: "Do not retry: the plan file is missing, malformed or altered; make a new plan.",
+
 	Internal:       "Do not retry: report it to the owner with the output of `tailkeeper version`.",
 	OutputWithheld: "Do not retry: a credential-shaped value was found in the output and withheld; report it to the owner.",
 }

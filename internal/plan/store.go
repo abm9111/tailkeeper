@@ -1,0 +1,183 @@
+package plan
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/abm9111/tailkeeper/internal/safefile"
+	"github.com/abm9111/tailkeeper/internal/tkerr"
+)
+
+// Store holds plans as files in one directory: <id>.json, mode 0600 in a
+// directory of mode 0700 (design §9.6). Now is the clock expiry is judged by; nil
+// means time.Now.
+type Store struct {
+	Dir string
+	Now func() time.Time
+}
+
+func (s Store) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// Save writes p as canonical JSON under its ID. The directory is created 0700 and
+// the file 0600, and an existing file is never replaced: a plan is written once,
+// sealed, and a second plan cannot take its ID.
+func (s Store) Save(p Plan) error {
+	if !idPattern.MatchString(p.ID) {
+		return invalidID(p.ID)
+	}
+	if p.Digest == "" {
+		return tkerr.New(tkerr.PlanInvalid, "the plan has no digest", "seal the plan with plan.Seal before saving it")
+	}
+	want, err := Digest(p)
+	if err != nil {
+		return tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "")
+	}
+	if want != p.Digest {
+		return tkerr.New(tkerr.PlanInvalid, "the plan digest does not match its contents", "seal the plan again with plan.Seal")
+	}
+	data, err := Canonical(p)
+	if err != nil {
+		return tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "")
+	}
+	if err := s.prepareDir(); err != nil {
+		return err
+	}
+	return safefile.WritePrivate(s.path(p.ID), data, nil)
+}
+
+// Load reads the plan with this ID. It refuses an ID of another shape, a file
+// that is not the canonical encoding of its plan or whose digest does not match
+// it, and a plan past its expiry.
+func (s Store) Load(id string) (Plan, error) {
+	if !idPattern.MatchString(id) {
+		return Plan{}, invalidID(id)
+	}
+	data, err := safefile.ReadPrivate(s.path(id))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Plan{}, tkerr.New(tkerr.PlanInvalid, "there is no plan with ID "+id, "list the plans, or make a new plan")
+		}
+		return Plan{}, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var p Plan
+	if err := dec.Decode(&p); err != nil {
+		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the plan file is not a plan", "make a new plan")
+	}
+	if err := endsAtEOF(dec); err != nil {
+		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the plan file holds more than one JSON value", "make a new plan")
+	}
+	canonical, err := Canonical(p)
+	if err != nil {
+		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "make a new plan")
+	}
+	if !bytes.Equal(canonical, data) {
+		return Plan{}, tkerr.New(tkerr.PlanInvalid, "the plan file is not in canonical form", "make a new plan")
+	}
+	want, err := Digest(p)
+	if err != nil {
+		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "make a new plan")
+	}
+	if p.Digest == "" || want != p.Digest {
+		return Plan{}, tkerr.New(tkerr.PlanInvalid, "the plan digest does not match its contents", "make a new plan")
+	}
+	if !p.Expires.IsZero() && s.now().After(p.Expires) {
+		return Plan{}, tkerr.New(tkerr.PlanExpired, fmt.Sprintf("plan %s expired at %s", id, p.Expires.UTC().Format(time.RFC3339)), "make a new plan from the current state")
+	}
+	return p, nil
+}
+
+// SignedPath returns the file a plan's signature is read from, or "" for an ID of
+// the wrong shape, which could otherwise name a path outside the plans
+// directory.
+func (s Store) SignedPath(id string) string {
+	if !idPattern.MatchString(id) {
+		return ""
+	}
+	return filepath.Join(s.Dir, id+".json.sig")
+}
+
+// MarkUsed records that the plan has run. The marker is created exclusively, so a
+// second attempt is refused with plan_used: a plan is single-use.
+func (s Store) MarkUsed(id string) error {
+	if !idPattern.MatchString(id) {
+		return invalidID(id)
+	}
+	if err := s.prepareDir(); err != nil {
+		return err
+	}
+	marker := filepath.Join(s.Dir, id+".used")
+	if _, err := os.Lstat(marker); err == nil {
+		return used(id)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot inspect the plan marker", "")
+	}
+	err := safefile.WritePrivate(marker, []byte("used\n"), nil)
+	if err == nil {
+		return nil
+	}
+	// A concurrent caller may have created the marker between the check and the
+	// write; the non-overwriting publish refuses the second one, and this is what
+	// that refusal means.
+	if _, statErr := os.Lstat(marker); statErr == nil {
+		return used(id)
+	}
+	return err
+}
+
+func (s Store) path(id string) string { return filepath.Join(s.Dir, id+".json") }
+
+// prepareDir creates the plans directory and refuses one that other users can
+// reach: a plan holds personal data (design §9.6).
+func (s Store) prepareDir() error {
+	if s.Dir == "" {
+		return tkerr.New(tkerr.PlanInvalid, "the plan store has no directory", "configure the state directory")
+	}
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot create the plans directory", "")
+	}
+	fi, err := os.Stat(s.Dir)
+	if err != nil {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot inspect the plans directory", "")
+	}
+	if !fi.IsDir() {
+		return tkerr.New(tkerr.ConfigUnsafe, "the plans path is not a directory", "name a directory for the plans")
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return tkerr.New(tkerr.ConfigUnsafe, "the plans directory is accessible to other users", "run chmod 700 on the plans directory")
+	}
+	return nil
+}
+
+func endsAtEOF(dec *json.Decoder) error {
+	var extra any
+	err := dec.Decode(&extra)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return errors.New("a second JSON value follows the plan")
+	}
+	return err
+}
+
+func invalidID(id string) error {
+	return tkerr.New(tkerr.PlanInvalid, fmt.Sprintf("the plan ID %q is not 12 lowercase hexadecimal digits", id), "use the ID from the tool result, or make a new plan")
+}
+
+func used(id string) error {
+	return tkerr.New(tkerr.PlanUsed, "plan "+id+" has already been used", "a plan runs once; make a new plan for another change")
+}
