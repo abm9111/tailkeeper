@@ -1,6 +1,6 @@
 # tailkeeper threat model
 
-This is section 3 of the design (`docs/design.md`), published on its own as the design requires. Section numbers in it refer to that document. It describes the whole design, including the approval gate and hardened mode, which later milestones build. 0.8.0 ships the first slice of the write path: one write tool, `device_set_tags`, behind a sealed plan and the `signature` approver, with the gate re-checked in the child and every step audited. Bundles, the other approvers, undo, secret sinks and hardened mode do not exist yet.
+This is section 3 of the design (`docs/design.md`), published on its own as the design requires. Section numbers in it refer to that document. It describes the whole design, including the approval gate and hardened mode, which later milestones build. 0.8.0 ships the first slice of the write path: one write tool, `device_set_tags`, behind a sealed plan and the `signature` approver. The parent verifies the signature over the sealed plan file bytes and the child verifies it again, the gate is re-checked in the child, a plan is single-use in both, and every step is audited. Bundles, the other approvers, undo, secret sinks and hardened mode do not exist yet.
 
 ## Assets
 

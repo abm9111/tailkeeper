@@ -15,6 +15,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/app"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/gate"
+	"github.com/abm9111/tailkeeper/internal/safefile"
 	"github.com/abm9111/tailkeeper/internal/signer"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 	"github.com/abm9111/tailkeeper/internal/tools"
@@ -114,10 +115,12 @@ func allowedSignersCheck(r *Report, path string, writeConfigured bool) {
 			`set gate.allowedSigners to the absolute path of an allowed_signers file, with namespaces="`+signer.NamespacePlan+`" on every line`)
 		return
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // G304: the owner configured this path, and only its parse and counts are shown
+	// The signer list decides who may approve a write, so it is read through the
+	// checked private-file reader: a regular file the owner owns that group and
+	// others cannot write. A list another account can edit is no gate at all.
+	data, err := safefile.Read(path, safefile.Options{Code: tkerr.ConfigUnsafe, Verify: config.OwnedBy(os.Getuid())})
 	if err != nil {
-		r.addErr("allowed_signers", Fail, tkerr.Wrap(tkerr.ConfigUnsafe, err, "cannot read the allowed_signers file: "+maskRow(err.Error()),
-			"check the file's path and permissions"))
+		r.addErr("allowed_signers", Fail, err)
 		return
 	}
 	signers, err := signer.ParseAllowed(data)
@@ -232,7 +235,8 @@ func killSwitchCheck(r *Report, stateDir string) {
 		return
 	}
 	path := gate.KillSwitchPath(stateDir)
-	_, err := os.Stat(path)
+	// Lstat, as the gate uses: a dangling or any DISABLED entry stops writes.
+	_, err := os.Lstat(path)
 	switch {
 	case err == nil:
 		r.add("kill switch", Warn, "on: every write is stopped because DISABLED is present at "+maskRow(path),

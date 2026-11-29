@@ -204,7 +204,7 @@ func (s Store) ClaimRun(id string) error {
 		return err
 	}
 	path := filepath.Join(s.Dir, id+".ran")
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: path is built from a validated plan ID in the private plans directory
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return used(id)

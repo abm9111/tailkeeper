@@ -87,6 +87,8 @@ One subtest skips outside CI only, so it is in neither list: the `symlink` case 
 - `TestUnsafeConfigurationRefusesEverything` (`internal/app`): Windows has no strict mode (`docs/design.md` §4).
 - `TestOpenTightensExistingModes` (`internal/audit`): Windows reports no POSIX modes: `os.Chmod` only sets the read-only attribute there.
 - `TestExecSpawnerKeepsTheWrapperAndMarksTheChild` (`internal/executor`): starts a POSIX shell script to show the child's environment and argv.
+- `TestADanglingKillSwitchSymlinkWarns` (`internal/doctor`): a Windows account without the symlink privilege cannot make the dangling marker.
+- `TestAllowedSignersOpenToOtherWritersFailsTheRow` (`internal/doctor`): Windows reports no POSIX group/other write modes.
 - `TestAuditRotate` (`internal/cli`): `audit rotate` needs the file lock, which Windows does not have yet.
 - `TestAuditVerifyWarnsAboutAMissingArchive` (`internal/cli`): `audit rotate` needs the file lock, which Windows does not have yet.
 - `TestAuditVerifyEscapesTheNamesItPrints` (`internal/cli`): Windows refuses a control character in a directory name, which the test creates.

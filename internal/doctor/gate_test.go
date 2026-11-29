@@ -288,3 +288,36 @@ func TestAPlanFileOpenToOtherUsersFailsThePlansRow(t *testing.T) {
 		t.Errorf("plans directory = %+v, want a failure naming the file mode", c)
 	}
 }
+
+// A signer list group or others can write is no gate: the row fails, as reading
+// it for a verification would.
+func TestAllowedSignersOpenToOtherWritersFailsTheRow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports no POSIX modes")
+	}
+	withFakeSSHVersion(t, fakeVersion, nil)
+	g := newGateFixture(t)
+	if err := os.Chmod(g.a.Loaded.Config.Gate.AllowedSigners, 0o622); err != nil {
+		t.Fatal(err)
+	}
+	c := checkOf(t, g.run(), "allowed_signers")
+	if c.Status != Fail || !strings.Contains(c.Hint, "chmod") {
+		t.Errorf("allowed_signers = %+v, want a failure with a chmod fix", c)
+	}
+}
+
+// A dangling kill switch symlink is present: the row warns, as the gate stops.
+func TestADanglingKillSwitchSymlinkWarns(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows refuses a symbolic link without a privilege")
+	}
+	withFakeSSHVersion(t, fakeVersion, nil)
+	g := newGateFixture(t)
+	if err := os.Symlink(filepath.Join(g.state, "missing"), filepath.Join(g.state, "DISABLED")); err != nil {
+		t.Fatal(err)
+	}
+	c := checkOf(t, g.run(), "kill switch")
+	if c.Status != Warn || !strings.Contains(c.Detail, "on") {
+		t.Errorf("kill switch = %+v, want a warning that it is on", c)
+	}
+}

@@ -88,13 +88,13 @@ tailkeeper plan sign <id> --key ~/.ssh/id_ed25519_sk
 tailkeeper plan apply <id>
 ```
 
-`plan show` prints the summary, the effects, the tier, the pre-image and the operation; read it against what you asked for. `plan sign` asks you to type the plan ID in a terminal, so an agent cannot answer for you. `plan apply` re-reads the device, refuses a changed tag list with `precondition_failed` (exit 4), sends only the plan's own `POST .../device/{id}/tags`, then reads the device back. An agent can call `plan_apply` after you sign; the signature is checked again immediately before the write, together with the kill switch and the expiry.
+`plan show` prints the whole plan: its ID and digest, the context and masked tailnet, the requester, its creation and expiry, the tool, tier, flags, effects, device ID, the current tags and the new ones, the scopes, the credential, the precondition and the operations. `plan sign` prints the same plan, then asks you to type the plan ID on the controlling terminal, so an agent cannot answer for you; it signs the sealed plan file bytes. `plan apply` verifies that signature over those bytes, re-checks the gate and claims the plan before it starts a child. The child verifies the signature again, refuses a plan whose parent did not record its intent, and takes a single-use run marker before it sends anything. It re-reads the device, refuses a changed tag list with `precondition_failed` (exit 4), sends only the plan's own `POST .../device/{id}/tags`, then reads the device back; a read-back that does not hold the plan's tags is `outcome_unknown`, not `failed`. An agent can call `plan_apply` after you sign.
 
 A plan is single-use (`plan_used`) and expires after 24 hours. If the child's outcome is unknown, the result says so (`outcome_unknown`, exit 11) and reports whether the tags landed; tailkeeper does not retry a write.
 
 ## 9. The kill switch
 
-Create `<state>/DISABLED` to stop every write at once; remove it to allow writes again. On macOS the state directory is `~/Library/Application Support/tailkeeper`, on Linux `$XDG_STATE_HOME/tailkeeper` (default `~/.local/state/tailkeeper`), unless `gate.plansDir` moves the plans elsewhere. A marker that cannot be read also stops writes: the gate fails closed.
+Create `<state>/DISABLED` to stop every write at once; remove it to allow writes again. The state directory is fixed from your home directory and never follows `XDG_STATE_HOME` or another variable: `~/Library/Application Support/tailkeeper/state` on macOS, `~/.local/state/tailkeeper` elsewhere. The default plans directory is `<state>/plans`, unless `gate.plansDir` moves it. A marker that cannot be read, including a dangling symbolic link, also stops writes: the gate fails closed.
 
 ## What this slice does not do
 

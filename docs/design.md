@@ -285,7 +285,8 @@ The registry refuses to start on a tool missing any of them.
 
 - `<area>_<verb>`, plural area for lists. The CLI maps `device_rename` to `tailkeeper devices rename`.
 - MCP annotations from the effective base tier; irreversible and escalation tools carry `_meta["anthropic/requiresUserInteraction"] = true`; list tools (outputs with a row field) carry `_meta["anthropic/maxResultSizeChars"] = 200000`. Annotations are advisory; the gate is the control.
-- Profiles trim what the MCP server advertises: `reads` (read, local, offline, composite reads, `plan_status`), `core` (adds reversible writes for devices, ACL, DNS, services, webhooks, JIT request/revoke, plan and bundle control), `full` (everything GA and beta). `--enable-alpha` adds alpha tools (OAuth apps, `acl_history`). Profiles are a context-budget control on stdio; on HTTP (v1.1) scopes are enforced at call time.
+- Profiles trim what the MCP server advertises: `reads` (read, local, offline and composite reads), `core` (adds reversible writes for devices, ACL, DNS, services, webhooks, JIT request/revoke, plan and bundle control), `full` (everything GA and beta). `--enable-alpha` adds alpha tools (OAuth apps, `acl_history`). Profiles are a context-budget control on stdio; on HTTP (v1.1) scopes are enforced at call time.
+- 0.8.0 note: `plan_status` and `plan_apply` are in `core` and `full`, not `reads`. This is a byte-budget decision (owner rule): the reads profile's MCP definition budget stays at 112,051 bytes, and plan control is not a read a host pays for on every turn.
 
 ## 6. Tool catalogue
 
@@ -698,6 +699,8 @@ For `sk-` keys, tailkeeper requires the user-presence flag in the signature blob
 3. asks for confirmation;
 4. signs.
 
+0.8.0 note: `plan sign` signs the canonical bytes of the sealed plan file (the plan with its digest, and without an approval or a result); `plan apply` verifies that signature over the same bytes, and the child verifies it again before it re-checks the gate.
+
 Signing on another machine requires the plan file and tailkeeper (or the small stand-alone `plan-render` tool shipped beside it) on that machine. Signing a bare digest with `ssh-keygen -Y sign` is possible, because OpenSSH cannot prevent it, and the documentation calls it blind signing and tells owners not to do it: an agent could show a harmless summary next to the digest of a different plan.
 
 ### 9.5 Outcomes
@@ -714,7 +717,7 @@ Writes are never retried automatically.
 
 ### 9.6 Storage and sensitivity
 
-Plans live in the state directory (`~/Library/Application Support/tailkeeper/plans`, `$XDG_STATE_HOME/tailkeeper/plans`), mode 0600 in a 0700 directory. Policy text in plans contains user emails (`docs: integrations/github/gitops`: policy files contain personal data), so plans are marked `contains-pii`. `plan show --redact-emails` redacts the display, never the signed bytes. CI recipes keep plans in private artifact stores; a public repository must never upload them. `plans prune` removes plans older than the retention window.
+Plans live in the state directory (`~/Library/Application Support/tailkeeper/state/plans` on macOS, `~/.local/state/tailkeeper/plans` elsewhere; the state directory comes from the home directory only, never from `XDG_STATE_HOME`), mode 0600 in a 0700 directory. Policy text in plans contains user emails (`docs: integrations/github/gitops`: policy files contain personal data), so plans are marked `contains-pii`. `plan show --redact-emails` redacts the display, never the signed bytes. CI recipes keep plans in private artifact stores; a public repository must never upload them. `plans prune` removes plans older than the retention window.
 
 ### 9.7 Undo
 
