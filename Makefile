@@ -10,7 +10,7 @@ GORELEASER  := github.com/goreleaser/goreleaser/v2@v2.18.2
 BINDIR      ?= $(HOME)/.local/bin
 TEST_TIMEOUT ?= 300s
 
-.PHONY: build install test cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
+.PHONY: build install test swift-test cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
 
 # Every go command a recipe runs refuses to change go.mod or go.sum, whatever GOFLAGS the
 # environment or the command line carries (a stray -mod=mod) and even if a vendor/
@@ -60,6 +60,18 @@ install:
 # TestTheGuardDeadlinesAreUnderTheirTimeouts checks these bindings and recipes.
 test:
 	env -u TAILKEEPER_LIVE $(GO) test -race -count=1 -timeout "$(TEST_TIMEOUT)" ./...
+
+# The Swift tests of the macOS approver helper. SWIFT_TEST_FLAGS adds flags to
+# swift test, for example --disable-sandbox on a host that forbids sandbox-exec;
+# it is empty by default, so SwiftPM keeps its build sandbox. Other hosts skip,
+# so `make verify` stays portable.
+SWIFT_TEST_FLAGS ?=
+swift-test:
+ifeq ($(shell uname -s),Darwin)
+	swift test --package-path macos/Approver $(SWIFT_TEST_FLAGS)
+else
+	@echo "swift-test: skipped (macOS only)"
+endif
 
 # Statement coverage of every package by every test, the end-to-end runs of the
 # built binary included (cmd/tailkeeper builds it with -cover when go test collects
