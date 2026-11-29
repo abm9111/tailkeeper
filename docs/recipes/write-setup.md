@@ -41,6 +41,14 @@ The wrapper is an absolute path, its argument list ends with `--`, and the file 
 
 On Windows the `exec` provider is not available; use `oidc` with a federated identity, or start tailkeeper under the wrapper yourself and use `env` for the read class only.
 
+For an MCP host (Claude Code, Claude Desktop and others) to list `device_set_tags`, `plan_status` and `plan_apply`, set the profile to `core` (or `full`) in the same configuration file:
+
+```hujson
+"mcp": {"profile": "core"}
+```
+
+The default profile, `reads`, never lists a write or plan tool, and `core` lists the write tools only for a context that has a write credential. `tailkeeper mcp --profile core` does the same for one server. Restart the MCP host after the change, so it reads the new tool list.
+
 ## 5. Generate the signing key
 
 An SSH signature is the only approver in this slice. A security key, with user presence required, earns `presence` assurance; a software key earns `session`:
