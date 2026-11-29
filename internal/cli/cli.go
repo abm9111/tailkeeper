@@ -29,6 +29,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/docsgen"
 	"github.com/abm9111/tailkeeper/internal/doctor"
+	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/mcpserver"
 	"github.com/abm9111/tailkeeper/internal/registry"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
@@ -66,6 +67,11 @@ type Runner struct {
 	// is a terminal (a character device when nil).
 	Getenv     func(string) string
 	IsTerminal func(io.Writer) bool
+	// Ask reads one confirmation line for a command that needs a person at the
+	// terminal. nil reads Stdin, which must then be a terminal.
+	Ask func(prompt string) (string, error)
+	// Spawn runs a plan's child; nil runs it as a real process.
+	Spawn executor.Spawner
 }
 
 func (r *Runner) buildTool(ctx context.Context, name string, credential registry.Credential) (*app.App, error) {
@@ -135,32 +141,47 @@ func (r *Runner) run(ctx context.Context, args []string) int {
 		return 2
 	}
 	switch rest[0] {
+	case "plan":
+		return r.plan(ctx, g, rest[1:])
+	case "__exec-plan":
+		return r.execPlan(ctx, g, rest[1:])
+	}
+	if code, done := r.builtin(ctx, g, rest); done {
+		return code
+	}
+	return r.tool(ctx, g, rest)
+}
+
+// builtin runs the commands that are not tools. done is false only when rest names
+// a tool's area and verb.
+func (r *Runner) builtin(ctx context.Context, g globals, rest []string) (code int, done bool) {
+	switch rest[0] {
 	case "help", "-h", "--help":
 		r.usage(r.Stdout)
-		return 0
+		return 0, true
 	case "version":
 		return r.print(g.json, map[string]string{"version": version.Version}, func(w io.Writer) error {
 			_, err := fmt.Fprintln(w, "tailkeeper "+version.Version)
 			return err
-		})
+		}), true
 	case "docs":
-		return r.docs(g, rest[1:])
+		return r.docs(g, rest[1:]), true
 	case "scopes":
-		return r.scopes(g, rest[1:])
+		return r.scopes(g, rest[1:]), true
 	case "mcp":
-		return r.mcp(ctx, g, rest[1:])
+		return r.mcp(ctx, g, rest[1:]), true
 	case "doctor":
-		return r.doctor(ctx, g, rest[1:])
+		return r.doctor(ctx, g, rest[1:]), true
 	case "probe-acl":
 		if r.Probe != nil {
-			return r.probeACL(ctx, g, rest[1:])
+			return r.probeACL(ctx, g, rest[1:]), true
 		}
 	case "audit":
 		if len(rest) > 1 && (rest[1] == "verify" || rest[1] == "tail" || rest[1] == "rotate") {
-			return r.audit(ctx, g, rest[1], rest[2:])
+			return r.audit(ctx, g, rest[1], rest[2:]), true
 		}
 	}
-	return r.tool(ctx, g, rest)
+	return 0, false
 }
 
 // parseGlobals reads --context and --json placed before the command.

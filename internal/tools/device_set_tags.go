@@ -46,7 +46,16 @@ func (in DeviceSetTagsInput) Check() error {
 // normalizeTags sorts and dedupes tags, and refuses one of the wrong shape or a
 // set over the limit.
 func normalizeTags(tags []string) ([]string, error) {
-	out := append([]string(nil), tags...)
+	// The command line's --tags takes a comma-separated list as well as being
+	// repeatable; no valid tag holds a comma or a space.
+	var out []string
+	for _, tag := range tags {
+		for _, part := range strings.Split(tag, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+	}
 	for _, tag := range out {
 		if !planTagRE.MatchString(tag) {
 			return nil, validationf("tags must look like tag:name, in lowercase")

@@ -35,7 +35,6 @@
 17	internal/audit/rotate.go	(*Log).Rotate
 24	internal/cli/cli.go	(*Runner).audit
 17	internal/cli/cli.go	(*Runner).doctor
-18	internal/cli/cli.go	(*Runner).run
 45	internal/cli/cli.go	(*Runner).tool
 20	internal/cli/flags.go	(*binding).addCLI
 32	internal/cli/flags.go	(*binding).arguments

@@ -125,6 +125,7 @@ func (s *stubApp) RecordResult(plan.Plan, plan.Result) error {
 }
 func (s *stubApp) GateConfig() (config.Gate, string)      { return s.gate, s.state }
 func (s *stubApp) WriteProvider() (config.Provider, bool) { return s.provider, true }
+func (s *stubApp) ContextName() string                    { return "p" }
 
 func newStub() *stubApp {
 	return &stubApp{provider: config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}}, state: ""}

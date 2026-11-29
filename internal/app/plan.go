@@ -32,6 +32,14 @@ func (a *App) GateConfig() (config.Gate, string) {
 	return a.Loaded.Config.Gate, a.Loaded.Dirs.State
 }
 
+// ContextName is the selected configuration context's name.
+func (a *App) ContextName() string {
+	if a == nil {
+		return ""
+	}
+	return a.Context
+}
+
 // WriteProvider returns the selected context's write provider.
 func (a *App) WriteProvider() (config.Provider, bool) {
 	if a == nil || a.Loaded == nil {

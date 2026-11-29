@@ -40,6 +40,9 @@ type App interface {
 	GateConfig() (config.Gate, string)
 	// WriteProvider returns the selected context's write provider, when it has one.
 	WriteProvider() (config.Provider, bool)
+	// ContextName is the selected configuration context, passed to the child so it
+	// loads the same gate settings and write provider.
+	ContextName() string
 }
 
 // Spawner starts the child and returns what it wrote to standard output. Tests
@@ -107,14 +110,18 @@ func spawnChild(ctx context.Context, a App, spawn Spawner, id string) ([]byte, e
 	if provider.Provider == "exec" {
 		wrapper = provider.Command
 	}
-	return spawn(ctx, wrapper, self, []string{"__exec-plan", id})
+	args := []string{"__exec-plan", id}
+	if name := a.ContextName(); name != "" {
+		args = []string{"--context", name, "__exec-plan", id}
+	}
+	return spawn(ctx, wrapper, self, args)
 }
 
 // execSpawner runs wrapper... self args... with TAILKEEPER_REEXEC=1, so the child
 // knows it was started by the executor and not typed by a person.
 func execSpawner(ctx context.Context, wrapper []string, self string, args []string) ([]byte, error) {
 	argv := append(append(append([]string{}, wrapper...), self), args...)
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // G204: the wrapper is the owner's configured provider and the ID is a plan ID
 	cmd.Env = reexecEnv(os.Environ())
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
@@ -316,7 +323,7 @@ func VerifySignature(ctx context.Context, st plan.Store, cfg config.Gate, p plan
 	if err != nil {
 		return plan.Approval{}, err
 	}
-	data, err := sealedBytes(p)
+	data, err := SealedBytes(p)
 	if err != nil {
 		return plan.Approval{}, err
 	}
@@ -346,8 +353,9 @@ func VerifySignature(ctx context.Context, st plan.Store, cfg config.Gate, p plan
 	return plan.Approval{}, tkerr.New(tkerr.SignatureRequired, "no signature verified", "sign the plan again")
 }
 
-// sealedBytes is the canonical plan as it was saved: no approval and no results.
-func sealedBytes(p plan.Plan) ([]byte, error) {
+// SealedBytes is the canonical plan as it was saved: no approval and no results,
+// which is what a signature covers.
+func SealedBytes(p plan.Plan) ([]byte, error) {
 	q := p
 	q.Approval, q.Results = nil, nil
 	b, err := plan.Canonical(q)
