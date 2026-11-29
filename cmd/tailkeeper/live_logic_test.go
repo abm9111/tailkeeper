@@ -325,7 +325,10 @@ func TestHarnessWithNothingToAnswer(t *testing.T) {
 		t.Errorf("%d fail for %d calls", counts[outcomeFail], l.calls)
 	}
 	for _, r := range l.results {
-		if r.outcome == outcomeFail && r.code != "credential_unavailable" && !strings.HasPrefix(r.code, "local_") {
+		// plan_status needs no credential: with none configured it reports that the
+		// random plan it is asked about does not exist, which is plan_invalid.
+		planMiss := r.tool == "plan_status" && r.code == "plan_invalid"
+		if r.outcome == outcomeFail && !planMiss && r.code != "credential_unavailable" && !strings.HasPrefix(r.code, "local_") {
 			t.Errorf("%s failed with code %q, want credential_unavailable or a local_ code", r.tool, r.code)
 		}
 	}

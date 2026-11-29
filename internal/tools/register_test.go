@@ -12,8 +12,8 @@ import (
 // this list (and docs/tools.md) fails the build.
 var wantTools = []string{
 	"acl_diff", "acl_get", "acl_history", "acl_test", "acl_validate", "audit_log", "contacts_get", "device_get", "device_invite_get", "device_invites_list",
-	"device_posture_attributes", "device_routes", "devices_list", "dns_get", "key_get", "keys_list",
-	"log_streaming_get", "network_flow_logs", "oauth_app_get", "oauth_apps_list",
+	"device_posture_attributes", "device_routes", "device_set_tags", "devices_list", "dns_get", "key_get", "keys_list",
+	"log_streaming_get", "network_flow_logs", "oauth_app_get", "oauth_apps_list", "plan_status",
 	"posture_integration_get", "posture_integrations_list", "service_get", "services_list",
 	"settings_get", "user_get", "user_invite_get", "user_invites_list", "users_list",
 	"webhook_get", "webhooks_list", "tailkeeper_info", "security_scan",
@@ -39,8 +39,8 @@ func TestRegisterAll(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("registered tools differ:\n got %v\nwant %v", got, want)
 	}
-	if tiers[registry.TierRead] != 32 || tiers[registry.TierLocal] != 15 || tiers[registry.TierOffline] != 1 || len(tiers) != 3 {
-		t.Fatalf("tiers = %v, want 32 read, 15 local and 1 offline", tiers)
+	if tiers[registry.TierRead] != 32 || tiers[registry.TierLocal] != 16 || tiers[registry.TierOffline] != 1 || tiers[registry.TierReversible] != 1 || len(tiers) != 4 {
+		t.Fatalf("tiers = %v, want 32 read, 16 local, 1 offline and 1 reversible", tiers)
 	}
 }
 
@@ -54,8 +54,8 @@ func TestReadsProfileHidesAlphaUnlessEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(without) != 46 || len(with) != 48 {
-		t.Fatalf("reads profile: %d tools without alpha, %d with; want 46 and 48", len(without), len(with))
+	if len(without) != 47 || len(with) != 49 {
+		t.Fatalf("reads profile: %d tools without alpha, %d with; want 47 and 49", len(without), len(with))
 	}
 	for _, tool := range without {
 		if tool.Meta.Stage == registry.StageAlpha {
@@ -111,7 +111,7 @@ func TestM072RegistrySnapshotUnchangedForReads(t *testing.T) {
 		"local_serve_status": "local", "local_status": "local", "local_syspolicy": "local",
 		"local_version": "local", "local_whoami": "local", "local_whois": "local",
 		"log_streaming_get": "read", "network_flow_logs": "read", "oauth_app_get": "read",
-		"oauth_apps_list": "read", "posture_integration_get": "read", "posture_integrations_list": "read",
+		"oauth_apps_list": "read", "plan_status": "local", "posture_integration_get": "read", "posture_integrations_list": "read",
 		"security_scan": "read", "service_get": "read", "services_list": "read", "settings_get": "read",
 		"tailkeeper_info": "offline", "user_get": "read", "user_invite_get": "read",
 		"user_invites_list": "read", "users_list": "read", "webhook_get": "read", "webhooks_list": "read",

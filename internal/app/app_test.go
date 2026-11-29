@@ -67,7 +67,7 @@ func TestNoConfigurationKeepsLocalToolsAvailable(t *testing.T) {
 	if code(a.Env.APIErr) != tkerr.ConfigMissing || code(a.Env.LocalErr) != tkerr.LocalBinaryMissing {
 		t.Fatalf("APIErr = %v, LocalErr = %v", a.Env.APIErr, a.Env.LocalErr)
 	}
-	if len(a.Registry.All()) != 48 {
+	if len(a.Registry.All()) != 50 {
 		t.Errorf("registry has %d tools", len(a.Registry.All()))
 	}
 }
@@ -83,8 +83,8 @@ func TestTheAppRegistryHoldsNoOwnerTool(t *testing.T) {
 		if _, ok := a.Registry.Get("security_explain"); ok {
 			t.Error("security_explain is in the app's registry, from which the MCP server is built")
 		}
-		if len(a.Registry.All()) != 48 {
-			t.Errorf("registry has %d tools, want the 48 it had", len(a.Registry.All()))
+		if len(a.Registry.All()) != 50 {
+			t.Errorf("registry has %d tools, want the 50 it has", len(a.Registry.All()))
 		}
 	}
 }

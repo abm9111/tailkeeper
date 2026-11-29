@@ -2,6 +2,10 @@
 
 What each release of tailkeeper changed. Versions follow semantic versioning; until 1.0, a minor release may change the CLI or the MCP tool list.
 
+## 0.8.0 — unreleased
+
+- M2's first write slice adds `device_set_tags` and `plan_status`. `plan_status` is in the reads profile, so the MCP definition byte budget (`toolListBudget`) rises from 112,051 to 113,000 bytes.
+
 ## 0.7.2 — 2026-11-28
 
 Upgrading: `security scan` (fleet and local) and the MCP tool `security_scan` can now exit 8 where 0.7.1 exited 1. A device whose release is on the stable track (an even minor) and below 1.104.4, with facts at most 30 minutes old, is at least `potentially_affected` by TS-2026-016 and TS-2026-017 whether or not it runs Serve, since tailkeeper cannot observe the features they need, and those rules carry no severity, so the findings count at every `--threshold`. There is no waiver: a gate on exit 8 stays red until those devices run 1.104.4 or later. A device on an odd minor, or whose facts are older, stays `unknown` and does not trigger it. `security verify --before` with a pack written by 0.7.1 judges by the new catalog and reports that the catalog changed other rules, with their new findings; `security replay` keeps using the pack's own catalog. The `security_scan` tool description still says that pending rules keep a scan partial; no rule is pending now, and the coverage rows of the result name the real cause. A running MCP server needs a restart to load this release.

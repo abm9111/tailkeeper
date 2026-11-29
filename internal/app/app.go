@@ -215,6 +215,7 @@ func (a *App) connect(ctx context.Context, o Options) (*api.Client, error) {
 		return nil, err
 	}
 	a.Context, a.Tailnet, a.Provider = name, cctx.TailnetID, cctx.Credentials.Read
+	a.Env.Context, a.Env.Tailnet = name, cctx.TailnetID
 	if o.NoCredential {
 		if raw := o.Getenv(privacy.EnvKey); raw != "" {
 			a.Env.Privacy, a.Env.PrivacyErr = privacy.Parse(raw)

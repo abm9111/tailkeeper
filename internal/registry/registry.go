@@ -112,13 +112,13 @@ type Meta struct {
 // with `tailkeeper plan sign` and then applies it with `tailkeeper plan apply`, or
 // an agent calls plan_apply.
 type PlanReceipt struct {
-	Status        string    `json:"status"` // "approval_required"
-	PlanID        string    `json:"plan_id"`
-	Digest        string    `json:"digest"`
-	Expires       time.Time `json:"expires"`
-	EffectiveTier string    `json:"effective_tier"`
-	Summary       string    `json:"summary"`
-	ApproveVia    []string  `json:"approve_via"`
+	Status        string   `json:"status"` // "approval_required"
+	PlanID        string   `json:"plan_id"`
+	Digest        string   `json:"digest"`
+	Expires       string   `json:"expires"`
+	EffectiveTier string   `json:"effective_tier"`
+	Summary       string   `json:"summary"`
+	ApproveVia    []string `json:"approve_via"`
 }
 
 // IsWriteTier reports whether t is a plan-gated write tier: reversible, escalation
@@ -138,6 +138,11 @@ type Env struct {
 	Local    *local.Runner // nil when no tailscale CLI was found; LocalErr says why
 	LocalErr error
 	Config   *config.Loaded
+	// Context and Tailnet name the selected configuration context and its tailnet,
+	// for a tool that records them in a plan. The surface sets them; neither is
+	// ever read from a tool's input.
+	Context string
+	Tailnet string
 	// Privacy names masked values and keys audit-log digests (spec §7.6); nil
 	// when no key was provided, and PrivacyErr then says why if one was malformed.
 	Privacy    *privacy.Key

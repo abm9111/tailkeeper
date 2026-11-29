@@ -1,0 +1,362 @@
+package tools
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/url"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/abm9111/tailkeeper/internal/api"
+	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/registry"
+	"github.com/abm9111/tailkeeper/internal/tkerr"
+)
+
+// planTTL is how long a plan may be approved and applied (design §9.1).
+const planTTL = 24 * time.Hour
+
+// maxPlanTags is the most tags one plan may set: a device with more is not a
+// request this slice accepts.
+const maxPlanTags = 32
+
+var planTagRE = regexp.MustCompile(`^tag:[a-z0-9-]+$`)
+
+// DeviceSetTagsInput asks for one device's tag set to be replaced. Device is a
+// node ID: the child's write guard allows exactly that device's tag operation.
+type DeviceSetTagsInput struct {
+	Device string   `json:"device" jsonschema:"node ID of the device whose tags are replaced"`
+	Tags   []string `json:"tags" jsonschema:"the complete tag set, each tag:name in lowercase"`
+}
+
+// Check refuses a request that cannot make a valid plan, before anything is sent.
+func (in DeviceSetTagsInput) Check() error {
+	if !nodeIDRE.MatchString(in.Device) {
+		return validationf("device must be a node ID")
+	}
+	_, err := normalizeTags(in.Tags)
+	return err
+}
+
+// normalizeTags sorts and dedupes tags, and refuses one of the wrong shape or a
+// set over the limit.
+func normalizeTags(tags []string) ([]string, error) {
+	out := append([]string(nil), tags...)
+	for _, tag := range out {
+		if !planTagRE.MatchString(tag) {
+			return nil, validationf("tags must look like tag:name, in lowercase")
+		}
+	}
+	sort.Strings(out)
+	out = slices.Compact(out)
+	if len(out) > maxPlanTags {
+		return nil, validationf(fmt.Sprintf("a device may carry at most %d tags", maxPlanTags))
+	}
+	return out, nil
+}
+
+// tagProjection is the precondition's hash: SHA-256 of the canonical sorted tag
+// list (design §9.2).
+func tagProjection(tags []string) (string, error) {
+	canonical, err := plan.Canonical(tags)
+	if err != nil {
+		return "", tkerr.Wrap(tkerr.Internal, err, "cannot encode the tag list", "")
+	}
+	sum := sha256.Sum256(canonical)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// deviceForPlan is the part of the device read the planner needs.
+type deviceForPlan struct {
+	NodeID string   `json:"nodeId"`
+	User   string   `json:"user"`
+	Tags   []string `json:"tags"`
+}
+
+// readDeviceForPlan reads one device with the resident read credential.
+func readDeviceForPlan(ctx context.Context, env *registry.Env, id string) (deviceForPlan, error) {
+	c, err := env.RequireAPI()
+	if err != nil {
+		return deviceForPlan{}, err
+	}
+	var d deviceForPlan
+	if err := c.Get(ctx, api.Path("device/%s", id), url.Values{"fields": {"default"}}, &d); err != nil {
+		return deviceForPlan{}, err
+	}
+	return d, nil
+}
+
+// userOwned reports whether the device still belongs to a person. Tagging it
+// drops that identity, which is an irreversible change (design §5.2).
+func userOwned(d deviceForPlan) bool {
+	return d.User != "" && d.User != "tagged-devices"
+}
+
+// planStore is the plans directory of the loaded configuration.
+func planStore(env *registry.Env) (plan.Store, error) {
+	if env == nil || env.Config == nil {
+		return plan.Store{}, tkerr.New(tkerr.PlanInvalid, "no configuration is loaded, so there is no plans directory",
+			"configure a context, or set gate.plansDir")
+	}
+	dir := env.Config.Config.Gate.PlansDir
+	if dir == "" {
+		dir = env.Config.Dirs.State + "/plans"
+	}
+	return plan.Store{Dir: dir, Now: env.Now}, nil
+}
+
+// planRequester is who the plan records: the surface's caller, never a tool
+// argument. A call without a caller (a direct test) is the command line's.
+func planRequester(ctx context.Context) plan.Requester {
+	caller := registry.CallOf(ctx).Caller
+	r := plan.Requester{Kind: caller.Kind, Client: caller.Client}
+	if r.Kind == "" {
+		r.Kind = "cli"
+	}
+	if r.Client == "" {
+		r.Client = "tailkeeper"
+	}
+	return r
+}
+
+// planContext refuses a call with no selected context: a plan names one, and its
+// child reads that context's write provider.
+func planContext(env *registry.Env) (string, error) {
+	if env == nil || env.Context == "" {
+		return "", tkerr.New(tkerr.ConfigInvalid, "no configuration context is selected, so no plan can name one",
+			"pass --context, set TAILKEEPER_CONTEXT, or set defaultContext")
+	}
+	return env.Context, nil
+}
+
+func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput) (registry.PlanReceipt, error) {
+	desired, err := normalizeTags(in.Tags)
+	if err != nil {
+		return registry.PlanReceipt{}, err
+	}
+	d, err := readDeviceForPlan(ctx, env, in.Device)
+	if err != nil {
+		return registry.PlanReceipt{}, err
+	}
+	current := append([]string{}, d.Tags...)
+	sort.Strings(current)
+	if err := checkTagChange(desired, current); err != nil {
+		return registry.PlanReceipt{}, err
+	}
+	p, err := tagPlan(ctx, env, in.Device, desired, current, userOwned(d))
+	if err != nil {
+		return registry.PlanReceipt{}, err
+	}
+	st, err := planStore(env)
+	if err != nil {
+		return registry.PlanReceipt{}, err
+	}
+	if st.Exists(p.ID) {
+		existing, err := st.Load(p.ID)
+		if err != nil {
+			return registry.PlanReceipt{}, err
+		}
+		return receipt(existing), nil
+	}
+	if err := st.Save(p); err != nil {
+		return registry.PlanReceipt{}, err
+	}
+	return receipt(p), nil
+}
+
+// checkTagChange refuses what cannot make a valid plan (design §5.2).
+func checkTagChange(desired, current []string) error {
+	switch {
+	case len(desired) == 0 && len(current) > 0:
+		return validationf("tags cannot be empty on a tagged device: Tailscale cannot give the device back to its user")
+	case slices.Equal(desired, current):
+		return validationf("the device already has these tags")
+	}
+	return nil
+}
+
+// tagEffects is the effect list and effective tier of one change (design §5.2).
+func tagEffects(owned bool, added []string) ([]string, registry.Tier) {
+	switch {
+	case owned:
+		if len(added) > 0 {
+			return []string{"identity_change", "access_grant"}, registry.TierIrreversible
+		}
+		return []string{"identity_change"}, registry.TierIrreversible
+	case len(added) > 0:
+		return []string{"access_grant"}, registry.TierEscalation
+	}
+	return []string{"access_revoke"}, registry.TierReversible
+}
+
+// tagPlan builds and seals one plan from the device's state.
+func tagPlan(ctx context.Context, env *registry.Env, device string, desired, current []string, owned bool) (plan.Plan, error) {
+	ctxName, err := planContext(env)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	args, err := plan.Canonical(DeviceSetTagsInput{Device: device, Tags: desired})
+	if err != nil {
+		return plan.Plan{}, tkerr.Wrap(tkerr.Internal, err, "cannot encode the plan's arguments", "")
+	}
+	requester := planRequester(ctx)
+	tailnet := env.Tailnet
+	if tailnet == "" && env.API != nil {
+		tailnet = env.API.Tailnet()
+	}
+	projection, err := tagProjection(current)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	preImage, err := plan.Canonical(current)
+	if err != nil {
+		return plan.Plan{}, tkerr.Wrap(tkerr.Internal, err, "cannot encode the plan's pre-image", "")
+	}
+	effects, tier := tagEffects(owned, minusStrings(desired, current))
+	undo := "restore_pre_image"
+	if owned {
+		undo = "not_possible"
+	}
+	now := env.Clock()
+	p := plan.Plan{
+		Version:       plan.Version,
+		ID:            plan.NewID("device_set_tags", args, ctxName, requester.Kind, requester.Client),
+		Context:       ctxName,
+		TailnetID:     tailnet,
+		Requester:     requester,
+		Created:       now.UTC(),
+		Expires:       now.UTC().Add(planTTL),
+		EffectiveTier: string(tier),
+		Flags:         []string{},
+		Steps: []plan.Step{{
+			Tool:         "device_set_tags",
+			Effects:      effects,
+			Tier:         string(tier),
+			Credential:   "write",
+			Scopes:       []string{"devices:core"},
+			Args:         args,
+			Precondition: plan.Precondition{Kind: "projection", Value: projection},
+			PreImage:     preImage,
+			Undo:         undo,
+			Summary:      "Set tags on device " + device + " to " + strings.Join(desired, ", "),
+			Operations:   []string{"POST " + api.Path("device/%s/tags", device)},
+		}},
+	}
+	if err := plan.Seal(&p); err != nil {
+		return plan.Plan{}, tkerr.Wrap(tkerr.Internal, err, "cannot seal the plan", "")
+	}
+	return p, nil
+}
+
+// receipt is the plan-gated tool's answer: what to approve, and how.
+func receipt(p plan.Plan) registry.PlanReceipt {
+	return registry.PlanReceipt{
+		Status:        "approval_required",
+		PlanID:        p.ID,
+		Digest:        p.Digest,
+		Expires:       p.Expires.UTC().Format(time.RFC3339),
+		EffectiveTier: p.EffectiveTier,
+		Summary:       p.Steps[0].Summary,
+		ApproveVia:    []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID},
+	}
+}
+
+// minusStrings returns the items of a that are not in b, keeping a's order.
+func minusStrings(a, b []string) []string {
+	inB := make(map[string]bool, len(b))
+	for _, s := range b {
+		inB[s] = true
+	}
+	var out []string
+	for _, s := range a {
+		if !inB[s] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// planTools are the plan-control tools of this slice.
+func planTools() []registry.Tool {
+	return []registry.Tool{
+		registry.Define(registry.Meta{
+			Name: "device_set_tags", Area: "devices", Verb: "set-tags",
+			Summary:    "Set a device's tags; returns a plan that needs approval before it runs.",
+			Tier:       registry.TierReversible,
+			Stage:      registry.StageGA,
+			Credential: registry.CredWrite,
+			Plans:      true,
+			Scopes:     []string{"devices:core"},
+			Operations: []string{"POST /device/{deviceId}/tags"},
+		}, deviceSetTags),
+		registry.Define(registry.Meta{
+			Name: "plan_status", Area: "plan", Verb: "status",
+			Summary:    "Show a plan's status without running it.",
+			Tier:       registry.TierLocal,
+			Stage:      registry.StageGA,
+			Credential: registry.CredNone,
+		}, planStatus),
+	}
+}
+
+// PlanStatusInput names one plan.
+type PlanStatusInput struct {
+	PlanID string `json:"planId" jsonschema:"the plan ID a tool result returned"`
+}
+
+// PlanStatusOutput says what a plan is waiting for. It never carries the plan's
+// arguments.
+type PlanStatusOutput struct {
+	PlanID        string   `json:"planId"`
+	Status        string   `json:"status" jsonschema:"pending, approved, applied, failed, expired or used"`
+	EffectiveTier string   `json:"effectiveTier,omitempty"`
+	Summary       string   `json:"summary,omitempty" tk:"untrusted"`
+	Digest        string   `json:"digest,omitempty"`
+	Expires       string   `json:"expires,omitempty"`
+	ApproveVia    []string `json:"approveVia,omitempty"`
+}
+
+func planStatus(_ context.Context, env *registry.Env, in PlanStatusInput) (PlanStatusOutput, error) {
+	st, err := planStore(env)
+	if err != nil {
+		return PlanStatusOutput{}, err
+	}
+	out := PlanStatusOutput{PlanID: in.PlanID}
+	if st.Used(in.PlanID) {
+		out.Status = "used"
+		return out, nil
+	}
+	p, err := st.Load(in.PlanID)
+	if err != nil {
+		if e, ok := tkerr.As(err); ok && e.Code == tkerr.PlanExpired {
+			out.Status = "expired"
+			return out, nil
+		}
+		return PlanStatusOutput{}, err
+	}
+	out.EffectiveTier, out.Digest = p.EffectiveTier, p.Digest
+	out.Expires = p.Expires.UTC().Format(time.RFC3339)
+	if len(p.Steps) > 0 {
+		out.Summary = p.Steps[0].Summary
+	}
+	switch {
+	case len(p.Results) > 0:
+		switch p.Results[len(p.Results)-1].Status {
+		case "applied":
+			out.Status = "applied"
+		default:
+			out.Status = "failed"
+		}
+	case p.Approval != nil:
+		out.Status = "approved"
+	default:
+		out.Status = "pending"
+		out.ApproveVia = []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID}
+	}
+	return out, nil
+}

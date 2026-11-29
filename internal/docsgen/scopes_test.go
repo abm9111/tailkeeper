@@ -23,6 +23,11 @@ func TestScopesListEveryDeclaredScope(t *testing.T) {
 		by[u.Scope] = u
 	}
 	for _, tool := range reg.All() {
+		if tool.Meta.Tier != registry.TierRead {
+			// docs/scopes.md describes the read credential. A write tool's scopes are
+			// asked for by the plan's child, not by the resident read client.
+			continue
+		}
 		for _, s := range tool.Meta.Scopes {
 			u, ok := by[s]
 			if !ok {

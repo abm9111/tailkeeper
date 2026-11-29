@@ -100,6 +100,26 @@ func (s Store) Load(id string) (Plan, error) {
 	return p, nil
 }
 
+// Exists reports whether a plan file with this ID is present. A malformed ID
+// names no path and so no plan.
+func (s Store) Exists(id string) bool {
+	if !idPattern.MatchString(id) {
+		return false
+	}
+	_, err := os.Lstat(s.path(id))
+	return err == nil
+}
+
+// Used reports whether the plan has already run. A malformed ID names no marker
+// and so no used plan.
+func (s Store) Used(id string) bool {
+	if !idPattern.MatchString(id) {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(s.Dir, id+".used"))
+	return err == nil
+}
+
 // SignedPath returns the file a plan's signature is read from, or "" for an ID of
 // the wrong shape, which could otherwise name a path outside the plans
 // directory.

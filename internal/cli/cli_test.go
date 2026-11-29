@@ -579,8 +579,8 @@ func TestMCPCommandUsesConfiguredProfile(t *testing.T) {
 	if code := h.run("mcp"); code != 0 {
 		t.Fatalf("exit %d: %s", code, h.err)
 	}
-	if listed != 48 || h.out.Len() != 0 {
-		t.Errorf("listed %d tools (want 48 with alpha); stdout must stay empty, got %q", listed, h.out)
+	if listed != 49 || h.out.Len() != 0 {
+		t.Errorf("listed %d tools (want 49 with alpha); stdout must stay empty, got %q", listed, h.out)
 	}
 }
 
