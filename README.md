@@ -174,7 +174,7 @@ Put `TAILKEEPER_PRIVACY_KEY`, 64 hexadecimal characters (`openssl rand -hex 32`)
 | `local.tailscaleBinary` | absolute path of the `tailscale` CLI; otherwise the first of its usual install locations that exists |
 | `local.socket` | absolute path of tailscaled's socket, passed to the CLI as `--socket` |
 | `local.dnsQueryAllowlist` | names, or suffixes written with a leading dot, that `tailkeeper local dns-query` may resolve besides the tailnet's MagicDNS suffix |
-| `mcp.profile` | `reads` (the default), `core` or `full` (the same tools in 0.x) |
+| `mcp.profile` | `reads` (the default), `core` or `full`: `core` and `full` add plan control and, for a context with a write credential, the write tools (see `docs/recipes/write-setup.md`) |
 | `mcp.enableAlpha` | `true` also advertises the tools for alpha Tailscale features |
 | `audit.reads` | `metadata` (the default: which tool ran, for whom, how much it returned) or `none`. The security assessment records every source it reads, before and after, in the audit log, so with `none` it refuses to run and says to set `metadata` |
 | `audit.file` | absolute path of the audit log; `audit.jsonl` in the platform's log directory when left out (design §14). Name an existing log here to keep writing to it, including one left at an old default |
