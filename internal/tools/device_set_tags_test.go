@@ -1,9 +1,13 @@
+//go:build !windows
+
 package tools_test
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +19,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/registry"
+	"github.com/abm9111/tailkeeper/internal/safefile"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
@@ -319,5 +324,92 @@ func TestPlanStatusReadsThePersistedResult(t *testing.T) {
 				t.Fatalf("status = %q, %v, want %s", got.Status, err, status)
 			}
 		})
+	}
+}
+
+// A plan that another identical call wrote between the planner's check and its
+// save is returned, not reported as an error: a retried call is idempotent
+// (design §8.5), and two agents asking at once get one plan.
+func TestAPlanThatAppearsDuringTheCallIsReturned(t *testing.T) {
+	f, env, st := planEnv(t, "tagged-devices", []string{"tag:a"})
+	first := setTags(t, env, "tag:b")
+	path := filepath.Join(st.Dir, first.PlanID+".json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{"id": planDevice, "nodeId": planDevice, "user": "tagged-devices", "tags": []string{"tag:a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Handle("GET", api.Path("device/%s", planDevice), func(w http.ResponseWriter, _ *http.Request) {
+		if err := safefile.WritePrivate(path, data, nil); err != nil {
+			t.Errorf("cannot write the racing plan: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	})
+	second := setTags(t, env, "tag:b")
+	if second.PlanID != first.PlanID || second.Digest != first.Digest {
+		t.Fatalf("second receipt = %+v, want the plan %s that appeared during the call", second, first.PlanID)
+	}
+}
+
+// One requester may have fifty plans waiting: the fifty-first is
+// write_limit_exceeded (design §19, exit 3), so a flood cannot bury the owner's
+// approval queue.
+func TestTheFiftyFirstPlanIsWriteLimitExceeded(t *testing.T) {
+	_, env, st := planEnv(t, "tagged-devices", []string{"tag:a"})
+	for i := 0; i < plan.MaxPendingPerRequester; i++ {
+		p := plan.Plan{
+			Version: plan.Version, ID: fmt.Sprintf("%012x", i), Context: "prod", TailnetID: apitest.Tailnet,
+			Requester: plan.Requester{Kind: "cli", Client: "tailkeeper"},
+			Created:   now, Expires: now.Add(time.Hour), EffectiveTier: "escalation", Flags: []string{},
+			Steps: []plan.Step{{
+				Tool: "device_set_tags", Effects: []string{"access_grant"}, Tier: "escalation", Credential: "write",
+				Scopes: []string{"devices:core"}, Args: json.RawMessage(`{"device":"nAAAA11CNTRL","tags":["tag:a"]}`),
+				Precondition: plan.Precondition{Kind: "projection", Value: "sha256:00"},
+				PreImage:     json.RawMessage(`[]`), Undo: "restore_pre_image", Summary: "Set tags",
+				Operations: []string{"POST /api/v2/device/nAAAA11CNTRL/tags"},
+			}},
+		}
+		if err := plan.Seal(&p); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Save(p); err != nil {
+			t.Fatalf("plan %d: %v", i, err)
+		}
+	}
+	args, err := json.Marshal(map[string]any{"device": planDevice, "tags": []string{"tag:b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = call(t, newRegistry(t), env, "device_set_tags", string(args))
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.WriteLimitExceeded {
+		t.Fatalf("the fifty-first plan = %v, want write_limit_exceeded", err)
+	}
+}
+
+// The device the plan writes is a node ID and nothing else: a path, a dot, an
+// escaped slash or a line break is refused before a plan is made, so a plan's
+// operation can never name another path.
+func TestHostileDeviceIDsMakeNoPlan(t *testing.T) {
+	_, env, st := planEnv(t, "owner@example.com", nil)
+	for _, id := range []string{"", ".", "..", "nAAAA11CNTRL/../x", "../../etc/passwd", "nAAAA11CNTRL%2Ftags",
+		"nAAAA11CNTRL.tags", "nAAAA11CNTRL/", "nAAAA11CNTRL\n", "/nAAAA11CNTRL"} {
+		args, err := json.Marshal(map[string]any{"device": id, "tags": []string{"tag:b"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = call(t, newRegistry(t), env, "device_set_tags", string(args))
+		if e, ok := tkerr.As(err); !ok || e.Code != tkerr.ValidationFailed {
+			t.Errorf("device %q = %v, want validation_failed", id, err)
+		}
+	}
+	if entries, err := os.ReadDir(st.Dir); err == nil && len(entries) != 0 {
+		t.Errorf("the plans directory holds %d files after hostile IDs, want none", len(entries))
 	}
 }

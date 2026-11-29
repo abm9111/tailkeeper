@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/abm9111/tailkeeper/internal/app"
+	"github.com/abm9111/tailkeeper/internal/platform"
 	"github.com/abm9111/tailkeeper/internal/registry"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
@@ -195,6 +196,9 @@ func writeCredentialConfigured(a *app.App) bool {
 
 // hiddenReason says why a registered tool is not advertised, and what shows it.
 func hiddenReason(m registry.Meta, o Options, writeEnabled bool) string {
+	if !platform.Plans && (registry.IsWriteTier(m.Tier) || m.CoreOnly) {
+		return platform.PlansReason
+	}
 	if registry.IsWriteTier(m.Tier) && !writeEnabled {
 		return "no write credential is configured for this context; add one under credentials.write in the configuration"
 	}

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package executor_test
 
 import (
@@ -9,7 +11,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/gate"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/plantest"
 	"github.com/abm9111/tailkeeper/internal/signer"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
@@ -36,24 +38,9 @@ func testStore(t *testing.T) plan.Store {
 
 func testConfig(t *testing.T) *config.Loaded {
 	t.Helper()
-	const keygen = "/usr/bin/ssh-keygen"
-	if _, err := os.Stat(keygen); err != nil {
-		t.Skip("/usr/bin/ssh-keygen is not installed")
-	}
 	state := t.TempDir()
-	key := filepath.Join(state, "test-key")
-	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen: %v\n%s", err, out)
-	}
-	pub, err := os.ReadFile(key + ".pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	allowed := filepath.Join(state, "allowed_signers")
-	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
-	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	key := plantest.NewKeyIn(t, state)
+	allowed := key.Allowed(t, "owner@example.com", signer.NamespacePlan)
 	return &config.Loaded{
 		Config: config.Config{
 			Contexts: map[string]config.Context{"p": {
@@ -63,7 +50,7 @@ func testConfig(t *testing.T) *config.Loaded {
 					Write: &config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}},
 				},
 			}},
-			Gate: config.Gate{AllowedSigners: allowed, SSHKeygen: keygen},
+			Gate: config.Gate{AllowedSigners: allowed, SSHKeygen: key.Keygen},
 		},
 		Dirs: config.Dirs{State: state, Logs: state},
 	}
@@ -80,7 +67,7 @@ func signPlan(t *testing.T, cfg *config.Loaded, st plan.Store, id string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig, err := signer.Keygen{Path: cfg.Config.Gate.SSHKeygen}.Sign(context.Background(), filepath.Join(cfg.Dirs.State, "test-key"), data)
+	sig, err := signer.Keygen{Path: cfg.Config.Gate.SSHKeygen}.Sign(context.Background(), filepath.Join(cfg.Dirs.State, "id_ed25519"), data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,8 +213,8 @@ func TestApplyRefusesUnsignedPlan(t *testing.T) {
 			spawned++
 			return nil, nil, nil
 		})
-	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.SignatureRequired {
-		t.Fatalf("err = %v, want signature_required", err)
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.ApprovalRequired {
+		t.Fatalf("err = %v, want approval_required", err)
 	}
 	if spawned != 0 {
 		t.Errorf("spawned %d children, want 0", spawned)
@@ -679,8 +666,8 @@ func TestUnsignedChildRunLeavesNoRunMarker(t *testing.T) {
 	p := approvedPlan(t, cfg, st, false, []string{"tag:a"}, []string{"tag:b"})
 	intentLine(t, cfg, st, p)
 	r := executor.RunChildWith(context.Background(), cfg, st, p.ID, writeEnv, options(f))
-	if r.Status != "failed" || r.Detail != string(tkerr.SignatureRequired) {
-		t.Fatalf("result = %+v, want failed signature_required", r)
+	if r.Status != "failed" || r.Detail != string(tkerr.ApprovalRequired) {
+		t.Fatalf("result = %+v, want failed approval_required", r)
 	}
 	if _, err := os.Stat(filepath.Join(st.Dir, p.ID+".ran")); err == nil {
 		t.Error("the unsigned child took the run marker before it verified the signature")
@@ -850,5 +837,33 @@ func TestApplyRecordsAnOutcomeOnEveryFailureAfterMarkUsed(t *testing.T) {
 				t.Errorf("LoadResult error = %v, want saved %t", lerr, c.wantSaved)
 			}
 		})
+	}
+}
+
+// The signer list decides who may approve a write, so it is read the way doctor
+// reads it: a file group or others can write is refused, whatever it lists.
+func TestApplyRefusesAnAllowedSignersFileOthersCanWrite(t *testing.T) {
+	f := apitest.New(t)
+	f.Scope = "devices:core"
+	f.SetDevice(childDevice, []string{"tag:a"})
+	cfg := testConfig(t)
+	st := testStore(t)
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	if err := os.Chmod(cfg.Config.Gate.AllowedSigners, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(cfg.Config.Gate.AllowedSigners, 0o600) }()
+	a := newStub(t, cfg)
+	spawned := 0
+	_, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab",
+		func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+			spawned++
+			return nil, nil, nil
+		})
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.ConfigUnsafe {
+		t.Fatalf("err = %v, want config_unsafe for a signer list others can write", err)
+	}
+	if spawned != 0 {
+		t.Errorf("spawned %d children, want 0", spawned)
 	}
 }

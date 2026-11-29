@@ -16,6 +16,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/platform"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
 	"github.com/abm9111/tailkeeper/internal/signer"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
@@ -26,7 +27,14 @@ import (
 // file, and apply or the MCP plan_apply tool runs it.
 func (r *Runner) plan(ctx context.Context, g globals, args []string) int {
 	if len(args) == 0 {
-		return r.fail(tkerr.New(tkerr.Usage, "plan needs a command: show, sign, verify, apply or status", "run `tailkeeper help`"), g.json)
+		return r.fail(tkerr.New(tkerr.Usage, "plan needs a command: show, sign, verify, apply, status or prune", "run `tailkeeper plan --help`"), g.json)
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		return r.print(g.json, planCommandNames, r.planUsage)
+	}
+	if !platform.Plans {
+		return r.fail(tkerr.New(tkerr.FeatureUnavailable, platform.PlansReason, "use the Tailscale admin console for this change"), g.json)
 	}
 	switch args[0] {
 	case "show":
@@ -39,9 +47,34 @@ func (r *Runner) plan(ctx context.Context, g globals, args []string) int {
 		return r.planApply(ctx, g, args[1:])
 	case "status":
 		return r.planStatus(ctx, g, args[1:])
+	case "prune":
+		return r.planPrune(ctx, g, args[1:])
 	}
 	return r.fail(tkerr.New(tkerr.Usage, fmt.Sprintf("unknown plan command %q", args[0]), "run `tailkeeper plan --help`"), g.json)
 }
+
+// planCommandNames are the plan commands, in the order the help lists them.
+var planCommandNames = []string{"show", "sign", "verify", "apply", "status", "prune"}
+
+// planUsage writes what the plan commands are for. It goes to standard output for
+// a help request, as every other help form does.
+func (r *Runner) planUsage(w io.Writer) error {
+	_, err := fmt.Fprint(w, `tailkeeper plan <command> [flags] [plan ID]
+
+Commands:
+  show     render a sealed plan as the approver reads it
+  sign     read the plan on the terminal, and sign the plan file with --key
+  verify   verify the signature beside a plan against allowed_signers
+  apply    run an approved plan after re-checking the gate
+  status   report a plan's state: pending, applied, failed, outcome_unknown, used or expired
+  prune    remove plans that expired before --older-than (default 24h)
+
+`+planPruneUsage)
+	return err
+}
+
+// planPruneUsage is the line help prints for prune's flag.
+const planPruneUsage = "prune flags: --older-than DURATION (default 24h), --json\n"
 
 // planApp loads configuration without a read credential: the plan commands work
 // on files, and the child of apply resolves its own write credential.
@@ -88,7 +121,7 @@ type planView struct {
 	RequiresSign bool       `json:"requiresSignature"`
 	Summary      string     `json:"summary"`
 	Digest       string     `json:"digest"`
-	Signed       bool       `json:"signed"`
+	Signature    string     `json:"signature"`
 	Steps        []stepView `json:"steps"`
 	ApproveVia   []string   `json:"approveVia,omitempty"`
 }
@@ -111,20 +144,26 @@ type stepView struct {
 // planViews renders what an approver reads. showPersonal says whether the
 // configuration allows the whole tailnet ID; otherwise it is masked as doctor
 // masks it.
-func planViews(p plan.Plan, signed, showPersonal bool) planView {
+func planViews(p plan.Plan, signature string, showPersonal bool) planView {
 	tailnet := p.TailnetID
 	if !showPersonal {
 		tailnet = sanitize.MaskID(p.TailnetID)
 	}
+	// An MCP client's name is the client's own claim (design §8.6): the plan view
+	// says so rather than presenting it as an identity.
+	requester := p.Requester.Kind + "/" + p.Requester.Client
+	if p.Requester.Kind == "mcp" && !p.Requester.Verified {
+		requester += " (unverified)"
+	}
 	v := planView{
 		PlanID: p.ID, Context: sanitize.String(p.Context, sanitize.DefaultMax),
 		TailnetID:    sanitize.String(tailnet, sanitize.DefaultMax),
-		Requester:    sanitize.String(p.Requester.Kind+"/"+p.Requester.Client, sanitize.DefaultMax),
+		Requester:    sanitize.String(requester, sanitize.DefaultMax),
 		Created:      p.Created.UTC().Format(time.RFC3339),
 		Expires:      p.Expires.UTC().Format(time.RFC3339),
 		Tier:         sanitize.String(p.EffectiveTier, sanitize.DefaultMax),
 		RequiresSign: p.RequiresSignature,
-		Digest:       sanitize.String(p.Digest, sanitize.DefaultMax), Signed: signed,
+		Digest:       sanitize.String(p.Digest, sanitize.DefaultMax), Signature: signature,
 	}
 	for _, f := range p.Flags {
 		v.Flags = append(v.Flags, sanitize.String(f, sanitize.DefaultMax))
@@ -152,7 +191,7 @@ func planViews(p plan.Plan, signed, showPersonal bool) planView {
 			v.Summary = sv.Summary
 		}
 	}
-	if !signed {
+	if signature != "verified" {
 		v.ApproveVia = []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID}
 	}
 	return v
@@ -193,8 +232,8 @@ func writePlanText(w io.Writer, v planView) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "plan %s\ndigest %s\ncontext %s (tailnet %s)\nrequester %s\ncreated %s\nexpires %s\n",
 		v.PlanID, v.Digest, v.Context, v.TailnetID, v.Requester, v.Created, v.Expires)
-	fmt.Fprintf(&b, "tier %s\nflags %s\nrequires signature %t\nsummary %s\nsigned %t\n",
-		v.Tier, joinOrNone(v.Flags), v.RequiresSign, v.Summary, v.Signed)
+	fmt.Fprintf(&b, "tier %s\nflags %s\nrequires signature %t\nsummary %s\nsignature %s\n",
+		v.Tier, joinOrNone(v.Flags), v.RequiresSign, v.Summary, v.Signature)
 	for i, s := range v.Steps {
 		fmt.Fprintf(&b, "step %d: %s (%s), credential %s\n  effects %s\n  scopes %s\n  device %s\n  tags %s -> %s\n  precondition %s\n  operations %s\n  summary %s\n  undo %s\n",
 			i+1, s.Tool, s.Tier, s.Credential, joinOrNone(s.Effects), joinOrNone(s.Scopes), s.Device,
@@ -252,8 +291,21 @@ func (r *Runner) planShow(ctx context.Context, g globals, args []string) int {
 	if failed {
 		return code
 	}
-	v := planViews(p, st.SignedPath(p.ID) != "" && signaturePresent(st, p.ID), showPersonal(a))
-	return r.print(g.json, v, func(w io.Writer) error { return writePlanText(w, v) })
+	return r.print(g.json, planViews(p, signatureState(st, p.ID), showPersonal(a)), func(w io.Writer) error {
+		return writePlanText(w, planViews(p, signatureState(st, p.ID), showPersonal(a)))
+	})
+}
+
+// signatureState is what plan show may say about the signature beside a plan: the
+// show command does not verify it, so a file it finds is present but unverified.
+func signatureState(st plan.Store, id string) string {
+	switch {
+	case !platform.Plans:
+		return "unsupported on this platform"
+	case signaturePresent(st, id):
+		return "file present (not verified)"
+	}
+	return "no signature file"
 }
 
 // showPersonal says whether the loaded configuration shows personal data whole.
@@ -282,14 +334,11 @@ func (r *Runner) planSign(ctx context.Context, g globals, args []string) int {
 	if failed {
 		return code
 	}
-	// The whole plan comes first, so the person reads what they approve before the
-	// prompt. The prompt is on the controlling terminal only: an agent can run
-	// sign, but it cannot answer for the person.
-	v := planViews(p, false, showPersonal(a))
-	if err := writePlanText(r.Stdout, v); err != nil {
-		return r.fail(tkerr.Wrap(tkerr.Internal, err, "cannot write the plan", ""), g.json)
-	}
-	answer, err := r.confirm("type the plan id to sign: ")
+	// The whole plan and the prompt go to the same terminal, so the person reads
+	// what they approve in the place they answer. An agent can run sign, but it
+	// cannot open that terminal.
+	v := planViews(p, signatureState(st, p.ID), showPersonal(a))
+	answer, err := r.confirmPlan("type the plan id to sign: ", func(w io.Writer) error { return writePlanText(w, v) })
 	if err != nil {
 		return r.fail(err, g.json)
 	}
@@ -301,7 +350,7 @@ func (r *Runner) planSign(ctx context.Context, g globals, args []string) int {
 	if err != nil {
 		return r.fail(err, g.json)
 	}
-	keygen := signer.Keygen{Path: keygenPath(a.Loaded.Config.Gate.SSHKeygen)}
+	keygen := signer.Keygen{Path: signer.Path(a.Loaded.Config.Gate.SSHKeygen)}
 	sig, err := keygen.Sign(ctx, key, data)
 	if err != nil {
 		return r.fail(err, g.json)
@@ -309,7 +358,7 @@ func (r *Runner) planSign(ctx context.Context, g globals, args []string) int {
 	if err := st.SaveSignature(p.ID, sig); err != nil {
 		return r.fail(err, g.json)
 	}
-	v.Signed = true
+	v.Signature = "verified"
 	v.ApproveVia = nil
 	return r.print(g.json, v, func(w io.Writer) error {
 		_, err := fmt.Fprintf(w, "signed plan %s\n", p.ID)
@@ -317,11 +366,16 @@ func (r *Runner) planSign(ctx context.Context, g globals, args []string) int {
 	})
 }
 
-// confirm reads one line from a person on the controlling terminal, never from
-// standard input: a pipe from an agent cannot answer for the owner. With no Ask
-// seam a nil Stdin means this is not a person's session at all.
-func (r *Runner) confirm(prompt string) (string, error) {
+// confirmPlan renders the plan and reads one line from a person on the controlling
+// terminal, never from standard input: a pipe from an agent cannot answer for the
+// owner. The plan is written to the same terminal the prompt is, so what the person
+// answers to is in front of them. With no Ask seam a nil Stdin means this is not a
+// person's session at all.
+func (r *Runner) confirmPlan(prompt string, render func(io.Writer) error) (string, error) {
 	if r.Ask != nil {
+		if err := render(r.Stdout); err != nil {
+			return "", tkerr.Wrap(tkerr.Internal, err, "cannot write the plan", "")
+		}
 		return r.Ask(prompt)
 	}
 	if r.Stdin == nil {
@@ -336,6 +390,9 @@ func (r *Runner) confirm(prompt string) (string, error) {
 		return "", terminalRefusal()
 	}
 	defer func() { _ = tty.Close() }()
+	if err := render(tty); err != nil {
+		return "", tkerr.Wrap(tkerr.Internal, err, "cannot write the plan", "")
+	}
 	if _, err := io.WriteString(tty, prompt); err != nil {
 		return "", tkerr.Wrap(tkerr.Internal, err, "cannot write the prompt", "")
 	}
@@ -359,13 +416,6 @@ func terminalReader(rd io.Reader) bool {
 		return false
 	}
 	return realTerminal(f)
-}
-
-func keygenPath(configured string) string {
-	if configured != "" {
-		return configured
-	}
-	return "/usr/bin/ssh-keygen"
 }
 
 func (r *Runner) planVerify(ctx context.Context, g globals, args []string) int {
@@ -397,19 +447,19 @@ func (r *Runner) planApply(ctx context.Context, g globals, args []string) int {
 	if failed {
 		return code
 	}
-	if !signaturePresent(st, p.ID) {
-		return r.fail(tkerr.New(tkerr.ApprovalRequired,
-			"plan "+p.ID+" is waiting for the owner's signature",
-			"show them `tailkeeper plan show "+p.ID+"`, then run `tailkeeper plan sign "+p.ID+"`"), g.json)
+	p, applyErr := executor.ApplyWith(ctx, a, st, p.ID, r.Spawn)
+	if applyErr != nil {
+		// A result was persisted even when an error is joined (the result line or the
+		// result file could not be written): print it before the error, so the person
+		// sees whether the change landed.
+		r.resultLine(p)
+		return r.fail(executor.WithResults(applyErr, p), g.json)
 	}
-	p, err := executor.ApplyWith(ctx, a, st, p.ID, r.Spawn)
-	if err != nil {
+	if err := executor.OutcomeError(p); err != nil {
+		r.resultLine(p)
 		return r.fail(err, g.json)
 	}
-	status := appliedStatus(p)
-	if code := outcomeExit(status); code != 0 {
-		return r.fail(tkerr.New(tkerr.OutcomeUnknown, "the plan's outcome is "+status, "read the target; the result says whether the change landed"), g.json)
-	}
+	status := plan.AppliedStatus(p)
 	out := map[string]any{"planId": p.ID, "status": status, "results": p.Results}
 	return r.print(g.json, out, func(w io.Writer) error {
 		_, err := fmt.Fprintf(w, "plan %s: %s\n", p.ID, status)
@@ -417,18 +467,18 @@ func (r *Runner) planApply(ctx context.Context, g globals, args []string) int {
 	})
 }
 
-func appliedStatus(p plan.Plan) string {
+// resultLine prints the plan's last result on standard error when the command is
+// about to fail, so a failure after the write still shows what the child reported.
+func (r *Runner) resultLine(p plan.Plan) {
 	if len(p.Results) == 0 {
-		return "no result"
+		return
 	}
-	return p.Results[len(p.Results)-1].Status
-}
-
-func outcomeExit(status string) int {
-	if status == "applied" {
-		return 0
+	last := p.Results[len(p.Results)-1]
+	line := "plan " + p.ID + ": " + plan.AppliedStatus(p)
+	if detail := sanitize.String(strings.TrimSpace(last.Detail), sanitize.DefaultMax); detail != "" {
+		line += " (" + detail + ")"
 	}
-	return 1
+	r.warn(line)
 }
 
 func (r *Runner) planStatus(ctx context.Context, g globals, args []string) int {
@@ -445,37 +495,56 @@ func (r *Runner) planStatus(ctx context.Context, g globals, args []string) int {
 		return r.fail(err, g.json)
 	}
 	id := ids[0]
-	status, err := planStatusOf(st, id)
+	state, err := st.State(id)
 	if err != nil {
 		return r.fail(err, g.json)
 	}
-	out := map[string]string{"planId": id, "status": status}
+	out := map[string]string{"planId": id, "status": state.Status}
 	return r.print(g.json, out, func(w io.Writer) error {
-		_, err := fmt.Fprintf(w, "plan %s: %s\n", id, status)
+		_, err := fmt.Fprintf(w, "plan %s: %s\n", id, state.Status)
 		return err
 	})
 }
 
-// planStatusOf reads a plan's state from the files beside it, never from the plan
-// file's approval: a persisted result wins, then a used marker, then expiry.
-func planStatusOf(st plan.Store, id string) (string, error) {
-	if results, err := st.LoadResult(id); err == nil {
-		if len(results) > 0 {
-			return results[len(results)-1].Status, nil
-		}
-	} else if e, ok := tkerr.As(err); !ok || e.Code != tkerr.PlanInvalid {
-		return "", err
+// planPrune removes the plans that expired before --older-than, with the files
+// written beside them. It is a command-line command only: an agent may make and
+// apply plans, but clearing the owner's plans is the owner's.
+func (r *Runner) planPrune(ctx context.Context, g globals, args []string) int {
+	window := 24 * time.Hour
+	fs := newFlags("tailkeeper plan prune")
+	jsonOut := fs.Bool("json", g.json, "print JSON instead of text")
+	fs.DurationVar(&window, "older-than", window, "remove plans that expired longer ago than this")
+	var positional []string
+	if code, done := r.parse("plan prune", func() bool { return *jsonOut || jsonRequested(args) }, r.usageOf(fs), func() (err error) {
+		positional, err = parseInterspersed(fs.FlagSet, args)
+		return err
+	}); done {
+		return code
 	}
-	if st.Used(id) {
-		return "used", nil
+	g.json = *jsonOut
+	if len(positional) != 0 {
+		return r.fail(tkerr.New(tkerr.Usage, "plan prune takes no plan ID", "run `tailkeeper plan prune --help`"), g.json)
 	}
-	if _, err := st.Load(id); err != nil {
-		if e, ok := tkerr.As(err); ok && e.Code == tkerr.PlanExpired {
-			return "expired", nil
-		}
-		return "", err
+	if window < 0 {
+		return r.fail(tkerr.New(tkerr.Usage, "--older-than cannot be negative", "give a duration such as 24h"), g.json)
 	}
-	return "pending", nil
+	a, err := r.planApp(ctx, g.context)
+	if err != nil {
+		return r.fail(err, g.json)
+	}
+	st, err := a.PlanStore()
+	if err != nil {
+		return r.fail(err, g.json)
+	}
+	res, err := st.Prune(r.now().Add(-window))
+	if err != nil {
+		return r.fail(err, g.json)
+	}
+	out := map[string]any{"removed": res.Plans}
+	return r.print(g.json, out, func(w io.Writer) error {
+		_, err := fmt.Fprintf(w, "removed %d plan(s) that expired more than %s ago\n", res.Plans, window)
+		return err
+	})
 }
 
 // execPlan is the hidden child command. It refuses a direct call: only the

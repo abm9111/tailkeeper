@@ -1,11 +1,11 @@
+//go:build !windows
+
 package main
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,7 +20,9 @@ import (
 	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/plantest"
 	"github.com/abm9111/tailkeeper/internal/registry"
+	"github.com/abm9111/tailkeeper/internal/signer"
 )
 
 // planCeremonyEnv builds an App against the fake API. The write provider is exec
@@ -79,10 +81,7 @@ func writeCfg(name string) string {
 // owner's terminal answer is injected, apply records the approval and the child
 // sends exactly one tag write.
 func TestTheWholeCeremonyAgainstTheFake(t *testing.T) {
-	keygen := "/usr/bin/ssh-keygen"
-	if _, err := os.Stat(keygen); err != nil {
-		t.Skip("ssh-keygen is not installed")
-	}
+	key := plantest.NewKey(t)
 	f, a, loaded, st := planCeremonyEnv(t)
 	r, out, errOut := ceremonyRunner(a)
 
@@ -90,35 +89,21 @@ func TestTheWholeCeremonyAgainstTheFake(t *testing.T) {
 		t.Fatalf("set-tags exit %d: %s", code, errOut)
 	}
 	var receipt struct {
-		PlanID string `json:"plan_id"`
+		PlanID string `json:"planId"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &receipt); err != nil || receipt.PlanID == "" {
 		t.Fatalf("receipt %s: %v", out, err)
 	}
 	planID := receipt.PlanID
 
-	dir := t.TempDir()
-	key := filepath.Join(dir, "k")
-	cmd := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key)
-	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen: %v\n%s", err, b)
-	}
-	pub, err := os.ReadFile(key + ".pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	allowed := filepath.Join(dir, "allowed_signers")
-	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
-	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	allowed := key.Allowed(t, "owner@example.com", signer.NamespacePlan)
 	loaded.Config.Gate.AllowedSigners = allowed
-	loaded.Config.Gate.SSHKeygen = keygen
+	loaded.Config.Gate.SSHKeygen = key.Keygen
 
 	r.Ask = func(string) (string, error) { return planID, nil }
 	out.Reset()
 	errOut.Reset()
-	if code := r.Run(context.Background(), []string{"--json", "plan", "sign", planID, "--key", key}); code != 0 {
+	if code := r.Run(context.Background(), []string{"--json", "plan", "sign", planID, "--key", key.Path}); code != 0 {
 		t.Fatalf("sign exit %d: %s", code, errOut)
 	}
 

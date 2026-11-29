@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"path/filepath"
 
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/executor"
@@ -16,11 +15,7 @@ func (a *App) PlanStore() (plan.Store, error) {
 		return plan.Store{}, tkerr.New(tkerr.ConfigMissing, "no configuration is loaded, so there is no plans directory",
 			"create a configuration; tailkeeper never guesses one")
 	}
-	dir := a.Loaded.Config.Gate.PlansDir
-	if dir == "" {
-		dir = filepath.Join(a.Loaded.Dirs.State, "plans")
-	}
-	return plan.Store{Dir: dir}, nil
+	return plan.Store{Dir: plan.Dir(a.Loaded.Config.Gate.PlansDir, a.Loaded.Dirs.State)}, nil
 }
 
 // GateConfig is the gate settings and the state directory of the kill switch.

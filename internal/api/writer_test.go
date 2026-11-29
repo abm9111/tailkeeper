@@ -3,6 +3,9 @@ package api_test
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,5 +100,55 @@ func TestWriterDoesNotFollowARedirect(t *testing.T) {
 	requests := f.Requests()
 	if len(requests) != 1 || requests[0].Path != devicePath {
 		t.Errorf("requests = %+v, want exactly the one GET and no followed redirect", requests)
+	}
+}
+
+// A redirect on the token endpoint is refused with its reason: the client secret
+// rides in the request body, and following a 307 would resend it to whatever host
+// the answer names. The refusal is an upstream failure that names the redirect, not
+// a rejected client and not a timeout, and the redirect target is never asked.
+func TestWriterTokenRequestDoesNotFollowARedirect(t *testing.T) {
+	var tokens, redirected atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v2/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		tokens.Add(1)
+		if got := r.PostFormValue("client_secret"); got != apitest.ClientSecret {
+			t.Errorf("the token request carried no client secret, so the test proves nothing")
+		}
+		http.Redirect(w, r, "/api/v2/elsewhere", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/api/v2/elsewhere", func(w http.ResponseWriter, _ *http.Request) {
+		redirected.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"test-access-token","token_type":"Bearer"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	w, err := api.NewWriter(context.Background(), apitest.Tailnet,
+		creds.Write{Kind: creds.KindOAuth, ClientID: apitest.ClientID, ClientSecret: creds.NewSecret(apitest.ClientSecret), Provider: "exec"},
+		[]string{"devices:core"}, nil, nil,
+		api.Options{BaseURL: srv.URL, Retries: -1, Sleep: func(context.Context, time.Duration) error { return nil }})
+	if err != nil {
+		t.Fatalf("api.NewWriter: %v", err)
+	}
+	_, err = w.DeviceTags(context.Background(), writerDevice)
+	if err == nil {
+		t.Fatal("a redirect on the token endpoint was accepted")
+	}
+	e, ok := tkerr.As(err)
+	if !ok || e.Code != tkerr.UpstreamUnavailable {
+		t.Fatalf("err = %v, want upstream_unavailable: a refused redirect is not a rejected client or a lost token", err)
+	}
+	message := strings.ToLower(e.Message)
+	for _, want := range []string{"token endpoint", "redirect", "does not follow"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("message = %q, want it to mention %q", e.Message, want)
+		}
+	}
+	if got := tokens.Load(); got != 1 {
+		t.Errorf("the token endpoint was asked %d times, want 1", got)
+	}
+	if got := redirected.Load(); got != 0 {
+		t.Errorf("the client secret was resent to the redirect target %d times", got)
 	}
 }

@@ -203,8 +203,18 @@ func Build(ctx context.Context, o Options) (*App, error) {
 	if a.Loaded != nil {
 		a.AuditPath = a.Loaded.AuditPath()
 	}
-	a.Audit, a.AuditErr = audit.Open(a.AuditPath, o.Now)
+	a.Audit, a.AuditErr = auditOpener(a.Loaded)(a.AuditPath, o.Now)
 	return a, nil
+}
+
+// auditOpener is the Open the configuration calls for: a log the owner names with
+// audit.file may sit in a directory of the owner's own, whose mode tailkeeper does
+// not change, so it is opened with OpenExplicit.
+func auditOpener(l *config.Loaded) func(string, func() time.Time) (*audit.Log, error) {
+	if l != nil && l.Config.Audit.File != "" {
+		return audit.OpenExplicit
+	}
+	return audit.Open
 }
 
 // connect selects the context, loads its privacy key, resolves its read
@@ -435,7 +445,7 @@ func (a *App) RecordIntent(p plan.Plan, approval plan.Approval) (plan.IntentReco
 		return plan.IntentRecord{}, tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+a.Context,
 			"select the plan's context and apply it again")
 	}
-	seq, hash, err := a.Audit.AppendRecord("write_intent", a.writeFields(p, approval))
+	seq, hash, err := a.Audit.AppendRecord("write_intent", plan.AuditFields(p, approval))
 	if err != nil {
 		return plan.IntentRecord{}, err
 	}
@@ -460,27 +470,9 @@ func (a *App) RecordResult(p plan.Plan, approval plan.Approval, r plan.Result) e
 	previous := a.Audit.LockWait()
 	a.Audit.SetLockWait(30 * time.Second)
 	defer a.Audit.SetLockWait(previous)
-	f := a.writeFields(p, approval)
+	f := plan.AuditFields(p, approval)
 	f["step"], f["status"], f["http_status"] = r.Step, r.Status, r.HTTPStatus
 	return a.Audit.Append("write_result", f)
-}
-
-// writeFields is the closed metadata of a plan's intent and result lines:
-// identifiers, the verified approval and the decision, never an argument, a summary
-// or a result detail. The context and tailnet are the plan's, because the change is
-// made there whatever context this process selected.
-func (a *App) writeFields(p plan.Plan, approval plan.Approval) map[string]any {
-	f := map[string]any{
-		"context": p.Context, "tailnet": p.TailnetID,
-		"plan": p.ID, "digest": p.Digest, "tier": p.EffectiveTier,
-	}
-	if len(p.Steps) > 0 && p.Steps[0].Tool != "" {
-		f["tool"] = p.Steps[0].Tool
-	}
-	if approval.Approver != "" {
-		f["approver"], f["principal"], f["assurance"] = approval.Approver, approval.Principal, approval.Assurance
-	}
-	return f
 }
 
 // RecordObservation is the required audit record of one source a security collection reads

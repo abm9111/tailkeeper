@@ -44,7 +44,7 @@ func TestWriteTierNeedsPlansAndWriteCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{`"status":"approval_required"`, `"plan_id":"0123456789ab"`,
+	for _, key := range []string{`"status":"approval_required"`, `"planId":"0123456789ab"`,
 		`"digest":"sha256:x"`, `"expires"`, `"effective_tier":"escalation"`, `"summary":"tag the device"`,
 		`"approve_via":["tailkeeper plan sign 0123456789ab"]`} {
 		if !strings.Contains(string(b), key) {

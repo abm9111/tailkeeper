@@ -23,6 +23,19 @@ type Verified struct {
 	Assurance string
 }
 
+// DefaultPath is the ssh-keygen tailkeeper runs when gate.sshKeygen names none.
+// There is no PATH search: a signed plan is verified with the system's own binary.
+const DefaultPath = "/usr/bin/ssh-keygen"
+
+// Path is the ssh-keygen binary to run: the gate configuration's, or the system
+// one. Every caller resolves it here, so no two surfaces can disagree.
+func Path(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	return DefaultPath
+}
+
 // Keygen runs the ssh-keygen binary. Path is resolved once by the caller. Run is
 // the seam tests use to record argument lists; nil means run the binary.
 type Keygen struct {

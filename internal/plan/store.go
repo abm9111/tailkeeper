@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/safefile"
@@ -28,6 +29,16 @@ func (s Store) now() time.Time {
 		return s.Now()
 	}
 	return time.Now()
+}
+
+// Dir is the plans directory a configuration names: gate.plansDir when it is set,
+// otherwise plans/ under the state directory. Every surface resolves it here, so a
+// plan made by a tool is found by the command that signs and applies it.
+func Dir(configured, stateDir string) string {
+	if configured != "" {
+		return configured
+	}
+	return filepath.Join(stateDir, "plans")
 }
 
 // Save writes p as canonical JSON under its ID. The directory is created 0700 and
@@ -58,13 +69,164 @@ func (s Store) Save(p Plan) error {
 	if err := s.prepareDir(); err != nil {
 		return err
 	}
+	s.sweep()
+	if n := s.pendingFor(p.Requester.Kind, p.Requester.Client); n >= MaxPendingPerRequester {
+		return tkerr.New(tkerr.WriteLimitExceeded,
+			fmt.Sprintf("%s/%s has %d plans waiting for approval, the most tailkeeper keeps", p.Requester.Kind, p.Requester.Client, n),
+			"sign and apply them, or run `tailkeeper plan prune`, then make this plan again")
+	}
 	return safefile.WritePrivate(s.path(p.ID), data, nil)
+}
+
+// SaveOnce writes p unless a plan with its ID is already there. Two identical calls
+// that race get one plan: the second gets the file the first wrote, with existing
+// true, instead of an error. The file is never replaced, so the plan the approver
+// will sign is the plan the first call sealed.
+func (s Store) SaveOnce(p Plan) (Plan, bool, error) {
+	if err := s.Save(p); err != nil {
+		if s.Exists(p.ID) {
+			if existing, loadErr := s.Load(p.ID); loadErr == nil {
+				return existing, true, nil
+			}
+		}
+		return Plan{}, false, err
+	}
+	return p, false, nil
+}
+
+// MaxPendingPerRequester is the most unexpired, unapproved plans one requester
+// may have at once (design §19: write_limit_exceeded). A plan flood must not fill
+// the disk or bury the owner's approval queue.
+const MaxPendingPerRequester = 50
+
+// pendingFor counts the plans kind/client has waiting for approval: not expired,
+// not run and not signed. A plan that cannot be read is not counted; Save reports
+// it when it is the plan being written.
+func (s Store) pendingFor(kind, client string) int {
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		return 0
+	}
+	now := s.now()
+	n := 0
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || !idPattern.MatchString(id) {
+			continue
+		}
+		p, err := s.loadFile(id)
+		if err != nil || p.Requester.Kind != kind || p.Requester.Client != client {
+			continue
+		}
+		if !p.Expires.IsZero() && !now.Before(p.Expires) {
+			continue
+		}
+		if s.Used(id) || fileExists(s.SignedPath(id)) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// sweep removes every plan past its expiry with its sidecars, so the plans
+// directory holds only plans an owner can still approve or read. A file it cannot
+// read or remove is left for the next sweep: one damaged file must not stop plans
+// from being made.
+func (s Store) sweep() {
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		return
+	}
+	now := s.now()
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || !idPattern.MatchString(id) {
+			continue
+		}
+		p, err := s.loadFile(id)
+		if err != nil || p.Expires.IsZero() || now.Before(p.Expires) {
+			continue
+		}
+		_ = s.remove(id)
+	}
+}
+
+// remove deletes a plan and every file written beside it. A file that is not there
+// is not an error.
+func (s Store) remove(id string) error {
+	paths := []string{s.path(id)}
+	for _, suffix := range []string{".json.sig", ".used", ".intent", ".ran", ".result.json"} {
+		paths = append(paths, filepath.Join(s.Dir, id+suffix))
+	}
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return tkerr.Wrap(tkerr.Internal, err, "cannot remove the plan file "+path, "")
+		}
+	}
+	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// PruneResult counts what Prune removed.
+type PruneResult struct {
+	Plans int
+}
+
+// Prune removes the plans that expired before cutoff, with their sidecars. A plan
+// is kept past its expiry so its result can be read; the command line's window
+// decides for how long.
+func (s Store) Prune(cutoff time.Time) (PruneResult, error) {
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return PruneResult{}, nil
+		}
+		return PruneResult{}, tkerr.Wrap(tkerr.Internal, err, "cannot list the plans directory", "")
+	}
+	var out PruneResult
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || !idPattern.MatchString(id) {
+			continue
+		}
+		p, err := s.loadFile(id)
+		if err != nil || p.Expires.IsZero() || !p.Expires.Before(cutoff) {
+			continue
+		}
+		if err := s.remove(id); err != nil {
+			return out, err
+		}
+		out.Plans++
+	}
+	return out, nil
 }
 
 // Load reads the plan with this ID. It refuses an ID of another shape, a file
 // that is not the canonical encoding of its plan or whose digest does not match
 // it, and a plan past its expiry.
 func (s Store) Load(id string) (Plan, error) {
+	if !idPattern.MatchString(id) {
+		return Plan{}, invalidID(id)
+	}
+	p, err := s.loadFile(id)
+	if err != nil {
+		return Plan{}, err
+	}
+	if !p.Expires.IsZero() && s.now().After(p.Expires) {
+		return Plan{}, tkerr.New(tkerr.PlanExpired, fmt.Sprintf("plan %s expired at %s", id, p.Expires.UTC().Format(time.RFC3339)), "make a new plan from the current state")
+	}
+	return p, nil
+}
+
+// loadFile reads and checks the plan file with this ID without judging its
+// expiry: Load applies the clock, and the sweep and Prune need to read a plan that
+// has expired to find out that it has.
+func (s Store) loadFile(id string) (Plan, error) {
 	if !idPattern.MatchString(id) {
 		return Plan{}, invalidID(id)
 	}
@@ -100,10 +262,38 @@ func (s Store) Load(id string) (Plan, error) {
 	if err := checkSealed(p, data); err != nil {
 		return Plan{}, err
 	}
-	if !p.Expires.IsZero() && s.now().After(p.Expires) {
-		return Plan{}, tkerr.New(tkerr.PlanExpired, fmt.Sprintf("plan %s expired at %s", id, p.Expires.UTC().Format(time.RFC3339)), "make a new plan from the current state")
-	}
 	return p, nil
+}
+
+// State is a plan's state as the files beside it report it: its last result, the
+// used marker, expiry, or pending. Plan is the loaded plan only while the state is
+// pending, because that is the one state in which a caller reads it.
+type State struct {
+	Status string
+	Plan   Plan
+}
+
+// State reads a plan's state from the files beside it, never from the plan file's
+// approval: a persisted result wins, then the used marker, then expiry.
+func (s Store) State(id string) (State, error) {
+	if results, err := s.LoadResult(id); err == nil {
+		if len(results) > 0 {
+			return State{Status: NormaliseStatus(results[len(results)-1].Status)}, nil
+		}
+	} else if e, ok := tkerr.As(err); !ok || e.Code != tkerr.PlanInvalid {
+		return State{}, err
+	}
+	if s.Used(id) {
+		return State{Status: StatusUsed}, nil
+	}
+	p, err := s.Load(id)
+	if err != nil {
+		if e, ok := tkerr.As(err); ok && e.Code == tkerr.PlanExpired {
+			return State{Status: StatusExpired}, nil
+		}
+		return State{}, err
+	}
+	return State{Status: StatusPending, Plan: p}, nil
 }
 
 // checkSealed refuses bytes that are not exactly the canonical encoding of the plan
@@ -187,9 +377,10 @@ type IntentRecord struct {
 }
 
 // MarkIntent writes the marker that says the parent recorded a write-ahead intent
-// for this plan, naming the audit line it wrote. It is idempotent: a second attempt
-// to start a plan that never ran may record its intent again. The child refuses to
-// run without a marker that names a matching line.
+// for this plan, naming the audit line it wrote. A marker that is already present
+// is kept, not replaced: the first intent recorded is the one the child checks, and
+// the marker never names a line a later caller wrote. The child refuses to run
+// without a marker that names a matching line.
 func (s Store) MarkIntent(id string, rec IntentRecord) error {
 	if !idPattern.MatchString(id) {
 		return invalidID(id)
@@ -385,6 +576,19 @@ func (s Store) MarkUsed(id string) error {
 		return used(id)
 	}
 	return err
+}
+
+// ReleaseUsed removes the used marker of a plan that was claimed but never
+// recorded an intent. A marker that is already gone is not an error: the caller is
+// undoing a claim it may share with a concurrent apply that failed the same way.
+func (s Store) ReleaseUsed(id string) error {
+	if !idPattern.MatchString(id) {
+		return invalidID(id)
+	}
+	if err := os.Remove(filepath.Join(s.Dir, id+".used")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return tkerr.Wrap(tkerr.Internal, err, "cannot release the plan's used marker", "")
+	}
+	return nil
 }
 
 func (s Store) path(id string) string { return filepath.Join(s.Dir, id+".json") }

@@ -415,6 +415,7 @@ Usage:
   tailkeeper doctor [--context NAME] [--json] [--probe | --policy --out FILE [--tag TAG] [--admin-group GROUP] [--with-logins]]
   tailkeeper scopes [--json] [--alpha]
   tailkeeper audit verify [--json] | audit tail [-n N] [--json] | audit rotate [--json]
+  tailkeeper plan show | sign | verify | apply | status | prune [flags] [plan ID]
   tailkeeper docs [--scopes] [--check FILE]
   tailkeeper version
 

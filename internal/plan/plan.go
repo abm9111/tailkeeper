@@ -75,7 +75,9 @@ type Plan struct {
 }
 
 // Approval records who approved the plan and at what assurance (design §8.2).
-// It is written after the plan is sealed, so the digest does not cover it.
+// It is written after the plan is sealed, so the digest does not cover it, and a
+// plan file that carries one is refused on disk: the approval is the signature
+// file beside the plan, checked again by every process that runs it.
 type Approval struct {
 	Approver  string    `json:"approver"`
 	Principal string    `json:"principal"`
@@ -84,7 +86,8 @@ type Approval struct {
 }
 
 // Result records what one step did (design §9.5). It is written after the plan
-// is sealed, so the digest does not cover it.
+// is sealed, so the digest does not cover it, and a plan file that carries one is
+// refused on disk: results are written beside the plan, once, after it ran.
 type Result struct {
 	Step       int    `json:"step"`
 	Status     string `json:"status"`
@@ -92,8 +95,41 @@ type Result struct {
 	Detail     string `json:"detail"`
 }
 
+// The statuses a result may carry (design §9.5), and the states the files beside
+// a plan report.
+const (
+	StatusApplied        = "applied"
+	StatusFailed         = "failed"
+	StatusOutcomeUnknown = "outcome_unknown"
+	StatusPartially      = "partially_applied"
+	StatusPending        = "pending"
+	StatusUsed           = "used"
+	StatusExpired        = "expired"
+)
+
+// NormaliseStatus maps a status a child reported to one an apply may report. A
+// status this format does not know is outcome_unknown: the write may have landed
+// and only a read of the target can say, so nothing claims it applied.
+func NormaliseStatus(status string) string {
+	switch status {
+	case StatusApplied, StatusFailed, StatusOutcomeUnknown:
+		return status
+	}
+	return StatusOutcomeUnknown
+}
+
+// AppliedStatus is the status of a plan that was run: the last result's, or
+// outcome_unknown when the run recorded none. An empty result is never applied.
+func AppliedStatus(p Plan) string {
+	if len(p.Results) == 0 {
+		return StatusOutcomeUnknown
+	}
+	return NormaliseStatus(p.Results[len(p.Results)-1].Status)
+}
+
 // idPattern is the only plan ID tailkeeper accepts: the 12 lowercase hexadecimal
-// digits NewID makes.
+// digits NewID makes, anchored at both ends so no dot, slash or line break can
+// make an ID name another path in the plans directory.
 var idPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
 
 // Canonical returns v as canonical JSON: object keys sorted, no insignificant
@@ -385,11 +421,12 @@ func Seal(p *Plan) error {
 
 // NewID returns the plan ID for a request: the first 12 hexadecimal digits of the
 // SHA-256 of the canonical tuple (tool, arguments, context, requester kind,
-// requester client, creation time). The same request gets the same ID whatever
-// order its arguments were written in, so a retried call finds the plan it already
-// made (design §8.5). The creation time, at second precision in UTC, is part of the
-// tuple, so a request repeated after its plan expired, ran or failed makes a new
-// plan rather than colliding with the old one.
+// requester client, creation time). The same request in the same second gets the
+// same ID whatever order its object keys were written in -- an array's order is
+// part of the request, as it is of any JSON -- so a retried call finds the plan it
+// already made (design §8.5). The creation time is part of the tuple at
+// whole-second precision in UTC, so a request repeated in a later second makes a
+// new plan rather than colliding with one that expired, ran or failed.
 func NewID(tool string, args json.RawMessage, context, requesterKind, requesterClient string, created time.Time) string {
 	var decoded any
 	if len(args) > 0 {
@@ -409,4 +446,23 @@ func NewID(tool string, args json.RawMessage, context, requesterKind, requesterC
 	}
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])[:12]
+}
+
+// AuditFields is the closed metadata of a plan's write_intent and write_result
+// lines (design §14): identifiers, the verified approval and the decision, never
+// an argument, a summary or a result detail. The approval is the one the signer
+// verified; p's own Approval field is never read. The context and tailnet are the
+// plan's, because the change is made there whatever context the process selected.
+func AuditFields(p Plan, a Approval) map[string]any {
+	f := map[string]any{
+		"context": p.Context, "tailnet": p.TailnetID,
+		"plan": p.ID, "digest": p.Digest, "tier": p.EffectiveTier,
+	}
+	if len(p.Steps) > 0 && p.Steps[0].Tool != "" {
+		f["tool"] = p.Steps[0].Tool
+	}
+	if a.Approver != "" {
+		f["approver"], f["principal"], f["assurance"] = a.Approver, a.Principal, a.Assurance
+	}
+	return f
 }

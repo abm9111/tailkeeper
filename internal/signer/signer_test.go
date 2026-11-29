@@ -1,15 +1,17 @@
+//go:build !windows
+
 package signer
 
 import (
 	"bytes"
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/abm9111/tailkeeper/internal/plantest"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
@@ -31,23 +33,11 @@ type testKey struct {
 	dir     string
 }
 
+// newTestKey is the shared fixture, seen through this package's field names.
 func newTestKey(t *testing.T) testKey {
 	t.Helper()
-	const keygen = "/usr/bin/ssh-keygen"
-	if _, err := os.Stat(keygen); err != nil {
-		t.Skip("/usr/bin/ssh-keygen is not installed")
-	}
-	dir := t.TempDir()
-	keyPath := filepath.Join(dir, "id_ed25519")
-	cmd := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", keyPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen failed: %v\n%s", err, out)
-	}
-	pub, err := os.ReadFile(keyPath + ".pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return testKey{keygen: keygen, keyPath: keyPath, pubLine: strings.TrimSpace(string(pub)), dir: dir}
+	k := plantest.NewKey(t)
+	return testKey{keygen: k.Keygen, keyPath: k.Path, pubLine: k.PubLine, dir: k.Dir}
 }
 
 func (k testKey) allowed(t *testing.T, namespaces string) string {

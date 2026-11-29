@@ -78,10 +78,22 @@ type Log struct {
 
 // Open creates the directory (0700) and file (0600) if needed. It also sets the log's
 // parent directory to mode 0700, whatever mode it had: Open owns that directory. Its
-// only caller passes the logs directory the platform defines, which always ends in
-// "tailkeeper" (see config.Dirs), so it never tightens a shared directory such as the
-// home directory. A new caller must pass a path in a directory of tailkeeper's own.
-func Open(path string, now func() time.Time) (*Log, error) {
+// callers pass the logs directory the platform defines, which always ends in
+// "tailkeeper" (see config.Dirs), so it never tightens a shared directory such as
+// the home directory. A log the owner names with audit.file is opened with
+// OpenExplicit, which leaves an existing directory's mode alone.
+func Open(path string, now func() time.Time) (*Log, error) { return open(path, now, true) }
+
+// OpenExplicit is Open for the log audit.file names. It creates the log and any
+// missing directory, but it never changes the mode of a directory that already
+// exists: that directory is the owner's, it may hold other files, and the audit
+// path is not a reason to tighten it. The log file itself is still restricted to
+// 0600.
+func OpenExplicit(path string, now func() time.Time) (*Log, error) { return open(path, now, false) }
+
+// open is Open and OpenExplicit: ownDir says whether the containing directory is
+// tailkeeper's, and so whether its mode is tightened.
+func open(path string, now func() time.Time, ownDir bool) (*Log, error) {
 	if now == nil {
 		now = time.Now
 	}
@@ -95,9 +107,11 @@ func Open(path string, now func() time.Time) (*Log, error) {
 	}
 	_ = f.Close()
 	// MkdirAll and OpenFile set modes only on creation; an existing path keeps
-	// whatever it had, so tighten both.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return nil, unavailable(err, "cannot restrict "+dir+" to mode 0700")
+	// whatever it had, so tighten the file, and the directory when it is ours.
+	if ownDir {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return nil, unavailable(err, "cannot restrict "+dir+" to mode 0700")
+		}
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		return nil, unavailable(err, "cannot restrict "+path+" to mode 0600")

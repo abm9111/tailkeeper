@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/api"
+	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/platform"
 	"github.com/abm9111/tailkeeper/internal/registry"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
@@ -123,11 +125,7 @@ func planStore(env *registry.Env) (plan.Store, error) {
 		return plan.Store{}, tkerr.New(tkerr.PlanInvalid, "no configuration is loaded, so there is no plans directory",
 			"configure a context, or set gate.plansDir")
 	}
-	dir := env.Config.Config.Gate.PlansDir
-	if dir == "" {
-		dir = env.Config.Dirs.State + "/plans"
-	}
-	return plan.Store{Dir: dir, Now: env.Now}, nil
+	return plan.Store{Dir: plan.Dir(env.Config.Config.Gate.PlansDir, env.Config.Dirs.State), Now: env.Now}, nil
 }
 
 // planRequester is who the plan records: the surface's caller, never a tool
@@ -155,6 +153,10 @@ func planContext(env *registry.Env) (string, error) {
 }
 
 func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput) (registry.PlanReceipt, error) {
+	if !platform.Plans {
+		return registry.PlanReceipt{}, tkerr.New(tkerr.FeatureUnavailable, platform.PlansReason,
+			"make the change in the Tailscale admin console")
+	}
 	ctxName, err := planContext(env)
 	if err != nil {
 		return registry.PlanReceipt{}, err
@@ -192,10 +194,14 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 		}
 		return receipt(existing), nil
 	}
-	if err := st.Save(p); err != nil {
+	// A concurrent identical call may have written the same plan between the check and
+	// the save: SaveOnce returns that plan, the idempotent answer a retry expects
+	// (design §8.5).
+	saved, _, err := st.SaveOnce(p)
+	if err != nil {
 		return registry.PlanReceipt{}, err
 	}
-	return receipt(p), nil
+	return receipt(saved), nil
 }
 
 // checkTagChange refuses what cannot make a valid plan (design §5.2).
@@ -363,13 +369,14 @@ func planApply(ctx context.Context, env *registry.Env, in PlanApplyInput) (PlanA
 	}
 	p, err := env.ApplyPlan(ctx, in.PlanID)
 	if err != nil {
+		// A result exists even when an error is joined (the result line could not be
+		// written), and it is what says whether the change landed.
+		return PlanApplyOutput{}, executor.WithResults(err, p)
+	}
+	if err := executor.OutcomeError(p); err != nil {
 		return PlanApplyOutput{}, err
 	}
-	status := "applied"
-	if len(p.Results) > 0 {
-		status = p.Results[len(p.Results)-1].Status
-	}
-	return PlanApplyOutput{PlanID: p.ID, Status: status, Results: p.Results}, nil
+	return PlanApplyOutput{PlanID: p.ID, Status: plan.AppliedStatus(p), Results: p.Results}, nil
 }
 
 // PlanStatusInput names one plan.
@@ -394,35 +401,20 @@ func planStatus(_ context.Context, env *registry.Env, in PlanStatusInput) (PlanS
 	if err != nil {
 		return PlanStatusOutput{}, err
 	}
-	out := PlanStatusOutput{PlanID: in.PlanID}
-	if results, err := st.LoadResult(in.PlanID); err == nil {
-		if len(results) > 0 {
-			out.Status = results[len(results)-1].Status
-		}
-	} else if e, ok := tkerr.As(err); !ok || e.Code != tkerr.PlanInvalid {
-		return PlanStatusOutput{}, err
-	}
-	if out.Status != "" {
-		return out, nil
-	}
-	if st.Used(in.PlanID) {
-		out.Status = "used"
-		return out, nil
-	}
-	p, err := st.Load(in.PlanID)
+	state, err := st.State(in.PlanID)
 	if err != nil {
-		if e, ok := tkerr.As(err); ok && e.Code == tkerr.PlanExpired {
-			out.Status = "expired"
-			return out, nil
-		}
 		return PlanStatusOutput{}, err
 	}
+	out := PlanStatusOutput{PlanID: in.PlanID, Status: state.Status}
+	if state.Status != plan.StatusPending {
+		return out, nil
+	}
+	p := state.Plan
 	out.EffectiveTier, out.Digest = p.EffectiveTier, p.Digest
 	out.Expires = p.Expires.UTC().Format(time.RFC3339)
 	if len(p.Steps) > 0 {
 		out.Summary = p.Steps[0].Summary
 	}
-	out.Status = "pending"
 	out.ApproveVia = []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID}
 	return out, nil
 }

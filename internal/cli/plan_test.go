@@ -1,3 +1,5 @@
+//go:build !windows
+
 package cli
 
 import (
@@ -6,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,8 +15,12 @@ import (
 
 	"github.com/abm9111/tailkeeper/internal/api/apitest"
 	"github.com/abm9111/tailkeeper/internal/config"
+	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/plantest"
+	"github.com/abm9111/tailkeeper/internal/safefile"
 	"github.com/abm9111/tailkeeper/internal/signer"
+	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
 // planHarness gives a harness an App with a loaded configuration and one saved
@@ -174,33 +179,17 @@ func TestPlanShowRendersTheWholePlanAndMasksTheTailnet(t *testing.T) {
 // Sign shows the plan before it asks, and signs the file's own bytes: a signature
 // over anything else would not verify against the plan a later apply loads.
 func TestPlanSignShowsThePlanAndSignsTheStoredBytes(t *testing.T) {
-	const keygen = "/usr/bin/ssh-keygen"
-	if _, err := os.Stat(keygen); err != nil {
-		t.Skip("ssh-keygen is not installed")
-	}
 	h, st, p := planHarness(t, false)
-	dir := t.TempDir()
-	key := filepath.Join(dir, "k")
-	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen: %v\n%s", err, out)
-	}
-	pub, err := os.ReadFile(key + ".pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	allowed := filepath.Join(dir, "allowed_signers")
-	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
-	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	key := plantest.NewKey(t)
+	allowed := key.Allowed(t, "owner@example.com", signer.NamespacePlan)
 	h.app.Loaded.Config.Gate.AllowedSigners = allowed
-	h.app.Loaded.Config.Gate.SSHKeygen = keygen
+	h.app.Loaded.Config.Gate.SSHKeygen = key.Keygen
 	shown := false
 	h.r.Ask = func(string) (string, error) {
 		shown = strings.Contains(h.out.String(), p.ID) && strings.Contains(h.out.String(), `["tag:old"] -> ["tag:new"]`)
 		return p.ID, nil
 	}
-	if code := h.run("plan", "sign", p.ID, "--key", key); code != 0 {
+	if code := h.run("plan", "sign", p.ID, "--key", key.Path); code != 0 {
 		t.Fatalf("sign exit %d: %s", code, h.err)
 	}
 	if !shown {
@@ -214,7 +203,7 @@ func TestPlanSignShowsThePlanAndSignsTheStoredBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verified, err := signer.Keygen{Path: keygen}.Verify(context.Background(), allowed, "owner@example.com", data, sig)
+	verified, err := signer.Keygen{Path: key.Keygen}.Verify(context.Background(), allowed, "owner@example.com", data, sig)
 	if err != nil {
 		t.Fatalf("the signature does not verify over the stored plan bytes: %v", err)
 	}
@@ -265,29 +254,12 @@ func TestPlanStatusReadsThePersistedResult(t *testing.T) {
 // A confirmation that is not the plan ID signs nothing: the prompt is a check that
 // the person read the plan, not only a place to type.
 func TestPlanSignWithAWrongConfirmationSignsNothing(t *testing.T) {
-	const keygen = "/usr/bin/ssh-keygen"
-	if _, err := os.Stat(keygen); err != nil {
-		t.Skip("ssh-keygen is not installed")
-	}
 	h, st, p := planHarness(t, false)
-	dir := t.TempDir()
-	key := filepath.Join(dir, "k")
-	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen: %v\n%s", err, out)
-	}
-	pub, err := os.ReadFile(key + ".pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	allowed := filepath.Join(dir, "allowed_signers")
-	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
-	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	h.app.Loaded.Config.Gate.AllowedSigners = allowed
-	h.app.Loaded.Config.Gate.SSHKeygen = keygen
+	key := plantest.NewKey(t)
+	h.app.Loaded.Config.Gate.AllowedSigners = key.Allowed(t, "owner@example.com", signer.NamespacePlan)
+	h.app.Loaded.Config.Gate.SSHKeygen = key.Keygen
 	h.r.Ask = func(string) (string, error) { return "not the plan id", nil }
-	if code := h.run("plan", "sign", p.ID, "--key", key); code != 3 {
+	if code := h.run("plan", "sign", p.ID, "--key", key.Path); code != 3 {
 		t.Fatalf("exit %d, want 3: %s", code, h.err)
 	}
 	if files, _ := filepath.Glob(filepath.Join(st.Dir, "*.sig")); len(files) != 0 {
@@ -299,27 +271,10 @@ func TestPlanSignWithAWrongConfirmationSignsNothing(t *testing.T) {
 // terminal, it refuses even when standard input is a pipe carrying the right plan
 // ID: an agent that pipes the answer must not sign for the owner.
 func TestPlanSignRefusesWithoutATTYEvenWhenStdinCarriesThePlanID(t *testing.T) {
-	const keygen = "/usr/bin/ssh-keygen"
-	if _, err := os.Stat(keygen); err != nil {
-		t.Skip("ssh-keygen is not installed")
-	}
 	h, st, p := planHarness(t, false)
-	dir := t.TempDir()
-	key := filepath.Join(dir, "k")
-	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen: %v\n%s", err, out)
-	}
-	pub, err := os.ReadFile(key + ".pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	allowed := filepath.Join(dir, "allowed_signers")
-	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
-	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	h.app.Loaded.Config.Gate.AllowedSigners = allowed
-	h.app.Loaded.Config.Gate.SSHKeygen = keygen
+	key := plantest.NewKey(t)
+	h.app.Loaded.Config.Gate.AllowedSigners = key.Allowed(t, "owner@example.com", signer.NamespacePlan)
+	h.app.Loaded.Config.Gate.SSHKeygen = key.Keygen
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +289,7 @@ func TestPlanSignRefusesWithoutATTYEvenWhenStdinCarriesThePlanID(t *testing.T) {
 		opened = true
 		return nil, errors.New("no controlling terminal")
 	}
-	if code := h.run("plan", "sign", p.ID, "--key", key); code != 3 {
+	if code := h.run("plan", "sign", p.ID, "--key", key.Path); code != 3 {
 		t.Fatalf("exit %d, want 3: %s", code, h.err)
 	}
 	if !opened {
@@ -360,5 +315,283 @@ func TestExecPlanRefusesATerminalStdin(t *testing.T) {
 	}
 	if !strings.Contains(h.err.String(), "internal") {
 		t.Errorf("stderr = %q, want a refusal saying the command is internal", h.err)
+	}
+}
+
+// signedPlanHarness is planHarness with the plan signed against an allowed_signers
+// file the harness's gate configuration names, so apply reaches the spawner.
+func signedPlanHarness(t *testing.T) (*harness, plan.Store, plan.Plan) {
+	t.Helper()
+	h, st, p := planHarness(t, false)
+	key := plantest.NewKey(t)
+	h.app.Loaded.Config.Gate.AllowedSigners = key.Allowed(t, "owner@example.com", signer.NamespacePlan)
+	h.app.Loaded.Config.Gate.SSHKeygen = key.Keygen
+	sealed, err := plantest.Sealed(t, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := signer.Keygen{Path: key.Keygen}.Sign(context.Background(), key.Path, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSignature(p.ID, sig); err != nil {
+		t.Fatal(err)
+	}
+	return h, st, p
+}
+
+// A failed result keeps the code its detail names: a precondition that moved exits
+// 4, and the detail is printed after the result line, so the person sees both.
+func TestPlanApplyMapsTheResultToItsCode(t *testing.T) {
+	h, _, p := signedPlanHarness(t)
+	h.r.Spawn = func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+		return []byte(`{"step":0,"status":"failed","http_status":412,"detail":"precondition_failed"}` + "\n"), nil, nil
+	}
+	if code := h.run("plan", "apply", p.ID); code != 4 {
+		t.Fatalf("exit %d, want 4: %s", code, h.err)
+	}
+	for _, want := range []string{"plan " + p.ID + ": failed", "precondition_failed"} {
+		if !strings.Contains(h.err.String(), want) {
+			t.Errorf("stderr = %q, want %q", h.err, want)
+		}
+	}
+}
+
+// An unknown outcome exits 11 and says so; it is the only status that does.
+func TestPlanApplyReportsAnUnknownOutcomeAsExit11(t *testing.T) {
+	h, _, p := signedPlanHarness(t)
+	h.r.Spawn = func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+		return []byte(`{"step":0,"status":"outcome_unknown","detail":"outcome_unknown: the change landed (upstream_unavailable)"}` + "\n"), nil, nil
+	}
+	if code := h.run("plan", "apply", p.ID); code != 11 {
+		t.Fatalf("exit %d, want 11: %s", code, h.err)
+	}
+	if !strings.Contains(h.err.String(), "outcome_unknown") || !strings.Contains(h.err.String(), "landed") {
+		t.Errorf("stderr = %q, want the unknown outcome and its detail", h.err)
+	}
+}
+
+// An applied plan prints one result line and exits 0.
+func TestPlanApplyPrintsTheAppliedResult(t *testing.T) {
+	h, _, p := signedPlanHarness(t)
+	h.r.Spawn = func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+		return []byte(`{"step":0,"status":"applied","http_status":200}` + "\n"), nil, nil
+	}
+	if code := h.run("plan", "apply", p.ID); code != 0 {
+		t.Fatalf("exit %d, want 0: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), "plan "+p.ID+": applied") {
+		t.Errorf("stdout = %q, want the applied result line", h.out)
+	}
+}
+
+// A child that did not start still leaves a result line: the plan is used, and the
+// person must see what the failure was.
+func TestPlanApplyPrintsAResultLineForAChildThatDidNotStart(t *testing.T) {
+	h, _, p := signedPlanHarness(t)
+	h.r.Spawn = func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+		return nil, nil, errors.New("no such file or directory")
+	}
+	if code := h.run("plan", "apply", p.ID); code != 1 {
+		t.Fatalf("exit %d, want 1: %s", code, h.err)
+	}
+	for _, want := range []string{"plan " + p.ID + ": failed", "upstream_unavailable"} {
+		if !strings.Contains(h.err.String(), want) {
+			t.Errorf("stderr = %q, want %q", h.err, want)
+		}
+	}
+}
+
+// plan show says only what it knows: a signature file it did not verify is present,
+// not valid.
+func TestPlanShowSaysTheSignatureIsPresentButNotVerified(t *testing.T) {
+	h, st, p := planHarness(t, false)
+	if code := h.run("plan", "show", p.ID); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), "signature no signature file") {
+		t.Errorf("plan show = %q, want it to say there is no signature file", h.out)
+	}
+	if err := st.SaveSignature(p.ID, []byte("not a signature\n")); err != nil {
+		t.Fatal(err)
+	}
+	h.out.Reset()
+	if code := h.run("plan", "show", p.ID); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), "signature file present (not verified)") {
+		t.Errorf("plan show = %q, want the unverified signature", h.out)
+	}
+	if strings.Contains(h.out.String(), "signature verified") {
+		t.Errorf("plan show verified a signature it never checked: %q", h.out)
+	}
+}
+
+// An MCP client's name is its own claim, so the requester line says so.
+func TestPlanShowMarksAnMCPRequesterUnverified(t *testing.T) {
+	h, st, p := planHarness(t, false)
+	p.ID = "0123456789ac"
+	p.Requester = plan.Requester{Kind: "mcp", Client: "claude-code"}
+	if err := plan.Seal(&p); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.run("plan", "show", p.ID); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), "requester mcp/claude-code (unverified)") {
+		t.Errorf("plan show = %q, want the unverified requester", h.out)
+	}
+	h.out.Reset()
+	if code := h.run("plan", "show", "--json", p.ID); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), `"requester": "mcp/claude-code (unverified)"`) {
+		t.Errorf("plan show --json = %q, want the unverified requester", h.out)
+	}
+}
+
+// plan --help works and names every command, and tailkeeper help lists them too.
+func TestPlanHelpNamesEveryCommand(t *testing.T) {
+	h := newHarness(t, nil)
+	if code := h.run("plan", "--help"); code != 0 {
+		t.Fatalf("plan --help exit %d: %s", code, h.err)
+	}
+	for _, want := range []string{"show", "sign", "verify", "apply", "status", "prune"} {
+		if !strings.Contains(h.out.String(), want) {
+			t.Errorf("plan --help lacks %q:\n%s", want, h.out)
+		}
+	}
+	h.out.Reset()
+	if code := h.run("help"); code != 0 {
+		t.Fatalf("help exit %d: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), "plan show | sign | verify | apply | status | prune") {
+		t.Errorf("tailkeeper help does not list the plan commands:\n%s", h.out)
+	}
+}
+
+// plan prune removes the plans that expired before its window, with their
+// sidecars, and says how many.
+func TestPlanPruneRemovesPlansExpiredBeforeTheWindow(t *testing.T) {
+	h, st, _ := planHarness(t, false)
+	now := time.Now().UTC()
+	for _, c := range []struct {
+		id      string
+		expires time.Time
+	}{
+		{"0123456789ad", now.Add(-48 * time.Hour)},
+		{"0123456789ae", now.Add(-time.Hour)},
+	} {
+		p := plan.Plan{
+			Version: plan.Version, ID: c.id, Context: "test", TailnetID: apitest.Tailnet,
+			Requester: plan.Requester{Kind: "cli", Client: "tailkeeper"},
+			Created:   c.expires.Add(-time.Hour), Expires: c.expires, EffectiveTier: "escalation", Flags: []string{},
+			Steps: []plan.Step{{
+				Tool: "device_set_tags", Effects: []string{"access_grant"}, Tier: "escalation", Credential: "write",
+				Scopes:       []string{"devices:core"},
+				Args:         json.RawMessage(`{"device":"nAAAA11CNTRL","tags":["tag:new"]}`),
+				Precondition: plan.Precondition{Kind: "projection", Value: "sha256:00"},
+				PreImage:     json.RawMessage(`["tag:old"]`), Undo: "restore_pre_image", Summary: "Set tags",
+				Operations: []string{"POST /api/v2/device/nAAAA11CNTRL/tags"},
+			}},
+		}
+		if err := plan.Seal(&p); err != nil {
+			t.Fatal(err)
+		}
+		// Written as the store writes a plan file: Save sweeps expired plans, which
+		// would remove the older one before the command under test runs.
+		if err := os.MkdirAll(st.Dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		data, err := plan.Canonical(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := safefile.WritePrivate(filepath.Join(st.Dir, p.ID+".json"), data, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := h.run("plan", "prune", "--older-than", "24h", "--json"); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), `"removed": 1`) {
+		t.Errorf("plan prune = %q, want one plan removed", h.out)
+	}
+	if st.Exists("0123456789ad") {
+		t.Error("the plan expired 48 hours ago was kept")
+	}
+	if !st.Exists("0123456789ae") {
+		t.Error("the plan expired an hour ago was pruned")
+	}
+}
+
+// An unknown plan command has no way to reach a write, and prune is not an MCP
+// tool: an agent may make and apply plans, but clearing them is the owner's.
+func TestPlanPruneIsACLICommandOnly(t *testing.T) {
+	if _, ok := newRegistry().Get("plan_prune"); ok {
+		t.Fatal("plan_prune is registered as a tool")
+	}
+	for _, t2 := range newRegistry().All() {
+		if strings.HasPrefix(t2.Meta.Name, "plan_") && t2.Meta.Name != "plan_status" && t2.Meta.Name != "plan_apply" {
+			t.Errorf("unexpected plan tool %s", t2.Meta.Name)
+		}
+	}
+}
+
+// plan sign renders the plan on the same terminal it prompts on, so what the person
+// answers to is in front of them.
+func TestPlanSignRendersWhereItPrompts(t *testing.T) {
+	h, _, p := planHarness(t, false)
+	tty, err := os.CreateTemp(t.TempDir(), "tty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := tty.Name()
+	h.r.Stdin = strings.NewReader("")
+	h.r.OpenTerminal = func() (*os.File, error) { return tty, nil }
+	h.r.Ask = nil
+	if code := h.run("plan", "sign", p.ID, "--key", filepath.Join(t.TempDir(), "unused")); code != 3 {
+		t.Fatalf("exit %d, want 3 for a wrong answer: %s", code, h.err)
+	}
+	// The answer is the file's end: a read returns EOF, which is a refusal.
+	content, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{p.ID, "tags", "type the plan id to sign: "} {
+		if !strings.Contains(string(content), want) {
+			t.Errorf("the terminal received %q, want %q", content, want)
+		}
+	}
+	if h.out.Len() != 0 {
+		t.Errorf("the plan was written to standard output instead of the terminal: %q", h.out)
+	}
+}
+
+// __exec-plan proceeds when standard input is a pipe: the executor gives the child
+// one, and only a real terminal is refused. The type check asks the kernel, so a
+// pipe cannot pass for a person's terminal.
+func TestExecPlanAcceptsAPipeOnStandardInput(t *testing.T) {
+	h, _, p := planHarness(t, false)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(); _ = w.Close() }()
+	h.r.Stdin = r
+	h.r.Getenv = func(k string) string {
+		if k == creds.EnvReexec {
+			return "1"
+		}
+		return ""
+	}
+	if code := h.run("__exec-plan", p.ID); code != 0 {
+		t.Fatalf("exit %d, want 0: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), string(tkerr.PlanInvalid)) {
+		t.Errorf("stdout = %q, want the child's failed result", h.out)
 	}
 }

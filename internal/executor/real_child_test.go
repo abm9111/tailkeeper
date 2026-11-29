@@ -1,3 +1,5 @@
+//go:build !windows
+
 package executor
 
 import (
@@ -16,6 +18,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/audit"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/plantest"
 	"github.com/abm9111/tailkeeper/internal/signer"
 )
 
@@ -46,11 +49,11 @@ func (a *realApp) WriteProvider() (config.Provider, bool) {
 // write. Nothing in this test replaces a production seam but the spawner's self
 // path, which names the freshly built binary.
 func TestRealChildAppliesAPlan(t *testing.T) {
-	const keygen = "/usr/bin/ssh-keygen"
-	if _, err := os.Stat(keygen); err != nil {
-		t.Skip("ssh-keygen is not installed")
-	}
+	key := plantest.NewKey(t)
 	if _, err := exec.LookPath("go"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("go is not available to build the binary and CI is set, so this test proves nothing: %v", err)
+		}
 		t.Skip("go is not available to build the binary")
 	}
 	bin := filepath.Join(t.TempDir(), "tailkeeper")
@@ -75,24 +78,15 @@ func TestRealChildAppliesAPlan(t *testing.T) {
 		configDir = filepath.Join(home, "Library", "Application Support", "tailkeeper")
 	}
 
-	keyDir := t.TempDir()
-	key := filepath.Join(keyDir, "k")
-	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen: %v\n%s", err, out)
-	}
-	pub, err := os.ReadFile(key + ".pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	allowed := filepath.Join(keyDir, "allowed_signers")
-	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
-	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	allowed := key.Allowed(t, "owner@example.com", signer.NamespacePlan)
 
+	// The wrapper names what the child needs and the executor's allowlist does not
+	// carry: the test build's API host and, on Linux, the configuration directory.
 	wrapper := []string{"/usr/bin/env",
 		"TAILKEEPER_WRITE_CLIENT_ID=" + apitest.ClientID,
-		"TAILKEEPER_WRITE_CLIENT_SECRET=" + apitest.ClientSecret}
+		"TAILKEEPER_WRITE_CLIENT_SECRET=" + apitest.ClientSecret,
+		"TAILKEEPER_TEST_API_BASE_URL=" + f.URL(),
+		"XDG_CONFIG_HOME=" + filepath.Join(home, "config")}
 	plansDir := filepath.Join(state, "plans")
 	auditFile := filepath.Join(home, "audit.jsonl")
 	cfg := &config.Loaded{
@@ -105,7 +99,7 @@ func TestRealChildAppliesAPlan(t *testing.T) {
 					Write: &config.Provider{Provider: "exec", Command: wrapper},
 				},
 			}},
-			Gate: config.Gate{PlansDir: plansDir, AllowedSigners: allowed, SSHKeygen: keygen},
+			Gate: config.Gate{PlansDir: plansDir, AllowedSigners: allowed, SSHKeygen: key.Keygen},
 		},
 		Dirs: config.Dirs{State: state, Logs: state},
 	}
@@ -156,7 +150,7 @@ func TestRealChildAppliesAPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig, err := signer.Keygen{Path: keygen}.Sign(context.Background(), key, body)
+	sig, err := signer.Keygen{Path: key.Keygen}.Sign(context.Background(), key.Path, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,9 +182,6 @@ func TestRealChildAppliesAPlan(t *testing.T) {
 // execSpawner gives the child TAILKEEPER_REEXEC=1, keeps the wrapper before the
 // binary and passes the context flag through.
 func TestExecSpawnerKeepsTheWrapperAndMarksTheChild(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the fixture is a POSIX shell script")
-	}
 	dir := t.TempDir()
 	self := filepath.Join(dir, "self.sh")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$TAILKEEPER_REEXEC\" \"$WRAPPER\" \"$@\"\n"

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package mcpserver
 
 import (
@@ -9,57 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/abm9111/tailkeeper/internal/api/apitest"
-	"github.com/abm9111/tailkeeper/internal/app"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/plantest"
 	"github.com/abm9111/tailkeeper/internal/registry"
+	signerpkg "github.com/abm9111/tailkeeper/internal/signer"
 )
-
-type writeProbeIn struct {
-	Device string   `json:"device" jsonschema:"the device ID"`
-	Tags   []string `json:"tags,omitempty" jsonschema:"the tags to set"`
-}
-
-type writeProbeOut struct {
-	Status string `json:"status"`
-	PlanID string `json:"plan_id"`
-}
-
-func writeProbeToolFor(name string, tier registry.Tier, area, verb string) registry.Tool {
-	return registry.Define(registry.Meta{
-		Name: name, Area: area, Verb: verb, Summary: "Change a device through a plan.",
-		Tier: tier, Stage: registry.StageGA, Credential: registry.CredWrite,
-		Plans: true, Scopes: []string{"devices:core"}, Operations: []string{"POST /device/{id}/tags"},
-		Title: "Change a device",
-	}, func(context.Context, *registry.Env, writeProbeIn) (writeProbeOut, error) {
-		return writeProbeOut{Status: "approval_required", PlanID: "0123456789ab"}, nil
-	})
-}
-
-func writeProbeTool() registry.Tool {
-	return writeProbeToolFor("zz_write_probe", registry.TierEscalation, "zz", "write-probe")
-}
-
-func addWriteProbe(t *testing.T, a *app.App) {
-	t.Helper()
-	if err := a.Registry.Add(writeProbeTool()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// writeEnabledApp is an App whose selected context has a write credential.
-func writeEnabledApp(t *testing.T) *app.App {
-	t.Helper()
-	a := newApp(t, nil)
-	a.Context = "test"
-	a.Loaded = &config.Loaded{Config: config.Config{Contexts: map[string]config.Context{
-		"test": {TailnetID: apitest.Tailnet, Credentials: config.Credentials{
-			Write: &config.Provider{Provider: "exec", Command: []string{"/bin/true"}},
-		}},
-	}}}
-	return a
-}
 
 func TestWriteToolHiddenWithoutWriteCredential(t *testing.T) {
 	off := newApp(t, nil)
@@ -202,11 +162,11 @@ func TestMCPApplyPlanRefusesAnInvalidSignature(t *testing.T) {
 	if err := os.Mkdir(plansDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	allowed := filepath.Join(t.TempDir(), "allowed_signers")
-	line := `owner@example.com namespaces="tailkeeper-plan" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f` + "\n"
-	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// The signature is well formed and made by a key the list does not name: that is
+	// an invalid approval, not a malformed one.
+	signerKey := plantest.NewKey(t)
+	listed := plantest.NewKey(t)
+	allowed := listed.Allowed(t, "owner@example.com", signerpkg.NamespacePlan)
 	now := time.Now().UTC()
 	p := plan.Plan{
 		Version: plan.Version, ID: "0123456789ab", Context: "test", TailnetID: apitest.Tailnet,
@@ -220,10 +180,6 @@ func TestMCPApplyPlanRefusesAnInvalidSignature(t *testing.T) {
 			Operations: []string{"POST /api/v2/device/nAAAA11CNTRL/tags"},
 		}},
 	}
-	// The plan file carries an approval. It is not the authority: only the signature
-	// beside the file is, and that signature does not verify.
-	p.Approval = &plan.Approval{Approver: "signature", Principal: "owner@example.com",
-		Assurance: "presence", At: now}
 	if err := plan.Seal(&p); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +191,15 @@ func TestMCPApplyPlanRefusesAnInvalidSignature(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := plan.Store{Dir: plansDir}
-	if err := st.SaveSignature(p.ID, []byte("not a signature\n")); err != nil {
+	sealed, err := plantest.Sealed(t, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := signerpkg.Keygen{Path: signerKey.Keygen}.Sign(context.Background(), signerKey.Path, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSignature(p.ID, sig); err != nil {
 		t.Fatal(err)
 	}
 	a := writeEnabledApp(t)
@@ -243,7 +207,35 @@ func TestMCPApplyPlanRefusesAnInvalidSignature(t *testing.T) {
 	a.Env.ApplyPlan = a.ApplyPlan
 	cs := connect(t, a, Options{Profile: "full"})
 	res := callTool(t, cs, "plan_apply", map[string]any{"planId": p.ID})
-	if !res.IsError || !strings.Contains(strings.ToLower(text(res, 0)), "signature") {
-		t.Fatalf("plan_apply with an invalid signature = %v, want a signature refusal", text(res, 0))
+	if !res.IsError {
+		t.Fatalf("plan_apply with an invalid signature = %v, want a refusal", text(res, 0))
 	}
+	if code := errorCode(t, res); code != "signature_required" {
+		t.Fatalf("plan_apply with an invalid signature = %q, want signature_required", code)
+	}
+	// The plan is refused, not used: removing the bad signature makes it pending
+	// again, and the refusal is approval_required, the status of a plan nobody has
+	// signed yet.
+	if err := os.Remove(filepath.Join(plansDir, p.ID+".json.sig")); err != nil {
+		t.Fatal(err)
+	}
+	res = callTool(t, cs, "plan_apply", map[string]any{"planId": p.ID})
+	if code := errorCode(t, res); code != "approval_required" {
+		t.Fatalf("plan_apply with no signature = %q, want approval_required", code)
+	}
+}
+
+// errorCode is the code of an MCP error result.
+func errorCode(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	m, ok := res.StructuredContent.(map[string]any)
+	if !ok {
+		t.Fatalf("the error result is not structured: %s", text(res, 0))
+	}
+	e, ok := m["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("the error result carries no error document: %v", m)
+	}
+	code, _ := e["code"].(string)
+	return code
 }

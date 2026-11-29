@@ -743,6 +743,11 @@ func classify(status int) (tkerr.Code, string) {
 }
 
 func transportError(err error) error {
+	var redirect *tokenRedirectError
+	if errors.As(err, &redirect) {
+		return tkerr.Wrap(tkerr.UpstreamUnavailable, err, redirect.Error(),
+			"fix the API base URL or the network path; tailkeeper never resends the client secret to a redirect target")
+	}
 	if re, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
 		if re.Response != nil && (re.Response.StatusCode == 400 || re.Response.StatusCode == 401) {
 			return tkerr.Wrap(tkerr.TokenRejected, err, "the token endpoint rejected the OAuth client",

@@ -15,15 +15,17 @@ import (
 // API variable's name nor sends a request to a host that variable names. Only the
 // executor's end-to-end test builds a tagged binary.
 func TestReleaseBinaryIgnoresTheTestAPIBaseURL(t *testing.T) {
-	if testAPIVariable != "" {
-		t.Fatalf("this test must run against the release variant, whose variable name is empty; it is %q", testAPIVariable)
+	if len(testEnvVariables) != 0 {
+		t.Fatalf("this test must run against the release variant, whose list of honoured TAILKEEPER_TEST_* variables is empty; it is %v", testEnvVariables)
 	}
 	data, err := os.ReadFile(bin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(data, []byte("TAILKEEPER_TEST_API_BASE_URL")) {
-		t.Fatal("the release binary carries TAILKEEPER_TEST_API_BASE_URL")
+	for _, name := range []string{"TAILKEEPER_TEST_API_BASE_URL", "TAILKEEPER_TEST_"} {
+		if bytes.Contains(data, []byte(name)) {
+			t.Fatalf("the release binary carries %s", name)
+		}
 	}
 	f := apitest.New(t)
 	env := isolated(t)

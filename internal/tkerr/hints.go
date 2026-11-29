@@ -60,6 +60,8 @@ var programHints = map[Code]string{
 	TargetGone:         "Do not retry: the plan's target no longer exists; make a new plan if the object comes back.",
 	OutcomeUnknown:     "Do not retry automatically: the write's answer was lost. Read the target; the result says whether the change landed.",
 
+	WriteLimitExceeded: "Do not retry now: the requester has too many plans waiting for approval; sign and apply one, or run `tailkeeper plan prune`, then make the plan again.",
+
 	Internal:       "Do not retry: report it to the owner with the output of `tailkeeper version`.",
 	OutputWithheld: "Do not retry: a credential-shaped value was found in the output and withheld; report it to the owner.",
 }

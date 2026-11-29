@@ -15,6 +15,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/app"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/gate"
+	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/safefile"
 	"github.com/abm9111/tailkeeper/internal/signer"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
@@ -77,10 +78,7 @@ func gateChecks(ctx context.Context, r *Report, a *app.App) {
 // keygenCheck reports whether ssh-keygen is there and which OpenSSH version it
 // belongs to.
 func keygenCheck(ctx context.Context, r *Report, configured string) {
-	path := configured
-	if path == "" {
-		path = "/usr/bin/ssh-keygen"
-	}
+	path := signer.Path(configured)
 	fi, err := os.Stat(path)
 	switch {
 	case err != nil:
@@ -253,14 +251,11 @@ func killSwitchCheck(r *Report, stateDir string) {
 // holds personal data, so only the owner may read it (design §9.6).
 func plansDirCheck(r *Report, a *app.App, cfg config.Gate) {
 	const name = "plans directory"
-	dir := cfg.PlansDir
-	if dir == "" {
-		if a.Loaded.Dirs.State == "" {
-			r.add(name, NA, "not checked: no state directory is configured", "")
-			return
-		}
-		dir = filepath.Join(a.Loaded.Dirs.State, "plans")
+	if cfg.PlansDir == "" && a.Loaded.Dirs.State == "" {
+		r.add(name, NA, "not checked: no state directory is configured", "")
+		return
 	}
+	dir := plan.Dir(cfg.PlansDir, a.Loaded.Dirs.State)
 	fi, err := os.Stat(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):

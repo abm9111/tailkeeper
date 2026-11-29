@@ -111,6 +111,8 @@ var wantExit = map[Code]int{
 	TargetGone:         4,
 	OutcomeUnknown:     11,
 
+	WriteLimitExceeded: 3,
+
 	Internal:       1,
 	OutputWithheld: 1,
 

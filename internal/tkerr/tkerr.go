@@ -77,6 +77,10 @@ const (
 	TargetGone         Code = "target_gone"
 	OutcomeUnknown     Code = "outcome_unknown"
 
+	// WriteLimitExceeded is the requester's bucket of plans still waiting for an
+	// approval being full (design §19).
+	WriteLimitExceeded Code = "write_limit_exceeded"
+
 	Internal       Code = "internal_error"
 	OutputWithheld Code = "output_withheld"
 )
@@ -124,6 +128,11 @@ func As(err error) (*Error, bool) {
 	return nil, false
 }
 
+// Known reports whether c is a code tailkeeper declares. Every code has a program
+// hint, so the hint table is the list; a code it does not know cannot be one a
+// result's detail names.
+func Known(c Code) bool { _, ok := programHints[c]; return ok }
+
 // From converts any error to an *Error, classifying unknown errors as internal. An
 // *Error in err's chain is returned as it is, not copied: a package-level sentinel comes
 // back as the shared pointer, so copy it before changing a field.
@@ -159,6 +168,8 @@ func ExitCode(err error) int {
 		return 4
 	case ApprovalRequired:
 		return 10
+	case WriteLimitExceeded:
+		return 3
 	case OutcomeUnknown:
 		return 11
 	default:

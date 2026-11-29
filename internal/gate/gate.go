@@ -106,12 +106,7 @@ func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDi
 			", is below the minimum for "+p.EffectiveTier+": "+min,
 			"approve the plan with a key whose signature carries "+min+" assurance")
 	}
-	// The signature approver is the only approver that satisfies the
-	// signature-required flag (design §9.4), and it is the only one accepted above,
-	// so a plan carrying the flag is honoured once its signature is present.
-	if p.RequiresSignature && a.Approver != "signature" {
-		return tkerr.New(tkerr.SignatureRequired, "this plan requires a signature and no signature approved it",
-			"approve it with `tailkeeper plan sign "+p.ID+"`")
-	}
+	// Nothing further to check: this slice accepts only the signature approver, so a
+	// plan carrying the signature-required flag is honoured by the approval above.
 	return nil
 }

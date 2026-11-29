@@ -114,10 +114,28 @@ func writerOperations(allowed []string) (map[string]bool, error) {
 	return allowedOps, nil
 }
 
+// tokenRedirectError is a token request's redirect, refused. The client secret
+// travels in the request body, so following the answer would resend it to whatever
+// host that answer names.
+type tokenRedirectError struct{ host string }
+
+// Error names the refusal, never the secret: only the redirect target's host is in
+// it, and that text is server input, so a surface sanitizes it like any other.
+func (e *tokenRedirectError) Error() string {
+	return "the token endpoint redirected to " + e.host + ", and tailkeeper does not follow a redirect there"
+}
+
+// tokenRedirect is the CheckRedirect of the client while it asks for a token: a
+// redirect is an error, not a response, so no second request is made and the
+// failure carries the reason instead of looking like a rejected client.
+func tokenRedirect(req *http.Request, _ []*http.Request) error {
+	return &tokenRedirectError{host: req.URL.Hostname()}
+}
+
 // writerHTTP builds the client a Writer's credential authenticates with. A
 // federated identity's token is unscoped (see NewWriter).
 func writerHTTP(ctx context.Context, base *url.URL, cred creds.Write, scopes, tags []string, opt Options) (*http.Client, error) {
-	plain := &http.Client{Transport: &uaTransport{next: opt.Transport}, Timeout: opt.Timeout, CheckRedirect: noRedirect}
+	plain := &http.Client{Transport: &uaTransport{next: opt.Transport}, Timeout: opt.Timeout, CheckRedirect: tokenRedirect}
 	switch cred.Kind {
 	case creds.KindOAuth:
 		cc := clientcredentials.Config{
@@ -142,6 +160,9 @@ func writerHTTP(ctx context.Context, base *url.URL, cred creds.Write, scopes, ta
 			IDTokenFunc: func() (string, error) { return idTok(ctx) },
 		}
 		h := fed.HTTPClient(plain, base.String())
+		// The exchange endpoint refuses a redirect; a 3xx on an API call is still
+		// reported as a response, as it is for the OAuth client.
+		h.CheckRedirect = noRedirect
 		h.Timeout = 0
 		return h, nil
 	}

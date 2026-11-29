@@ -21,6 +21,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/local"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/platform"
 	"github.com/abm9111/tailkeeper/internal/privacy"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
 	"github.com/abm9111/tailkeeper/internal/security"
@@ -118,7 +119,7 @@ type Meta struct {
 // an agent calls plan_apply.
 type PlanReceipt struct {
 	Status        string   `json:"status"` // "approval_required"
-	PlanID        string   `json:"plan_id"`
+	PlanID        string   `json:"planId"`
 	Digest        string   `json:"digest"`
 	Expires       string   `json:"expires"`
 	EffectiveTier string   `json:"effective_tier"`
@@ -634,21 +635,33 @@ func (r *Registry) ProfileWith(profile string, enableAlpha, writeEnabled bool) (
 	}
 	var out []Tool
 	for _, t := range r.All() {
-		if t.Meta.Stage == StageAlpha && !enableAlpha {
-			continue
+		if advertised(t, profile, enableAlpha, writeEnabled) {
+			out = append(out, t)
 		}
-		write := IsWriteTier(t.Meta.Tier)
-		if write && !writeEnabled {
-			continue
-		}
-		if profile == "" || profile == "reads" {
-			if write || t.Meta.CoreOnly || t.Meta.Tier != TierRead && t.Meta.Tier != TierLocal && t.Meta.Tier != TierOffline {
-				continue
-			}
-		}
-		out = append(out, t)
 	}
 	return out, nil
+}
+
+// advertised reports whether a profile on this platform advertises t. Plans need
+// private files and ssh-keygen, which this slice does not support everywhere: on
+// such a platform no write tool and no plan-control tool is advertised, whatever
+// the profile and the credential configuration say.
+func advertised(t Tool, profile string, enableAlpha, writeEnabled bool) bool {
+	if t.Meta.Stage == StageAlpha && !enableAlpha {
+		return false
+	}
+	write := IsWriteTier(t.Meta.Tier)
+	if !platform.Plans && (write || t.Meta.CoreOnly) {
+		return false
+	}
+	if write && !writeEnabled {
+		return false
+	}
+	if profile == "" || profile == "reads" {
+		return !write && !t.Meta.CoreOnly &&
+			(t.Meta.Tier == TierRead || t.Meta.Tier == TierLocal || t.Meta.Tier == TierOffline)
+	}
+	return true
 }
 
 // ReadScopes returns the union of scopes of all read tools, sorted.

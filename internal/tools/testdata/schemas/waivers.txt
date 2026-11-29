@@ -9,3 +9,5 @@
 # backticks (an enum value need not be repeated; a removed tool needs only its
 # name). A line that excuses no break found now is an error: the release PR
 # clears the lines whose change is now in the baseline.
+2026-11-29 device_set_tags output $.plan_id removed-property the receipt names the plan as planId, the key every other plan result uses
+2026-11-29 device_set_tags output $.plan_id required-output-lost planId is required in its place
