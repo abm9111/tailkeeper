@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/abm9111/tailkeeper/internal/audit"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
@@ -19,48 +20,59 @@ type Dirs struct {
 	Logs   string // audit log
 }
 
-// DefaultDirs returns the platform directories of spec §15.
+// DefaultDirs returns the platform directories of spec §15. State, which holds the
+// kill switch and the default plans directory, is fixed: it comes from the home
+// directory only and never from XDG_STATE_HOME or another variable, so an
+// environment a process happens to run with cannot move the gate's own kill switch.
+// On Linux the audit log sits in that same fixed directory; a log left at an old
+// XDG_STATE_HOME path is read only when the configuration names it with audit.file.
 func DefaultDirs() (Dirs, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return Dirs{}, tkerr.Wrap(tkerr.ConfigInvalid, err, "cannot determine the home directory", "")
 	}
-	switch runtime.GOOS {
+	return defaultDirs(runtime.GOOS, home, os.Getenv)
+}
+
+// defaultDirs is DefaultDirs on the platform goos, with the home directory and
+// environment given, so that each platform's directories are tested on every host.
+func defaultDirs(goos, home string, getenv func(string) string) (Dirs, error) {
+	state := filepath.Join(home, ".local", "state", "tailkeeper")
+	if goos == "darwin" {
+		state = filepath.Join(home, "Library", "Application Support", "tailkeeper", "state")
+	}
+	switch goos {
 	case "darwin":
 		app := filepath.Join(home, "Library", "Application Support", "tailkeeper")
 		return Dirs{
 			System: "/etc/tailkeeper",
 			User:   app,
-			State:  app,
+			State:  state,
 			Logs:   filepath.Join(home, "Library", "Logs", "tailkeeper"),
 		}, nil
 	case "windows":
-		pd := os.Getenv("ProgramData")
-		ad := os.Getenv("AppData")
-		lad := os.Getenv("LocalAppData")
+		pd := getenv("ProgramData")
+		ad := getenv("AppData")
+		lad := getenv("LocalAppData")
 		if pd == "" || ad == "" || lad == "" {
 			return Dirs{}, tkerr.New(tkerr.ConfigInvalid, "ProgramData, AppData and LocalAppData must be set", "")
 		}
 		return Dirs{
 			System: filepath.Join(pd, "tailkeeper"),
 			User:   filepath.Join(ad, "tailkeeper"),
-			State:  filepath.Join(lad, "tailkeeper"),
+			State:  state,
 			Logs:   filepath.Join(lad, "tailkeeper"),
 		}, nil
 	default:
-		cfg := os.Getenv("XDG_CONFIG_HOME")
+		cfg := getenv("XDG_CONFIG_HOME")
 		if cfg == "" {
 			cfg = filepath.Join(home, ".config")
-		}
-		state := os.Getenv("XDG_STATE_HOME")
-		if state == "" {
-			state = filepath.Join(home, ".local", "state")
 		}
 		return Dirs{
 			System: "/etc/tailkeeper",
 			User:   filepath.Join(cfg, "tailkeeper"),
-			State:  filepath.Join(state, "tailkeeper"),
-			Logs:   filepath.Join(state, "tailkeeper"),
+			State:  state,
+			Logs:   state,
 		}, nil
 	}
 }
@@ -80,6 +92,18 @@ type Loaded struct {
 	Path              string
 	Dirs              Dirs
 	IgnoredUserConfig bool // a user config exists but the system config won (spec §15: no merging)
+}
+
+// AuditPath is where this configuration's audit log lives: the path audit.file
+// names, otherwise audit.jsonl in the log directory (design §14).
+func (l *Loaded) AuditPath() string {
+	if l == nil {
+		return ""
+	}
+	if l.Config.Audit.File != "" {
+		return l.Config.Audit.File
+	}
+	return filepath.Join(l.Dirs.Logs, audit.FileName)
 }
 
 // Checker verifies that path is safe to load. allowOwners lists acceptable owner UIDs.

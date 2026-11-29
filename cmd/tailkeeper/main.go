@@ -10,6 +10,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/abm9111/tailkeeper/internal/api"
 	"github.com/abm9111/tailkeeper/internal/app"
 	"github.com/abm9111/tailkeeper/internal/cli"
 	"github.com/abm9111/tailkeeper/internal/config"
@@ -30,10 +31,10 @@ func main() {
 		Stderr: os.Stderr,
 		Stdin:  os.Stdin,
 		Build: func(ctx context.Context, contextName string) (*app.App, error) {
-			return app.Build(ctx, app.Options{Context: contextName})
+			return app.Build(ctx, buildOptions(contextName, false))
 		},
 		BuildNoCredential: func(ctx context.Context, contextName string) (*app.App, error) {
-			return app.Build(ctx, app.Options{Context: contextName, NoCredential: true})
+			return app.Build(ctx, buildOptions(contextName, true))
 		},
 		// The exec provider's wrapper injects the read credential and runs
 		// tailkeeper again with the same arguments (spec §7.3).
@@ -46,10 +47,22 @@ func main() {
 		},
 		ServeMCP: serveStdio,
 		Probe:    probeCommand,
+		API:      api.Options{BaseURL: testAPIBaseURL()},
 	}
 	code := r.Run(ctx, os.Args[1:])
 	stop()
 	os.Exit(code)
+}
+
+// buildOptions is the application build the command line uses. A binary built with
+// -tags testapi may name another API host for the executor's end-to-end test; a
+// release binary never can.
+func buildOptions(contextName string, noCredential bool) app.Options {
+	o := app.Options{Context: contextName, NoCredential: noCredential}
+	if base := testAPIBaseURL(); base != "" {
+		o.API.BaseURL = base
+	}
+	return o
 }
 
 // shutdownGrace is how long the MCP server waits for in-flight calls after a

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -559,6 +560,14 @@ func (l *liveRun) all() {
 	status := l.call("local_status", "--peers")
 
 	device := pick(devices, "devices", "nodeId")
+	// The planner builds a plan and writes nothing; plan_status reads it back. Both
+	// answer even on a tailnet whose only device is user-owned.
+	planned := l.call("device_set_tags", cmp.Or(device.id, "nAAAA11CNTRL"), "--tags", "tag:tailkeeper-live-check")
+	planID, _ := scalarAt(planned, "plan_id")
+	l.call("plan_status", "--", cmp.Or(planID, "0123456789ab"))
+	// plan_apply on an unsigned plan is a refusal, and on a missing one plan_invalid:
+	// the live run signs nothing.
+	l.call("plan_apply", "--", cmp.Or(planID, "0123456789ab"))
 	l.get("device_get", device)
 	l.get("device_routes", device)
 	l.get("device_posture_attributes", device)

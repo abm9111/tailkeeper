@@ -18,6 +18,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/local"
+	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/privacy"
 	"github.com/abm9111/tailkeeper/internal/registry"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
@@ -172,7 +173,7 @@ func Build(ctx context.Context, o Options) (*App, error) {
 	}
 	a := &App{Registry: registry.New(), AuditReads: "metadata"}
 	tools.Register(a.Registry)
-	a.Env = &registry.Env{Now: o.Now, RecordObservation: a.RecordObservation, RecordPack: a.RecordPack}
+	a.Env = &registry.Env{Now: o.Now, RecordObservation: a.RecordObservation, RecordPack: a.RecordPack, ApplyPlan: a.ApplyPlan}
 
 	loaded, err := config.Load(*dirs, o.Check)
 	switch {
@@ -199,8 +200,21 @@ func Build(ctx context.Context, o Options) (*App, error) {
 	}
 
 	a.AuditPath = filepath.Join(dirs.Logs, audit.FileName)
-	a.Audit, a.AuditErr = audit.Open(a.AuditPath, o.Now)
+	if a.Loaded != nil {
+		a.AuditPath = a.Loaded.AuditPath()
+	}
+	a.Audit, a.AuditErr = auditOpener(a.Loaded)(a.AuditPath, o.Now)
 	return a, nil
+}
+
+// auditOpener is the Open the configuration calls for: a log the owner names with
+// audit.file may sit in a directory of the owner's own, whose mode tailkeeper does
+// not change, so it is opened with OpenExplicit.
+func auditOpener(l *config.Loaded) func(string, func() time.Time) (*audit.Log, error) {
+	if l != nil && l.Config.Audit.File != "" {
+		return audit.OpenExplicit
+	}
+	return audit.Open
 }
 
 // connect selects the context, loads its privacy key, resolves its read
@@ -214,6 +228,7 @@ func (a *App) connect(ctx context.Context, o Options) (*api.Client, error) {
 		return nil, err
 	}
 	a.Context, a.Tailnet, a.Provider = name, cctx.TailnetID, cctx.Credentials.Read
+	a.Env.Context, a.Env.Tailnet = name, cctx.TailnetID
 	if o.NoCredential {
 		if raw := o.Getenv(privacy.EnvKey); raw != "" {
 			a.Env.Privacy, a.Env.PrivacyErr = privacy.Parse(raw)
@@ -407,6 +422,57 @@ func (a *App) Record(fields map[string]any) error {
 		return a.Audit.Append("read", fallback)
 	}
 	return nil
+}
+
+// RecordIntent appends the write-ahead intent line for a plan before any child
+// starts (design §4 step 6, §14). It fails closed: a write proceeds only when the
+// line is in the log, so an error here means no write. The line carries the plan
+// ID, the verified approval and the decision metadata, never an argument (§14:
+// values never appear); p's own Approval field is never read. The position of the
+// line is returned for the child's intent marker.
+func (a *App) RecordIntent(p plan.Plan, approval plan.Approval) (plan.IntentRecord, error) {
+	if a.AuditReads == "none" {
+		return plan.IntentRecord{}, tkerr.New(tkerr.ConfigInvalid, `a write is always recorded, and audit.reads is "none"`,
+			`set audit.reads to "metadata" (the default) in the configuration, or remove the setting`)
+	}
+	if a.Audit == nil {
+		if a.AuditErr != nil {
+			return plan.IntentRecord{}, a.AuditErr
+		}
+		return plan.IntentRecord{}, tkerr.New(tkerr.AuditUnavailable, "the audit log is not open, so the write is refused", "run `tailkeeper doctor`")
+	}
+	if p.Context != a.Context {
+		return plan.IntentRecord{}, tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+a.Context,
+			"select the plan's context and apply it again")
+	}
+	seq, hash, err := a.Audit.AppendRecord("write_intent", plan.AuditFields(p, approval))
+	if err != nil {
+		return plan.IntentRecord{}, err
+	}
+	return plan.IntentRecord{Seq: seq, Hash: hash}, nil
+}
+
+// RecordResult appends the result line after the plan's steps ran (design §4 step
+// 8, §14). The result can be written by another process than the intent, so it
+// waits longer for the log's lock than a read does. The approval is the verified
+// one, as for the intent.
+func (a *App) RecordResult(p plan.Plan, approval plan.Approval, r plan.Result) error {
+	if a.AuditReads == "none" {
+		return tkerr.New(tkerr.ConfigInvalid, `a write is always recorded, and audit.reads is "none"`,
+			`set audit.reads to "metadata" (the default) in the configuration, or remove the setting`)
+	}
+	if a.Audit == nil {
+		if a.AuditErr != nil {
+			return a.AuditErr
+		}
+		return tkerr.New(tkerr.AuditUnavailable, "the audit log is not open, so the result cannot be recorded", "run `tailkeeper doctor`")
+	}
+	previous := a.Audit.LockWait()
+	a.Audit.SetLockWait(30 * time.Second)
+	defer a.Audit.SetLockWait(previous)
+	f := plan.AuditFields(p, approval)
+	f["step"], f["status"], f["http_status"] = r.Step, r.Status, r.HTTPStatus
+	return a.Audit.Append("write_result", f)
 }
 
 // RecordObservation is the required audit record of one source a security collection reads

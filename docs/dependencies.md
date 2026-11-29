@@ -36,6 +36,7 @@ Packages outside the standard library and outside tailkeeper itself, per release
 - `golang.org/x/oauth2/internal`
 - `golang.org/x/sync/errgroup`
 - `golang.org/x/sys/cpu`
+- `golang.org/x/sys/unix`
 - `golang.org/x/time/rate`
 - `tailscale.com/client/tailscale/v2`
 
@@ -71,6 +72,7 @@ Packages outside the standard library and outside tailkeeper itself, per release
 - `golang.org/x/oauth2/internal`
 - `golang.org/x/sync/errgroup`
 - `golang.org/x/sys/cpu`
+- `golang.org/x/sys/unix`
 - `golang.org/x/time/rate`
 - `tailscale.com/client/tailscale/v2`
 
@@ -106,6 +108,7 @@ Packages outside the standard library and outside tailkeeper itself, per release
 - `golang.org/x/oauth2/internal`
 - `golang.org/x/sync/errgroup`
 - `golang.org/x/sys/cpu`
+- `golang.org/x/sys/unix`
 - `golang.org/x/time/rate`
 - `tailscale.com/client/tailscale/v2`
 
@@ -141,6 +144,7 @@ Packages outside the standard library and outside tailkeeper itself, per release
 - `golang.org/x/oauth2/internal`
 - `golang.org/x/sync/errgroup`
 - `golang.org/x/sys/cpu`
+- `golang.org/x/sys/unix`
 - `golang.org/x/time/rate`
 - `tailscale.com/client/tailscale/v2`
 
@@ -176,5 +180,6 @@ Packages outside the standard library and outside tailkeeper itself, per release
 - `golang.org/x/oauth2/internal`
 - `golang.org/x/sync/errgroup`
 - `golang.org/x/sys/cpu`
+- `golang.org/x/sys/windows`
 - `golang.org/x/time/rate`
 - `tailscale.com/client/tailscale/v2`

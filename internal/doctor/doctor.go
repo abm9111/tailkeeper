@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -150,6 +151,7 @@ func run(ctx context.Context, in Input) Report {
 		r.addErr("configuration", Fail, a.Env.APIErr)
 		r.skipped("no configuration", credentialCheckNames(in)...)
 		r.skipped("no configuration", "privacy key")
+		r.skipped("no configuration", gateRowNames...)
 	} else {
 		if strictModeEnforced {
 			r.add("configuration", OK, fmt.Sprintf("%s configuration %s; strict-mode ownership and permissions verified", a.Loaded.Source, a.Loaded.Path), "")
@@ -167,6 +169,7 @@ func run(ctx context.Context, in Input) Report {
 		}
 		credentialChecks(ctx, &r, a, in)
 		privacyCheck(&r, a)
+		gateChecks(ctx, &r, a)
 	}
 	localChecks(ctx, &r, a)
 	catalogChecks(ctx, &r, a, in.Now)
@@ -785,6 +788,37 @@ func auditChecks(r *Report, a *app.App, recordErr error) {
 		}
 		r.add("audit log size", Warn, fmt.Sprintf("%s is %d MiB; nothing is ever deleted from it", a.Audit.Path(), fi.Size()>>20), hint)
 	}
+	if old, ok := oldAuditPath(a.Audit.Path()); ok {
+		r.add("audit log path", Warn, "an older log is at "+maskRow(old)+", and this run reads "+maskRow(a.Audit.Path()),
+			"set audit.file to the older path to keep one chain, or archive the older log")
+	}
 	r.add("audit protection", Info, "plain SHA-256 chain: it detects damage and naive edits, not a writer who recomputes it",
 		"HMAC keys and exports arrive with hardened mode")
+}
+
+// auditEnv says the platform and the environment the older-log check reads; tests
+// replace it, so the check runs on every host.
+var auditEnv = func() (string, func(string) string) { return runtime.GOOS, os.Getenv }
+
+// oldAuditPath is a log an older release left behind: before 0.8.0 the Linux log
+// followed XDG_STATE_HOME, and this release's fixed state directory leaves that
+// log unread. Only Linux had that path, only a set XDG_STATE_HOME names it, and a
+// path that is the configured one is not an older log.
+func oldAuditPath(configured string) (string, bool) {
+	goos, getenv := auditEnv()
+	if goos != "linux" {
+		return "", false
+	}
+	state := getenv("XDG_STATE_HOME")
+	if state == "" {
+		return "", false
+	}
+	old := filepath.Join(state, "tailkeeper", audit.FileName)
+	if old == configured {
+		return "", false
+	}
+	if fi, err := os.Stat(old); err != nil || fi.IsDir() {
+		return "", false
+	}
+	return old, true
 }

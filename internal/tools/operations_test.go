@@ -150,7 +150,9 @@ func TestEveryToolSendsExactlyTheOperationsItDeclares(t *testing.T) {
 	seen := map[string]bool{}
 	for _, tool := range reg.All() {
 		declared := tool.Meta.Operations
-		if len(declared) == 0 {
+		if len(declared) == 0 || tool.Meta.Plans {
+			// A plan-gated tool sends GETs and makes a plan; its declared operations
+			// are the ones the plan's child may send, checked where the child runs.
 			continue
 		}
 		seen[tool.Meta.Name] = true

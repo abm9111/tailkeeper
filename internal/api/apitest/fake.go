@@ -6,11 +6,13 @@ package apitest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -42,9 +44,20 @@ type Request struct {
 	Body        []byte
 }
 
-// ValidatePath is the only path tailkeeper may send a request other than GET to:
-// policy validation, which never changes the policy.
+// ValidatePath is the only read-side path tailkeeper may send a request other than
+// GET to: policy validation, which never changes the policy.
 const ValidatePath = "/api/v2/tailnet/" + Tailnet + "/acl/validate"
+
+// WriteCall is one tag write the fake saw: the request a plan's child sent, and
+// the scope of the token that carried it. Tags is the body's list, decoded, so a
+// test asserts what was asked for without parsing the body again.
+type WriteCall struct {
+	Method string
+	Path   string
+	Body   []byte
+	Scope  string
+	Tags   []string
+}
 
 // Fake is a running fake API server.
 type Fake struct {
@@ -58,16 +71,20 @@ type Fake struct {
 	// ... in turn; API routes then accept only the newest.
 	NumberTokens bool
 
-	t         testing.TB
-	mu        sync.Mutex
-	requests  []Request
-	routes    map[string]http.HandlerFunc
-	fallback  http.HandlerFunc // answers a path no route handles; nil answers 404
-	tokens    int
-	latest    string // the newest numbered token
-	idToken   string // the identity token the exchange accepts; "" accepts none
-	failures  []int  // statuses the next exchanges return, in order
-	exchanges int
+	t           testing.TB
+	mu          sync.Mutex
+	requests    []Request
+	routes      map[string]http.HandlerFunc
+	fallback    http.HandlerFunc // answers a path no route handles; nil answers 404
+	tokens      int
+	latest      string              // the newest numbered token
+	tokenScopes map[string]string   // access token -> the scope it was issued with
+	tokenForm   url.Values          // the form of the last token request
+	deviceTags  map[string][]string // device ID -> its tags
+	writes      []WriteCall
+	idToken     string // the identity token the exchange accepts; "" accepts none
+	failures    []int  // statuses the next exchanges return, in order
+	exchanges   int
 	// permitProbe lets validate POSTs through whose content type and body disagree.
 	// Only the probe harness sends such requests, on purpose (PermitProbeRequests).
 	permitProbe bool
@@ -131,12 +148,16 @@ func (f *Fake) exchange(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"message":"identity token refused"}`))
 		return
 	}
+	f.mu.Lock()
+	f.tokenScopes[AccessToken] = "" // a federated token is unscoped: no scope field is returned
+	f.mu.Unlock()
 	_, _ = w.Write([]byte(`{"access_token":"` + AccessToken + `","token_type":"Bearer","expires_in":3600}`))
 }
 
 // New starts a fake API and stops it when the test ends.
 func New(t testing.TB) *Fake {
-	f := &Fake{t: t, routes: map[string]http.HandlerFunc{}, Scope: "devices:core:read dns:read"}
+	f := &Fake{t: t, routes: map[string]http.HandlerFunc{}, Scope: "devices:core:read dns:read",
+		tokenScopes: map[string]string{}, deviceTags: map[string][]string{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Server.Close)
 	return f
@@ -188,6 +209,39 @@ func (f *Fake) Requests() []Request {
 	return append([]Request(nil), f.requests...)
 }
 
+// SetDevice gives the fake a device with these tags, and registers the GET that
+// reads them. A tag write updates them, so a test can read back what landed.
+func (f *Fake) SetDevice(deviceID string, tags []string) {
+	f.mu.Lock()
+	f.deviceTags[deviceID] = append([]string(nil), tags...)
+	f.mu.Unlock()
+	f.Handle(http.MethodGet, "/api/v2/device/"+url.PathEscape(deviceID), func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		tags := append([]string(nil), f.deviceTags[deviceID]...)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": deviceID, "tags": tags})
+	})
+}
+
+// Writes returns the tag writes the fake saw, in order.
+func (f *Fake) Writes() []WriteCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]WriteCall(nil), f.writes...)
+}
+
+// TokenForm returns the form of the last token request, or an empty set when
+// none was sent. A test asserts the scope and tags a plan's token asked for.
+func (f *Fake) TokenForm() url.Values {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tokenForm == nil {
+		return url.Values{}
+	}
+	return f.tokenForm.Clone()
+}
+
 // TokenRequests returns how many times the token endpoint was called.
 func (f *Fake) TokenRequests() int {
 	f.mu.Lock()
@@ -210,10 +264,12 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		body = body[:maxRequestBody]
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body)) // a handler that answers by the body reads the same bytes the fake recorded
-	// A spy over every test that uses the fake: tailkeeper's read client may send
-	// nothing but GET, and POST to the validate path.
-	if r.Method != http.MethodGet && !(r.Method == http.MethodPost && r.URL.EscapedPath() == ValidatePath) {
-		f.t.Errorf("tailkeeper sent %s %s: the read client may send only GET, and POST %s", r.Method, r.URL.EscapedPath(), ValidatePath)
+	// A spy over every test that uses the fake: tailkeeper may send GET, POST to the
+	// validate path, and the tag write a plan's writer was allowed. Any other
+	// non-GET still fails the test.
+	tagID, isTagWrite := tagDeviceID(r.URL.EscapedPath())
+	if r.Method != http.MethodGet && !(r.Method == http.MethodPost && (r.URL.EscapedPath() == ValidatePath || isTagWrite)) {
+		f.t.Errorf("tailkeeper sent %s %s: a test may send only GET, POST %s, and a tag write", r.Method, r.URL.EscapedPath(), ValidatePath)
 	}
 	f.mu.Lock()
 	f.requests = append(f.requests, Request{Method: r.Method, Path: r.URL.EscapedPath(), Query: r.URL.Query(), Auth: r.Header.Get("Authorization"),
@@ -251,12 +307,93 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"message":"unauthorized"}`))
 		return
 	}
+	f.dispatch(w, r, h, tagID, isTagWrite, body)
+}
+
+// dispatch answers a request whose bearer token was checked: its own tag write
+// when no route was registered for it, a registered route, or a 404.
+func (f *Fake) dispatch(w http.ResponseWriter, r *http.Request, h http.HandlerFunc, tagID string, isTagWrite bool, body []byte) {
+	if isTagWrite {
+		scope := f.recordTagWrite(r, body)
+		if h == nil {
+			f.answerTagWrite(w, tagID, body, scope)
+			return
+		}
+	}
 	if h == nil {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"message":"no fake route for ` + r.Method + ` ` + r.URL.EscapedPath() + `"}`))
 		return
 	}
 	h(w, r)
+}
+
+// tagDeviceID returns the device ID of a tag write path, POST
+// /api/v2/device/{id}/tags, or false for every other path.
+func tagDeviceID(escapedPath string) (string, bool) {
+	rest, ok := strings.CutPrefix(escapedPath, "/api/v2/device/")
+	if !ok {
+		return "", false
+	}
+	escapedID, ok := strings.CutSuffix(rest, "/tags")
+	if !ok || escapedID == "" || strings.Contains(escapedID, "/") {
+		return "", false
+	}
+	id, err := url.PathUnescape(escapedID)
+	if err != nil {
+		return "", false
+	}
+	return id, true
+}
+
+// recordTagWrite records a tag write and returns the scope of the token that
+// carried it, so that a test can assert both the body and what authorized it.
+func (f *Fake) recordTagWrite(r *http.Request, body []byte) string {
+	var req struct {
+		Tags []string `json:"tags"`
+	}
+	_ = json.Unmarshal(body, &req)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	scope := f.tokenScopes[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+	f.writes = append(f.writes, WriteCall{Method: r.Method, Path: r.URL.EscapedPath(),
+		Body: append([]byte(nil), body...), Scope: scope, Tags: append([]string(nil), req.Tags...)})
+	return scope
+}
+
+// answerTagWrite is the fake's own tag write: it sets the tags when the token's
+// scope includes devices:core, and refuses it with 403 otherwise. A registered
+// route answers instead, so a test can script a failure.
+func (f *Fake) answerTagWrite(w http.ResponseWriter, deviceID string, body []byte, scope string) {
+	var req struct {
+		Tags []string `json:"tags"`
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.Unmarshal(body, &req); err != nil || req.Tags == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"the tags body is not {\"tags\":[...]}"}`))
+		return
+	}
+	if !hasScope(scope, "devices:core") {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"the token does not carry devices:core"}`))
+		return
+	}
+	f.mu.Lock()
+	f.deviceTags[deviceID] = append([]string(nil), req.Tags...)
+	f.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": deviceID, "tags": req.Tags})
+}
+
+// hasScope reports whether scope, a space-separated list, holds want as a whole
+// scope: devices:core:read is not devices:core.
+func hasScope(scope, want string) bool {
+	for _, s := range strings.Fields(scope) {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
@@ -279,6 +416,8 @@ func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.latest = tok
+	f.tokenForm = r.PostForm.Clone()
+	f.tokenScopes[tok] = scope
 	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"access_token":"` + tok + `","token_type":"Bearer","expires_in":` + strconv.Itoa(expires) + `,"scope":"` + scope + `"}`))

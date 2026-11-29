@@ -1,0 +1,55 @@
+{
+  "input": {
+    "additionalProperties": false,
+    "properties": {
+      "planId": {
+        "description": "the plan ID a tool result returned",
+        "type": "string"
+      }
+    },
+    "required": [
+      "planId"
+    ],
+    "type": "object"
+  },
+  "output": {
+    "additionalProperties": false,
+    "properties": {
+      "approveVia": {
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "null",
+          "array"
+        ]
+      },
+      "digest": {
+        "type": "string"
+      },
+      "effectiveTier": {
+        "type": "string"
+      },
+      "expires": {
+        "type": "string"
+      },
+      "planId": {
+        "type": "string"
+      },
+      "status": {
+        "description": "pending, approved, applied, failed, expired or used",
+        "type": "string"
+      },
+      "summary": {
+        "type": "string",
+        "x-tailkeeper-untrusted": true
+      }
+    },
+    "required": [
+      "planId",
+      "status"
+    ],
+    "type": "object"
+  },
+  "tool": "plan_status"
+}

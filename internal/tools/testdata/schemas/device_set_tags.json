@@ -1,0 +1,69 @@
+{
+  "input": {
+    "additionalProperties": false,
+    "properties": {
+      "device": {
+        "description": "node ID of the device whose tags are replaced",
+        "type": "string"
+      },
+      "tags": {
+        "description": "the complete tag set, each tag:name in lowercase",
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "null",
+          "array"
+        ]
+      }
+    },
+    "required": [
+      "device",
+      "tags"
+    ],
+    "type": "object"
+  },
+  "output": {
+    "additionalProperties": false,
+    "properties": {
+      "approve_via": {
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "null",
+          "array"
+        ]
+      },
+      "digest": {
+        "type": "string"
+      },
+      "effective_tier": {
+        "type": "string"
+      },
+      "expires": {
+        "type": "string"
+      },
+      "plan_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "status",
+      "plan_id",
+      "digest",
+      "expires",
+      "effective_tier",
+      "summary",
+      "approve_via"
+    ],
+    "type": "object"
+  },
+  "tool": "device_set_tags"
+}

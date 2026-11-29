@@ -172,12 +172,16 @@ caller → tool.Run(ctx, input)
                                notifications if a synchronous approver is available
   5. immediately before writing, re-check: kill switch, policy validity and expiry, deny and require rules,
      ownership map, minimum assurance, rate buckets (charged per step). Any refusal stops the plan.
-  6. append audit `intent` (fails closed: no intent line, no write)
+  6. append audit `intent` and write its sequence number and hash into the plan's intent
+   marker (fails closed: no intent line, no write); the child checks that line before it writes
   7. for each run of consecutive steps sharing a credential class, spawn one child:
        <provider wrapper for that class> tailkeeper __exec-plan <plan-id> --steps i..j
-       child: verify plan digest and approval record
+       child: refuse unless the intent marker names a matching `intent` line in the audit log
+              verify plan digest, signature and approval record; re-check the gate
+              append audit `intent` (source `child`; no line, no request)
               mint a token scoped to those steps' required scopes (and tags)
               for each step: re-read; check precondition; perform one API call; read back; record result
+              append audit `result` (source `child`)
               route returned secrets to the sink named in the plan; never print them
   8. append audit `result`; return typed result (applied, partially_applied, outcome_unknown, failed)
 ```
@@ -203,7 +207,7 @@ user processes (CLI, MCP server, agent shell)              tailkeeperd (runs as 
   - `remote`, in v1.1, served by the daemon.
 - `dialog`, `tty` and `elicit` still work as conveniences, but count as `host` assurance, because the user's own processes can drive them.
 - `sudo tailkeeper setup hardened` creates the `_tailkeeper` user and the `tailkeeper` group, the directories, the launchd or systemd unit and the socket; `tailkeeper setup hardened --uninstall` reverses it. Windows hardened mode (a service and a named pipe) is later.
-- The kill switch is honoured from either `/etc/tailkeeper/DISABLED` or the user directory: anyone can stop writes, only root can re-enable them.
+- The kill switch in hardened mode is the root-owned `/etc/tailkeeper/DISABLED`, beside the per-user `<state>/DISABLED` of personal mode: anyone can stop writes, only root can re-enable them. In 0.8.0's personal mode only `<state>/DISABLED` is read (design §8.1).
 
 ## 5. Tool model
 
@@ -285,7 +289,8 @@ The registry refuses to start on a tool missing any of them.
 
 - `<area>_<verb>`, plural area for lists. The CLI maps `device_rename` to `tailkeeper devices rename`.
 - MCP annotations from the effective base tier; irreversible and escalation tools carry `_meta["anthropic/requiresUserInteraction"] = true`; list tools (outputs with a row field) carry `_meta["anthropic/maxResultSizeChars"] = 200000`. Annotations are advisory; the gate is the control.
-- Profiles trim what the MCP server advertises: `reads` (read, local, offline, composite reads, `plan_status`), `core` (adds reversible writes for devices, ACL, DNS, services, webhooks, JIT request/revoke, plan and bundle control), `full` (everything GA and beta). `--enable-alpha` adds alpha tools (OAuth apps, `acl_history`). Profiles are a context-budget control on stdio; on HTTP (v1.1) scopes are enforced at call time.
+- Profiles trim what the MCP server advertises: `reads` (read, local, offline and composite reads), `core` (adds reversible writes for devices, ACL, DNS, services, webhooks, JIT request/revoke, plan and bundle control), `full` (everything GA and beta). `--enable-alpha` adds alpha tools (OAuth apps, `acl_history`). Profiles are a context-budget control on stdio; on HTTP (v1.1) scopes are enforced at call time.
+- 0.8.0 note: `plan_status` and `plan_apply` are in `core` and `full`, not `reads`. This is a byte-budget decision (owner rule): the reads profile's MCP definition budget stays at 112,051 bytes, and plan control is not a read a host pays for on every turn.
 
 ## 6. Tool catalogue
 
@@ -492,7 +497,7 @@ The guarantee is weaker elsewhere, and the spec says so:
 
 `doctor --probe` adds read-only live probes for the unverified items in §26.
 
-M1 implements the configuration, credential (key record under the configured tailnet, granted scopes, expiry, invalid or revoked), security-contact, GitOps-lock, local-binary and audit-log checks, and probes `dns_get`, `user_invites_list`, `log_streaming_get` and `network_flow_logs`. A read credential holding any write scope fails, and an API access token warns (it carries its owner's full permissions). The `ssh-keygen` checks arrive with signatures (M2) and ownership hints with the ownership map (M5). `doctor` exits 8 when any check fails; an expired catalog is one.
+M1 implements the configuration, credential (key record under the configured tailnet, granted scopes, expiry, invalid or revoked), security-contact, GitOps-lock, local-binary and audit-log checks, and probes `dns_get`, `user_invites_list`, `log_streaming_get` and `network_flow_logs`. A read credential holding any write scope fails, and an API access token warns (it carries its owner's full permissions). 0.8.0, the first slice of M2, implements the gate rows beside them: the `ssh-keygen` binary and the OpenSSH version beside it; `allowed_signers` (every line's namespaces, and a warning when no key is hardware-backed); the selected context's write class and provider; the write client's scopes and tags when the provider names a client ID (an `exec` provider's client is named only outside the resident process, and the row says what it should hold instead; for `oidc` the row also says the token is unscoped until the exchange endpoint accepts narrower scopes, §7.4); the kill switch; and the plans directory's modes. Ownership hints arrive with the ownership map (M5). `doctor` exits 8 when any check fails; an expired catalog is one.
 
 ### 7.6 Secrets
 
@@ -576,7 +581,7 @@ A signature stands in for the typed confirmation, because the digest covers the 
 
 - If policy approves, the tool executes and returns the result.
 - Else, if a synchronous approver applies (dialog, elicit, exec), the tool waits up to `limits.approvalWindow` (15 min; the dialog itself gives up at 120 s). While waiting it emits `notifications/progress` every 10 s when the client sent a progress token.
-- Otherwise the tool returns `{status: "approval_required", plan_id, digest, expires, approve_via: [...]}`. The agent reports it to the user and later calls `plan_status` or `plan_apply`. `plan_apply` executes only an approved plan, and only after re-checking the gate (§4, step 5): a kill switch, a new deny rule or an expired policy stops a plan approved hours earlier.
+- Otherwise the tool returns `{status: "approval_required", planId, digest, expires, effectiveTier, summary, approve_via: [...]}` and exits 0; that is a status, not a failure. The agent reports it to the user and later calls `plan_status` or `plan_apply`. `plan_apply` returns `{planId, status, results}` with `status` one of `applied`, `failed` or `outcome_unknown`, and its error carries the code the last result names, so a refused or unknown write is a code and an exit, not a bare status. It executes only an approved plan, and only after re-checking the gate (§4, step 5): a kill switch, a new deny rule or an expired policy stops a plan approved hours earlier. A plan nobody signed is `approval_required` (exit 10) on both surfaces.
 - Plan IDs are idempotent: a hash of tool, canonical arguments, context and requester (plus an optional idempotency key). A retried call returns the pending plan instead of raising a second prompt.
 
 ### 8.6 Requester and approver
@@ -698,6 +703,8 @@ For `sk-` keys, tailkeeper requires the user-presence flag in the signature blob
 3. asks for confirmation;
 4. signs.
 
+0.8.0 note: `plan sign` signs the canonical bytes of the sealed plan file (the plan with its digest, and without an approval or a result); `plan apply` verifies that signature over the same bytes, and the child verifies it again before it re-checks the gate and appends its own `write_intent` and `write_result` lines to the audit log.
+
 Signing on another machine requires the plan file and tailkeeper (or the small stand-alone `plan-render` tool shipped beside it) on that machine. Signing a bare digest with `ssh-keygen -Y sign` is possible, because OpenSSH cannot prevent it, and the documentation calls it blind signing and tells owners not to do it: an agent could show a harmless summary next to the digest of a different plan.
 
 ### 9.5 Outcomes
@@ -714,7 +721,7 @@ Writes are never retried automatically.
 
 ### 9.6 Storage and sensitivity
 
-Plans live in the state directory (`~/Library/Application Support/tailkeeper/plans`, `$XDG_STATE_HOME/tailkeeper/plans`), mode 0600 in a 0700 directory. Policy text in plans contains user emails (`docs: integrations/github/gitops`: policy files contain personal data), so plans are marked `contains-pii`. `plan show --redact-emails` redacts the display, never the signed bytes. CI recipes keep plans in private artifact stores; a public repository must never upload them. `plans prune` removes plans older than the retention window.
+Plans live in the state directory (`~/Library/Application Support/tailkeeper/state/plans` on macOS, `~/.local/state/tailkeeper/plans` elsewhere; the state directory comes from the home directory only, never from `XDG_STATE_HOME`), mode 0600 in a 0700 directory. Policy text in plans contains user emails (`docs: integrations/github/gitops`: policy files contain personal data), so plans are marked `contains-pii`. `plan show --redact-emails` redacts the display, never the signed bytes. CI recipes keep plans in private artifact stores; a public repository must never upload them. `plans prune` removes plans older than the retention window.
 
 ### 9.7 Undo
 
@@ -822,7 +829,7 @@ The policy is rejected as a whole, and logged `policy_invalid`, on any unknown k
   - Unverified requesters, such as MCP sessions in personal mode, share one bucket, so reconnecting does not reset a limit.
   - Exceeding a bucket returns `write_limit_exceeded`.
   - A separate bucket limits local CLI calls (30/min). A tool that runs `status` before its own command (`local_netcheck`, `local_dns_query`) counts as one call.
-- **Kill switch.** A file named `DISABLED` in any configuration directory denies every write.
+- **Kill switch.** A file named `DISABLED` in the fixed per-user state directory (`<state>/DISABLED`, §8.1) denies every write. 0.8.0's personal mode reads that path and no other; hardened mode (M6) adds the root-owned one.
 - **Dry run by default.** CLI write commands print the plan and stop unless `--apply` is given.
 - **Caps.** `maxStepsPerPlan` (50), `maxChangedObjects` per rule, `planTTL` (24 h), `approvalWindow` (15 min), `privilegedReads` (`approve` or `allow`).
 
@@ -990,7 +997,7 @@ Every result that read the live policy carries `policyVersion` (an HMAC of the E
 
 ### 12.11 Proposals, subjects and invariants
 
-- **A proposal leaves the machine.** `acl_test`, `acl_validate` and `doctor --probe` send a test, the live policy, a proposed policy or a synthetic document to Tailscale for validation, which changes nothing there. Apart from the credential's token request, the only request other than a GET that tailkeeper makes remains `POST .../acl/validate`. Over MCP a proposal arrives as text or as a patch, never as a path.
+- **A proposal leaves the machine.** `acl_test`, `acl_validate` and `doctor --probe` send a test, the live policy, a proposed policy or a synthetic document to Tailscale for validation, which changes nothing there. Apart from the credential's token request, the only request other than a GET that a read command makes remains `POST .../acl/validate`; the one write tool sends the signed plan's own `POST .../device/{id}/tags`. Over MCP a proposal arrives as text or as a patch, never as a path.
 - **One rule for subjects.** While masking is on, a user login may enter a call only as a pseudonym or a masked value that carries one: in `acl_test`'s `src` and destinations, in every string of an MCP proposal or patch outside comments (keys as well as values), and in the texts given to `acl_diff` over MCP. A literal login is `filter_refused`, with the pseudonym route in the hint. Files the operator names on the CLI (`--from`, `--against`, `--patch`, `--invariants`), standard input given with `-` and the configured `acl.invariantsFile` are the operator's own documents: their logins are accepted, sent to Tailscale, and shown masked without pseudonyms. A pseudonym is resolved against `GET /users` (one call with `type=all&role=all`, because the API documents no paging; members and suspended users, so a departed user resolves to no match; held for one call) by computing each login's pseudonym and requiring exactly one match; zero or several is `validation_failed`. If Tailscale does page that list, users past the first page would read as no match: a risk, not documented behaviour. An MCP caller may add or replace at most 64 `tests` plus `sshTests` per call, so one policy-mode call cannot carry thousands of probing tests.
 - **Invariants** are a HuJSON object with optional `tests` and `sshTests` arrays in the policy's own syntax, held in `acl.invariantsFile`. MCP `acl_validate` always applies it; the CLI applies it unless `--invariants FILE` or `--no-invariants` is given. A `[p:` pseudonym anywhere in the file is `invalid`, because invariants hold logins and a replaced privacy key would turn every scheduled run red. A file that is set but unreadable is `config_invalid` (exit 6) on every call that uses it, never a silent `none`. Tailscale's test language cannot express `autogroup:admin` as `src`, an application capability or `via`, and `sshTests` reject autogroups; `doctor --policy` writes a starter file that names the tags and groups it was given and lists these controls as untestable. In 0.6.0 invariants are unsigned (`invariantsSignature: none`); signing arrives with the signer list in M2 (§10.5).
 - **Files and standard input.** Every file read for policy content follows one rule: `lstat`, refuse a symlink and anything but a regular file, open, `fstat` and compare, read at most the cap plus one byte through a limit reader, and use that one buffer for parsing and for posting. On Windows, UNC paths, extended-length paths, device names and alternate data streams are refused. `--from -` reads standard input once, in the process that holds the credential, so the credential re-exec happens first. A policy never travels in argv.
@@ -1097,7 +1104,7 @@ The `oidc` provider makes CI runs secret-free. `workflow_ci_identity` creates th
 
 ## 14. Audit log
 
-Append-only JSONL at `~/Library/Logs/tailkeeper/audit.jsonl` (macOS) or `$XDG_STATE_HOME/tailkeeper/audit.jsonl`, mode 0600.
+Append-only JSONL at `~/Library/Logs/tailkeeper/audit.jsonl` (macOS), `%LocalAppData%\tailkeeper\audit.jsonl` (Windows), or `~/.local/state/tailkeeper/audit.jsonl` on Linux — the same fixed per-user state directory as the kill switch, from the home directory only and never from `XDG_STATE_HOME` — mode 0600. `audit.file` names another path explicitly, which is how an existing log left at an old default is kept.
 
 ```json
 {"v":2,"seq":42,"ts":"2026-10-10T09:14:21Z","prev":"sha256:…","event":"result","context":"prod","tailnet":"T1234CNTRL",
@@ -1106,8 +1113,8 @@ Append-only JSONL at `~/Library/Logs/tailkeeper/audit.jsonl` (macOS) or `$XDG_ST
  "requester":{"kind":"mcp","client":"claude-code"},"status":"applied","http_status":200,"hash":"sha256:…"}
 ```
 
-- **Write-ahead.** `intent` is appended before the child starts; `result` after. If the intent cannot be written (disk full, permissions), the write is refused with `audit_unavailable`; reads continue. `audit verify` flags an intent with no result.
-- **Events.** *Shipped in 0.5.0: the log holds `read` lines (metadata; a read whose line the tripwire or the size limit refuses is replaced by a stripped one with `status: line_withheld`) and, after `audit rotate`, a `rotated` line that starts the new log. tailkeeper does not log its own start-ups or configuration changes: there is no `startup` or `config_loaded` line. Every other event in this list is planned (M2 to M5).* `startup`, `config_loaded`, `policy_loaded`, `policy_invalid`, `read` (metadata), `plan_created`, `approval`, `deny`, `intent`, `result`, `precondition_failed`, `outcome_unknown`, `credential_fetch` (class and scope names), `secret_sink` (reference only), `kill_switch`, `write_limit_exceeded`, `config_unsafe`, `externally_managed`, `externally_owned`, `break_glass`, `webhook_received`, `webhook_rejected`, `webhook_deduped`, `webhook_dispatched`, `reconcile_finding`, `export_checkpoint`, `rotated`, `local_exec`.
+- **Write-ahead.** `write_intent` is appended before the child starts and `write_result` after; both name the plan, its digest, its tier, the tool, the context and tailnet, and the verified approval (approver, principal, assurance), and a result adds the step, its status and the HTTP status. A child's lines add `"source":"child"`. No argument, summary or result detail is ever in a line. If the intent cannot be written (disk full, permissions), the write is refused with `audit_unavailable`; reads continue. *Planned, not implemented in 0.8.0: `audit verify` does not yet flag a `write_intent` with no `write_result`; it checks the chain and its rotations, nothing about intent and result pairing.*
+- **Events.** *Shipped in 0.5.0: the log holds `read` lines (metadata; a read whose line the tripwire or the size limit refuses is replaced by a stripped one with `status: line_withheld`) and, after `audit rotate`, a `rotated` line that starts the new log. tailkeeper does not log its own start-ups or configuration changes: there is no `startup` or `config_loaded` line. Every other event in this list is planned (M2 to M5).* `startup`, `config_loaded`, `policy_loaded`, `policy_invalid`, `read` (metadata), `plan_created`, `approval`, `deny`, `write_intent` (shipped in 0.8.0), `write_result` (shipped in 0.8.0), `precondition_failed`, `outcome_unknown`, `credential_fetch` (class and scope names), `secret_sink` (reference only), `kill_switch`, `write_limit_exceeded`, `config_unsafe`, `externally_managed`, `externally_owned`, `break_glass`, `webhook_received`, `webhook_rejected`, `webhook_deduped`, `webhook_dispatched`, `reconcile_finding`, `export_checkpoint`, `rotated`, `local_exec`.
 - **Reads.** `audit.reads: metadata` (default) records tool, requester, the identifier of the call (`call`, 16 hexadecimal digits, set by the framework and absent when the call never ran) and result size, never values; reads are what an injected agent would exfiltrate. Requester kinds are `cli`, `mcp`, `mcp-resource` and `doctor`; an MCP requester carries the client's self-declared name, sanitized and capped at 64 characters. The security assessment's collection is the exception: it writes a `collect` line for each source it reads (`attempt` before the source is asked, `outcome` after), carrying the scope, the source, the outcome, the program's error code, counts and the time taken, with the tool, the requester and the identifier of the call it ran under (set by the framework, never by the tool's input; the `read` line of that call carries the same identifier as `call`, and the `collect` lines carry it as `parent`, so the two are joined by it), and it asks nothing of a source whose attempt line could not be written. A collection is refused under `audit.reads: none`, or when any of its lines is not written, instead of returning a result that could pass for whole. A read is never refused because its audit line failed: the CLI warns on each such read and the MCP server once per outage (again after a read has been recorded and the log fails anew).
 - **Chain.** `prev` is the previous line's `hash`; `hash` is SHA-256 of the line without itself. *Planned, not implemented in 0.6.0: HMAC-SHA-256 in its place when `audit.hmacKeyRef` names a key. No such setting exists, and the log is always the plain SHA-256 chain.*
   - A plain SHA-256 chain detects damage and naive edits, but anyone who can rewrite the file can also recompute it.
@@ -1136,12 +1143,14 @@ The exact attribution format is a live acceptance item. Exit 8 on findings.
 1. System: `/etc/tailkeeper/` (Linux, macOS), `%ProgramData%\tailkeeper\` (Windows).
 2. User: `$XDG_CONFIG_HOME/tailkeeper/` or `~/Library/Application Support/tailkeeper/`.
 
-Files: `config.hujson`, `policy.hujson` + `.sig`, `invariants.hujson` + `.sig`, `allowed_signers`, `DISABLED`.
+Files: `config.hujson`, `policy.hujson` + `.sig`, `invariants.hujson` + `.sig`, `allowed_signers`. The kill switch is not a configuration file: it is `<state>/DISABLED` (§8.1).
+
+The audit log is outside these files: `audit.jsonl` in the platform's log directory (§14), or the path `audit.file` names.
 
 **Everything in these files is gate configuration**, including contexts, credentials, approvers, approval levels, policy settings, the signer files, limits, ownership, ACL settings, JIT attributes, the secret sink and consumers, events and notifications, and audit settings.
 
 - Flags and environment variables never change any of it. The only exceptions are presentation options (output format, verbosity) and selecting among configured contexts.
-- **No merging between directories.** When the system directory contains a configuration, the user directory's configuration, policy and signer files are ignored entirely, and `doctor` reports it. The kill switch is the one exception: `DISABLED` in either directory stops writes.
+- **No merging between directories.** When the system directory contains a configuration, the user directory's configuration, policy and signer files are ignored entirely, and `doctor` reports it. The kill switch is outside both directories (`<state>/DISABLED`, §8.1), so no configuration can move it; hardened mode later adds the root-owned copy.
 - **Ownership checks.** Before any write, every loaded file and directory must be owned by root (system, or hardened mode) or the invoking user (personal mode), and writable by neither group nor others. Otherwise the result is `config_unsafe` and reads only.
 - **In personal mode**, the user directory is writable by any process of the user, so the gate configuration is only as protected as the agent's sandbox makes it (§3, §21). `doctor` and every approval prompt say so.
 
@@ -1368,6 +1377,7 @@ Every error carries a code, a message and the one action that fixes it. API erro
 | `validation_failed` | HTTP 400 (not in policy mode, where the strict reader of §12.2 reads a 400 as a `rejected` or `unknown` result), unparsable input, failed AWS role validation (422), a proposal or patch the tripwire matches (refused before it is sent), a pseudonym that matches no user or several | 2 |
 | `tests_failed` | ACL tests, SSH tests or invariants failed (in `acl apply` pre-checks; `acl_test` and `acl_validate` return a typed `fail` instead, with Tailscale's reasons, which the CLI maps to exit 9, scheduled runs included) | 9 |
 | `signature_required` | The plan carries the signature-required flag and no valid signature was presented | 3 |
+| `signature_invalid` | The signature is malformed or a security key signed without user presence | 3 |
 | `daemon_unavailable` | Hardened mode: the socket is missing or `tailkeeperd` is not running | 5 |
 | `payment_required` | HTTP 402: plan or billing state; message says which change | 1 |
 | `feature_unavailable` | Plan-gated or unsupported (404 where documented) | 1 |
@@ -1622,7 +1632,7 @@ v1.0 ships in seven milestones, each a pre-release a user can run. Each mileston
 | Milestone | Scope |
 |---|---|
 | M1 Foundation | Registry, configuration and contexts, the read credential and its providers, 26 API reads, then `acl_get` and `acl_test` in 0.3.0 (read-only and tests mode only; the other ACL reads arrive with the engine in M3), 15 local tools (`local_lock_log` and `local_services` in M5), `doctor`, the hash-chained audit log (reads), the tripwire, the CLI, and the stdio MCP server with the `reads` profile and three resources; 0.4.0 adds the privacy key, pseudonyms, the masked-filter rule, keyed `audit_log` digests, `tool_hidden`, and the OpenAPI coverage and drift checks; 0.5.0 is the first public release (read-only), with signed and attested binaries; 0.7.0 adds the macOS MCPB bundle, `tailkeeper_info`, the checked private-file reader for credential files, and the first assessor (`security scan`, with `security explain` on the command line) ahead of M5 |
-| M2 Gate | Plans, bundles, approvers (signature, policy, dialog, tty, elicit, exec), executor with per-plan tokens, write-ahead audit, writes for devices, DNS, settings, users, services, webhooks, posture integrations, log streaming; undo; live acceptance items 1, 9, 16 |
+| M2 Gate | Plans, bundles, approvers (signature, policy, dialog, tty, elicit, exec), executor with per-plan tokens, write-ahead audit, writes for devices, DNS, settings, users, services, webhooks, posture integrations, log streaming; undo; live acceptance items 1, 9, 16. **0.8.0 ships the first slice:** one write (`device_set_tags`), the `signature` approver with `presence` or `session` assurance, sealed plans with a canonical digest and a single-use claim, the gate re-check (kill switch, expiry, approver, assurance), the executor and its write-ahead audit, `plan_status`, `plan_apply`, the CLI `plan show|sign|verify|apply|status|prune` commands and the owner setup recipe. Bundles, the other approvers, undo, sinks, the `mint` and `user` classes and hardened mode stay in later slices |
 | M3 ACL engine | Three steps. **0.6.0, the policy core (read side):** `internal/acl` (parse, normal form, diff, locate, summary) and the guard package; `acl_validate`, `acl_diff` and `acl_history` (the log holds the policy texts, observed 20 Oct 2026); `acl_get` and `acl_test` grow the `details` warnings, a summary view with a keyed digest, per-destination verdicts, posture sensitivity, pseudonym subjects, a rate limit on validate requests and SSH tests (they ran on 20 Oct 2026); `dns_get` reads the policy; `doctor --probe` canaries and `doctor --policy`; invariants in Tailscale's own test format; the CLI input binder, `--fail-on`, the `github` and `markdown` formats and offline use; the fake API's shape ledger and the live probes, which run first; live acceptance item 7. **0.8.0:** the `acl_audit` catalogue (static, then enriched), `acl_preview` after its probe (item 13), SSH checks against client versions, JUnit output, a docs-page drift check for sections and attributes, a composite setup action, the full Terraform recipe, `acl diff --against-context`, `acl_test --device`. **After M2:** apply with every guard, downgrades and lockout simulations, invariants signing with the signer list, and the GitOps apply commands (items 2 and 15). Tests mode with the read credential is already in 0.3.0 (`doctor --probe` checks it) |
 | M4 Credentials and JIT | `mint` and `user` classes, keys and trust-credential tools, invites, JIT tools, workflows; live acceptance items 3, 4, 10, 11 |
 | M5 Automation | Webhook verification, event handling, reports, `tailnet_audit`, `fleet_health`, `audit_reconcile` (*Planned, not implemented in 0.6.0*), explain and diagnose composites, ownership map; remaining live acceptance |

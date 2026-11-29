@@ -18,7 +18,18 @@ func TestEveryToolIsAdvertisedReadOnlyIdempotentAndNotDestructive(t *testing.T) 
 			t.Fatal(err)
 		}
 		a := d.Annotations
-		if a == nil || !a.ReadOnlyHint || !a.IdempotentHint || a.DestructiveHint == nil || *a.DestructiveHint || a.OpenWorldHint == nil {
+		if a == nil || a.DestructiveHint == nil || a.OpenWorldHint == nil {
+			t.Errorf("%s: annotations %+v", tl.Meta.Name, a)
+			continue
+		}
+		if registry.IsWriteTier(tl.Meta.Tier) {
+			destructive := tl.Meta.Tier == registry.TierEscalation || tl.Meta.Tier == registry.TierIrreversible
+			if a.ReadOnlyHint || a.IdempotentHint || *a.DestructiveHint != destructive {
+				t.Errorf("%s: write annotations %+v, want readOnly false, idempotent false, destructive %v", tl.Meta.Name, a, destructive)
+			}
+			continue
+		}
+		if !a.ReadOnlyHint || !a.IdempotentHint || *a.DestructiveHint {
 			t.Errorf("%s: annotations %+v", tl.Meta.Name, a)
 		}
 	}

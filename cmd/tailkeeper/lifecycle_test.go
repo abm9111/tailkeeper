@@ -116,7 +116,8 @@ func TestMCPStandardOutputCarriesOnlyProtocolWhileAWarningFires(t *testing.T) {
 	// A file where the logs directory belongs: the log cannot be created. A file cannot
 	// hold the directory's parents either, so the parents are made and the directory is the file.
 	home := envHome(t, env)
-	logs := filepath.Join(home, ".state", "tailkeeper")
+	// Linux keeps the log in the fixed per-user state directory, never XDG_STATE_HOME.
+	logs := filepath.Join(home, ".local", "state", "tailkeeper")
 	switch runtime.GOOS {
 	case "darwin":
 		logs = filepath.Join(home, "Library", "Logs", "tailkeeper")

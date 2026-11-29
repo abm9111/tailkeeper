@@ -59,6 +59,28 @@ const (
 	LocalRateLimited        Code = "local_rate_limited"
 	LocalCommandFailed      Code = "local_command_failed"
 
+	// Plan errors (design §9).
+	SignatureRequired Code = "signature_required"
+	SignatureInvalid  Code = "signature_invalid"
+	PlanExpired       Code = "plan_expired"
+	PlanUsed          Code = "plan_used"
+	PlanInvalid       Code = "plan_invalid"
+
+	// Gate errors (design §8, §19).
+	KillSwitch              Code = "kill_switch"
+	ApprovalRequired        Code = "approval_required"
+	ApprovalDenied          Code = "approval_denied"
+	CredentialClassDisabled Code = "credential_class_disabled" //nolint:gosec // G101: an error code, not a credential
+
+	// Write outcomes and preconditions (design §9.2, §9.5).
+	PreconditionFailed Code = "precondition_failed"
+	TargetGone         Code = "target_gone"
+	OutcomeUnknown     Code = "outcome_unknown"
+
+	// WriteLimitExceeded is the requester's bucket of plans still waiting for an
+	// approval being full (design §19).
+	WriteLimitExceeded Code = "write_limit_exceeded"
+
 	Internal       Code = "internal_error"
 	OutputWithheld Code = "output_withheld"
 )
@@ -106,6 +128,11 @@ func As(err error) (*Error, bool) {
 	return nil, false
 }
 
+// Known reports whether c is a code tailkeeper declares. Every code has a program
+// hint, so the hint table is the list; a code it does not know cannot be one a
+// result's detail names.
+func Known(c Code) bool { _, ok := programHints[c]; return ok }
+
 // From converts any error to an *Error, classifying unknown errors as internal. An
 // *Error in err's chain is returned as it is, not copied: a package-level sentinel comes
 // back as the shared pointer, so copy it before changing a field.
@@ -127,14 +154,24 @@ func ExitCode(err error) int {
 	switch From(err).Code {
 	case Usage, ValidationFailed, FilterRefused, ToolHidden, TooComplex:
 		return 2
-	case ScopeMissing, CredentialUnavailable, TokenRejected, PrivacyKeyUnavailable:
+	case ScopeMissing, CredentialUnavailable, TokenRejected, PrivacyKeyUnavailable, CredentialClassDisabled:
 		return 5
-	case ConfigMissing, ConfigInvalid, ConfigUnsafe:
+	case ConfigMissing, ConfigInvalid, ConfigUnsafe, KillSwitch:
 		return 6
 	case AuditUnavailable:
 		return 7
 	case FindingsPresent:
 		return 8
+	case SignatureRequired, SignatureInvalid, ApprovalDenied:
+		return 3
+	case PlanExpired, PlanUsed, PlanInvalid, PreconditionFailed, TargetGone:
+		return 4
+	case ApprovalRequired:
+		return 10
+	case WriteLimitExceeded:
+		return 3
+	case OutcomeUnknown:
+		return 11
 	default:
 		return 1
 	}

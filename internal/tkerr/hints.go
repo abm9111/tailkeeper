@@ -44,6 +44,24 @@ var programHints = map[Code]string{
 	LocalRateLimited:        "Wait a minute, then retry once: local commands are limited to 30 per minute.",
 	LocalCommandFailed:      "Read the message and do not retry the same call unchanged.",
 
+	SignatureRequired: "Do not retry: present a signature from a key in allowed_signers, in the tailkeeper-plan namespace.",
+	SignatureInvalid:  "Do not retry: the signature is malformed or the security key was not touched; sign the plan again.",
+
+	KillSwitch:              "Do not retry: the owner turned writes off with the DISABLED marker; ask them to remove it.",
+	ApprovalRequired:        "Do not retry now: the plan is waiting for the owner's signature; show them the plan ID and digest, and apply it once they have signed it.",
+	ApprovalDenied:          "Do not retry: the approval does not meet the plan's tier or its signature requirement; make a new plan and approve it as the message says.",
+	CredentialClassDisabled: "Do not retry: the credential class this tool needs is not configured; report it to the owner.",
+
+	PlanExpired: "Do not retry: the plan is older than its lifetime; make a new plan from the current state.",
+	PlanUsed:    "Do not retry: a plan runs once; make a new plan for another change.",
+	PlanInvalid: "Do not retry: the plan file is missing, malformed or altered; make a new plan.",
+
+	PreconditionFailed: "Do not retry: the target changed since the plan was made; make a new plan from the current state.",
+	TargetGone:         "Do not retry: the plan's target no longer exists; make a new plan if the object comes back.",
+	OutcomeUnknown:     "Do not retry automatically: the write's answer was lost. Read the target; the result says whether the change landed.",
+
+	WriteLimitExceeded: "Do not retry now: the requester has too many plans waiting for approval; sign and apply one, or run `tailkeeper plan prune`, then make the plan again.",
+
 	Internal:       "Do not retry: report it to the owner with the output of `tailkeeper version`.",
 	OutputWithheld: "Do not retry: a credential-shaped value was found in the output and withheld; report it to the owner.",
 }

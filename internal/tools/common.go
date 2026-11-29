@@ -28,6 +28,7 @@ func Register(r *registry.Registry) {
 	r.MustAdd(localTools()...)
 	r.MustAdd(aclTools()...)
 	r.MustAdd(securityTools()...)
+	r.MustAdd(planTools()...)
 }
 
 func readMeta(name, area, verb, summary string, scopes ...string) registry.Meta {

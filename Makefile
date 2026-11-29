@@ -77,11 +77,12 @@ cover: cover-pkg
 			printf "coverage: %.2f%% of %d statements (minimum %s%%)\n", 100 * c / n, n, m; exit !(100 * c >= m * n) }' "$$root/cover.out"
 
 # The packages whose own tests must cover COVER_PKG_MIN percent of their statements: the
-# engine and its guard, which the end-to-end runs reach only in part and whose gaps the
-# aggregate figure above would hide. Each package is measured on its own, with only its own
-# tests. Fails closed: a package with no statements in its profile, or whose tests fail,
-# fails the target.
-COVER_PKGS    ?= ./internal/acl ./internal/guard ./internal/securitypack ./internal/releasebundle
+# engine and its guard, the security catalogues, and the write path (executor, signer, plan
+# and gate), which the end-to-end runs reach only in part and whose gaps the aggregate
+# figure above would hide. Each package is measured on its own, with only its own tests.
+# Fails closed: a package with no statements in its profile, or whose tests fail, fails
+# the target.
+COVER_PKGS    ?= ./internal/acl ./internal/guard ./internal/securitypack ./internal/releasebundle ./internal/executor ./internal/signer ./internal/plan ./internal/gate
 COVER_PKG_MIN ?= 95
 
 cover-pkg:
@@ -164,7 +165,7 @@ mutate:
 # scripts/live-check.sh fails the run if a live test skipped (it checked nothing) or
 # did not reach its closing line, and prints only the lines that hold no tailnet value.
 #
-# The go test timeout is 1500s. Each of the 55 calls may take up to 90s (live_test.go),
+# The go test timeout is 1500s. Each of the 58 calls may take up to 90s (live_test.go),
 # so a run in which most calls time out needs longer; a run that runs out of time ends
 # without a pass line, which fails, and the log is withheld. 55 is the most processes a
 # run starts: one for each tool; the calls made on their answers (the version pair's diff,

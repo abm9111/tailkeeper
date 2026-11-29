@@ -41,6 +41,7 @@ func Markdown(reg *registry.Registry) string {
 		if m.Credential == registry.CredOptional {
 			b.WriteString("- Credential: optional; the tool also runs without one, for the inputs it can answer locally\n")
 		}
+		writeLines(&b, m)
 		if m.OpenWorld {
 			b.WriteString("- Sends your input to Tailscale: yes\n")
 		}
@@ -79,6 +80,17 @@ func Markdown(reg *registry.Registry) string {
 	}
 	coverageSection(&b, reg)
 	return b.String()
+}
+
+// writeLines renders what a plan-gated write tool adds: its credential class and
+// the asynchronous approval it returns.
+func writeLines(b *strings.Builder, m registry.Meta) {
+	if m.Credential == registry.CredWrite {
+		b.WriteString("- Credential: write; resolved only in the per-plan child\n")
+	}
+	if m.Plans {
+		b.WriteString("- Returns a plan receipt: approve the plan with `tailkeeper plan sign`, then run it with `tailkeeper plan apply`\n")
+	}
 }
 
 func params(b *strings.Builder, s *jsonschema.Schema) {

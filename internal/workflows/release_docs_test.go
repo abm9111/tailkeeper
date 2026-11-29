@@ -929,7 +929,9 @@ func TestTheACLGuideStatusesExitsAndNotCheckedAreTheCodes(t *testing.T) {
 	reg := registry.New()
 	tools.Register(reg)
 	for _, tool := range reg.All() {
-		if strings.Contains(tool.Meta.Name, "apply") {
+		// plan_apply runs a device-tag plan that the owner signed; it never applies
+		// a policy, which is what the guide promises.
+		if strings.Contains(tool.Meta.Name, "apply") && tool.Meta.Name != "plan_apply" {
 			t.Errorf("tool %s applies something, and the guide says no command applies a policy", tool.Meta.Name)
 		}
 	}

@@ -1,0 +1,170 @@
+package gate_test
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/abm9111/tailkeeper/internal/config"
+	"github.com/abm9111/tailkeeper/internal/gate"
+	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/tkerr"
+)
+
+var now = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+func approval() plan.Approval {
+	return plan.Approval{Approver: "signature", Principal: "owner@example.com",
+		Assurance: "presence", At: now.Add(-time.Minute)}
+}
+
+func approved() plan.Plan {
+	return plan.Plan{
+		Version:       plan.Version,
+		ID:            "0123456789ab",
+		EffectiveTier: "escalation",
+		Expires:       now.Add(time.Hour),
+		Steps:         []plan.Step{{Tool: "device_set_tags", Tier: "escalation"}},
+	}
+}
+
+func wantCode(t *testing.T, err error, code tkerr.Code) *tkerr.Error {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("Check = nil, want %s", code)
+	}
+	e := tkerr.From(err)
+	if e.Code != code {
+		t.Fatalf("Check = %v (%s), want %s", err, e.Code, code)
+	}
+	return e
+}
+
+func TestKillSwitchStopsAnApprovedPlan(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(gate.KillSwitchPath(dir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := gate.Check(approved(), approval(), now, config.Gate{}, dir)
+	_ = wantCode(t, err, tkerr.KillSwitch)
+}
+
+// A dangling symbolic link is present: the owner put an entry there, so writes stop
+// rather than a lookup that follows the link saying the marker is gone.
+func TestDanglingKillSwitchSymlinkStops(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, "missing"), gate.KillSwitchPath(dir)); err != nil {
+		t.Skipf("this file system cannot make a symbolic link: %v", err)
+	}
+	err := gate.Check(approved(), approval(), now, config.Gate{}, dir)
+	_ = wantCode(t, err, tkerr.KillSwitch)
+}
+
+// There is no gate without a state directory: a check that cannot look for the
+// kill switch fails closed.
+func TestEmptyStateDirectoryStops(t *testing.T) {
+	err := gate.Check(approved(), approval(), now, config.Gate{}, "")
+	_ = wantCode(t, err, tkerr.KillSwitch)
+}
+
+func TestExpiredApprovalStops(t *testing.T) {
+	p := approved()
+	p.Expires = now.Add(-time.Second)
+	err := gate.Check(p, approval(), now, config.Gate{}, t.TempDir())
+	_ = wantCode(t, err, tkerr.PlanExpired)
+}
+
+// The approval is the one the signer verified; a plan file's own Approval field is
+// never consulted, so a plan that carries one without a verified signature is
+// stopped.
+func TestPlanApprovalFieldIsNotAnApproval(t *testing.T) {
+	p := approved()
+	p.Approval = &plan.Approval{Approver: "signature", Principal: "owner@example.com", Assurance: "presence"}
+	err := gate.Check(p, plan.Approval{}, now, config.Gate{}, t.TempDir())
+	_ = wantCode(t, err, tkerr.SignatureRequired)
+}
+
+func TestSessionBelowPresenceMinimumStops(t *testing.T) {
+	a := approval()
+	a.Assurance = "session"
+	cfg := config.Gate{MinAssurance: map[string]string{"escalation": config.AssurancePresence}}
+	err := gate.Check(approved(), a, now, cfg, t.TempDir())
+	e := wantCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "assurance") {
+		t.Errorf("message %q does not say the approval's assurance is too weak", e.Message)
+	}
+}
+
+// An assurance the code does not know can never satisfy a minimum. The old table
+// gave it zero and let a minimum it also did not know compare equal.
+func TestUnknownAssuranceLevelsStop(t *testing.T) {
+	for name, c := range map[string]struct {
+		a   plan.Approval
+		cfg config.Gate
+	}{
+		"approval assurance": {
+			a:   plan.Approval{Approver: "signature", Assurance: "superuser"},
+			cfg: config.Gate{MinAssurance: map[string]string{"escalation": "superuser"}},
+		},
+		"configured minimum": {
+			a:   approval(),
+			cfg: config.Gate{MinAssurance: map[string]string{"escalation": "superuser"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := gate.Check(approved(), c.a, now, c.cfg, t.TempDir())
+			_ = wantCode(t, err, tkerr.ApprovalDenied)
+		})
+	}
+}
+
+func TestUnknownApproverStops(t *testing.T) {
+	a := approval()
+	a.Approver = "dialog"
+	err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
+	_ = wantCode(t, err, tkerr.ApprovalDenied)
+}
+
+// In this slice every write tier defaults to session: no automation approver
+// exists, so a policy allow rule cannot approve a plan. gate.minAssurance may
+// raise a tier, and MinAssurance reports which level Check will enforce.
+func TestMinAssuranceDefaultsToSession(t *testing.T) {
+	for _, tier := range []string{"reversible", "escalation", "irreversible"} {
+		if got := gate.MinAssurance(config.Gate{}, tier); got != config.AssuranceSession {
+			t.Errorf("MinAssurance(%q) = %q, want %q", tier, got, config.AssuranceSession)
+		}
+	}
+	cfg := config.Gate{MinAssurance: map[string]string{"irreversible": config.AssurancePresence}}
+	if got := gate.MinAssurance(cfg, "irreversible"); got != config.AssurancePresence {
+		t.Errorf("MinAssurance with a configured override = %q, want %q", got, config.AssurancePresence)
+	}
+}
+
+// The kill switch fails closed: a marker that cannot be looked for because the
+// state directory or the marker itself cannot be read stops the write. Only a
+// missing marker lets it through.
+func TestUnreadableKillSwitchStops(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a mode-0000 directory does not deny the owner access on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory with no permissions")
+	}
+	state := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(state, 0o700) })
+	err := gate.Check(approved(), approval(), now, config.Gate{}, state)
+	_ = wantCode(t, err, tkerr.KillSwitch)
+	on, kerr := gate.KillSwitchOn(state)
+	if !on || kerr == nil {
+		t.Errorf("KillSwitchOn = %v, %v, want on with an error", on, kerr)
+	}
+}

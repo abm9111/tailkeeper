@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/abm9111/tailkeeper/internal/app"
+	"github.com/abm9111/tailkeeper/internal/platform"
 	"github.com/abm9111/tailkeeper/internal/registry"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
@@ -98,7 +99,8 @@ var resources = []resourceDef{
 // New builds the server. It fails if any advertised tool's metadata cannot be
 // expressed exactly, for example an untrusted path missing from its schema.
 func New(a *app.App, o Options) (*mcp.Server, error) {
-	list, err := a.Registry.Profile(o.Profile, o.EnableAlpha)
+	writeEnabled := writeCredentialConfigured(a)
+	list, err := a.Registry.ProfileWith(o.Profile, o.EnableAlpha, writeEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +117,7 @@ func New(a *app.App, o Options) (*mcp.Server, error) {
 		}
 	}
 	instructions := Instructions
-	if line := hiddenLine(hidden, o); line != "" {
+	if line := hiddenLine(hidden, o, writeEnabled); line != "" {
 		instructions += " " + line
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "tailkeeper", Version: version.Version},
@@ -149,7 +151,7 @@ func New(a *app.App, o Options) (*mcp.Server, error) {
 			}
 			if r, ok := req.(*mcp.CallToolRequest); ok && method == "tools/call" && r.Params != nil {
 				if t, ok := hiddenByName[r.Params.Name]; ok {
-					err := tkerr.New(tkerr.ToolHidden, t.Meta.Name+" is not advertised by this server: "+hiddenReason(t.Meta, o),
+					err := tkerr.New(tkerr.ToolHidden, t.Meta.Name+" is not advertised by this server: "+hiddenReason(t.Meta, o, writeEnabled),
 						"ask the owner to change that setting, or use an advertised tool")
 					h.record(t, requester("mcp", r.Session), time.Now(), nil, err, "")
 					return ErrorResult(err), nil
@@ -182,8 +184,24 @@ func New(a *app.App, o Options) (*mcp.Server, error) {
 	return s, nil
 }
 
+// writeCredentialConfigured reports whether the selected context has a write
+// credential. Without one, the MCP server hides write tools (design §7.1).
+func writeCredentialConfigured(a *app.App) bool {
+	if a == nil || a.Loaded == nil {
+		return false
+	}
+	ctx, ok := a.Loaded.Config.Contexts[a.Context]
+	return ok && ctx.Credentials.Write != nil
+}
+
 // hiddenReason says why a registered tool is not advertised, and what shows it.
-func hiddenReason(m registry.Meta, o Options) string {
+func hiddenReason(m registry.Meta, o Options, writeEnabled bool) string {
+	if !platform.Plans && (registry.IsWriteTier(m.Tier) || m.CoreOnly) {
+		return platform.PlansReason
+	}
+	if registry.IsWriteTier(m.Tier) && !writeEnabled {
+		return "no write credential is configured for this context; add one under credentials.write in the configuration"
+	}
 	if m.Stage == registry.StageAlpha && !o.EnableAlpha {
 		return "it is an alpha tool; start the server with --enable-alpha, or set mcp.enableAlpha"
 	}
@@ -195,13 +213,13 @@ func hiddenReason(m registry.Meta, o Options) string {
 }
 
 // hiddenLine names the hidden tools for the instructions, grouped by reason.
-func hiddenLine(hidden []registry.Tool, o Options) string {
+func hiddenLine(hidden []registry.Tool, o Options, writeEnabled bool) string {
 	if len(hidden) == 0 {
 		return ""
 	}
 	groups, order := map[string][]string{}, []string{}
 	for _, t := range hidden {
-		r := hiddenReason(t.Meta, o)
+		r := hiddenReason(t.Meta, o, writeEnabled)
 		if groups[r] == nil {
 			order = append(order, r)
 		}
@@ -221,19 +239,32 @@ func Describe(t registry.Tool) (*mcp.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	no, open := false, t.Meta.OpenWorld
+	write := registry.IsWriteTier(t.Meta.Tier)
+	destructive := t.Meta.Tier == registry.TierEscalation || t.Meta.Tier == registry.TierIrreversible
+	open := t.Meta.OpenWorld
 	tool := &mcp.Tool{
 		Name:         t.Meta.Name,
 		Title:        t.Meta.Title,
 		Description:  description(t.Meta),
 		InputSchema:  t.InputSchema,
 		OutputSchema: out,
-		Annotations:  &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, DestructiveHint: &no, OpenWorldHint: &open},
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    !write,
+			IdempotentHint:  !write,
+			DestructiveHint: &destructive,
+			OpenWorldHint:   &open,
+		},
 	}
 	if t.Meta.MaxResultChars > 0 {
 		tool.Meta = mcp.Meta{"anthropic/maxResultSizeChars": t.Meta.MaxResultChars}
 	} else if _, ok := rowsField(t.OutputType); ok {
 		tool.Meta = mcp.Meta{"anthropic/maxResultSizeChars": listResultChars}
+	}
+	if destructive {
+		if tool.Meta == nil {
+			tool.Meta = mcp.Meta{}
+		}
+		tool.Meta["anthropic/requiresUserInteraction"] = true
 	}
 	return tool, nil
 }

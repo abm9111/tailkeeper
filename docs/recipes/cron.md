@@ -60,7 +60,7 @@ The scheduled script does not pass `--json` and does not print `policySha256` or
 
 ## The check script
 
-Install this file at the path the schedule names. On macOS that path is `$HOME/Library/Application Support/tailkeeper/check-policy.sh`. On Linux it is `/home/you/.local/state/tailkeeper/check-policy.sh` (the state directory is `$XDG_STATE_HOME/tailkeeper`, or `$HOME/.local/state/tailkeeper` when `XDG_STATE_HOME` is unset). Mode 0700 is enough. The file holds no secret.
+Install this file at the path the schedule names. On macOS that path is `$HOME/Library/Application Support/tailkeeper/check-policy.sh`. On Linux it is `/home/you/.local/state/tailkeeper/check-policy.sh` (the state directory is `$HOME/.local/state/tailkeeper`; it never follows `XDG_STATE_HOME`). Mode 0700 is enough. The file holds no secret.
 
 `DEADMAN_URL` is not printed. The value is one URL with no space, double quote, dollar sign or backtick. It is not an argument of `curl` or of `tailkeeper`: `curl` reads it from a configuration line on its standard input.
 

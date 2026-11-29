@@ -1,6 +1,6 @@
 # Checking a policy
 
-tailkeeper only reads. Apart from the credential's token request, the only API request it sends other than GET is `POST .../acl/validate`. `acl_test`, `acl_validate` and `doctor --probe` send a test, the live policy, a proposed policy or a synthetic document to that call. The call changes nothing. There is no command that applies a policy.
+The commands of this guide only read. Apart from the credential's token request, the only API request they send other than GET is `POST .../acl/validate`. (0.8.0's one write tool, `device_set_tags`, changes a device's tags after a signed plan; it is not an ACL command and sends nothing here.) `acl_test`, `acl_validate` and `doctor --probe` send a test, the live policy, a proposed policy or a synthetic document to that call. The call changes nothing. There is no command that applies a policy.
 
 ## What an agent does
 
