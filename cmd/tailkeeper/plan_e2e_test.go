@@ -43,7 +43,7 @@ func planCeremonyEnv(t *testing.T) (*apitest.Fake, *app.App, *config.Loaded, pla
 			}},
 			Gate: config.Gate{PlansDir: plansDir},
 		},
-		Dirs: config.Dirs{State: state},
+		Dirs: config.Dirs{State: state, Logs: state},
 	}
 	log, err := audit.Open(filepath.Join(state, "audit.jsonl"), time.Now)
 	if err != nil {

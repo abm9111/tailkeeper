@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/api"
+	"github.com/abm9111/tailkeeper/internal/audit"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/gate"
@@ -34,8 +35,10 @@ import (
 // because internal/app imports internal/tools and a tool that imported
 // internal/app would make an import cycle.
 type App interface {
-	RecordIntent(plan.Plan) error
-	RecordResult(plan.Plan, plan.Result) error
+	// RecordIntent appends the write-ahead intent line and returns where it sits,
+	// for the marker the child checks. The approval is the one the signer verified.
+	RecordIntent(plan.Plan, plan.Approval) (plan.IntentRecord, error)
+	RecordResult(plan.Plan, plan.Approval, plan.Result) error
 	// GateConfig returns the gate settings and the state directory the kill
 	// switch is looked for in.
 	GateConfig() (config.Gate, string)
@@ -59,9 +62,15 @@ func Apply(ctx context.Context, a App, st plan.Store, id string) (plan.Plan, err
 
 // ApplyWith is Apply with an injectable spawner; nil runs the child as a real
 // process. It returns the plan with its results attached. The order is the one the
-// design sets (§4 step 5-7): load, verify the signature beside the plan, re-check
-// the gate with that approval, record the intent, take the single-use and intent
-// markers, then spawn. A failed intent record leaves the plan unused.
+// design sets (§4 step 5-7): load, check the context, the single-use marker and the
+// write provider, verify the signature beside the plan, re-check the gate with that
+// approval, record the intent, take the intent and single-use markers, then spawn.
+// A refusal before the intent record leaves the plan unused.
+//
+// Once the plan is marked used, every path records and persists an outcome: a
+// failed spawn, a child that could not resolve its credential, output that is not a
+// result, and a result file that cannot be written. The last one still writes the
+// result line to the audit log, because the write may have happened.
 func ApplyWith(ctx context.Context, a App, st plan.Store, id string, spawn Spawner) (plan.Plan, error) {
 	p, err := st.Load(id)
 	if err != nil {
@@ -71,6 +80,14 @@ func ApplyWith(ctx context.Context, a App, st plan.Store, id string, spawn Spawn
 		return plan.Plan{}, tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+name,
 			"select the plan's context and apply it again")
 	}
+	if st.Used(id) {
+		return plan.Plan{}, tkerr.New(tkerr.PlanUsed, "plan "+id+" has already been used", "a plan runs once; make a new plan for another change")
+	}
+	if _, ok := a.WriteProvider(); !ok {
+		return plan.Plan{}, tkerr.New(tkerr.CredentialClassDisabled,
+			"the selected context has no write credential, so this plan cannot run",
+			"configure the context's write provider as exec or oidc")
+	}
 	gateCfg, stateDir := a.GateConfig()
 	approval, err := VerifySignature(ctx, st, gateCfg, p, time.Now())
 	if err != nil {
@@ -79,28 +96,25 @@ func ApplyWith(ctx context.Context, a App, st plan.Store, id string, spawn Spawn
 	if err := gate.Check(p, approval, time.Now(), gateCfg, stateDir); err != nil {
 		return plan.Plan{}, err
 	}
-	if err := a.RecordIntent(p); err != nil {
+	record, err := a.RecordIntent(p, approval)
+	if err != nil {
 		return plan.Plan{}, err
 	}
-	if err := st.MarkIntent(id); err != nil {
+	if err := st.MarkIntent(id, record); err != nil {
 		return plan.Plan{}, err
 	}
 	if err := st.MarkUsed(id); err != nil {
 		return plan.Plan{}, err
 	}
-	out, errOut, err := spawnChild(ctx, a, spawn, id)
-	if err != nil {
-		return plan.Plan{}, err
-	}
-	r := resultFromChild(out, errOut)
-	if err := st.SaveResult(id, []plan.Result{r}); err != nil {
-		return plan.Plan{}, err
-	}
-	if err := a.RecordResult(p, r); err != nil {
-		return plan.Plan{}, err
+	out, errOut, spawnErr := spawnChild(ctx, a, spawn, id)
+	r := plan.Result{Status: "failed", Detail: childDetail(errOut, codeOf(spawnErr))}
+	if spawnErr == nil {
+		r = resultFromChild(out, errOut)
 	}
 	p.Results = append(p.Results, r)
-	return p, nil
+	saveErr := st.SaveResult(id, []plan.Result{r})
+	recordErr := a.RecordResult(p, approval, r)
+	return p, errors.Join(spawnErr, saveErr, recordErr)
 }
 
 // maxChildDetail bounds what a child's standard error adds to a result.
@@ -210,7 +224,11 @@ func RunChild(ctx context.Context, cfg *config.Loaded, st plan.Store, id string,
 	return RunChildWith(ctx, cfg, st, id, getenv, api.Options{})
 }
 
-// RunChildWith is RunChild with the API options tests use to reach the fake.
+// RunChildWith is RunChild with the API options tests use to reach the fake. The
+// child re-verifies the signature and re-runs the gate before it claims the plan,
+// and it refuses a marker that names no matching write_intent line in the audit
+// log. It appends its own intent line before the request and its own result line
+// after; a failed intent append sends nothing.
 func RunChildWith(ctx context.Context, cfg *config.Loaded, st plan.Store, id string, getenv func(string) string, opt api.Options) plan.Result {
 	if cfg == nil {
 		return failed("no configuration is loaded")
@@ -219,11 +237,13 @@ func RunChildWith(ctx context.Context, cfg *config.Loaded, st plan.Store, id str
 	if err != nil {
 		return failed(codeOf(err))
 	}
-	if !st.Intent(id) {
+	marker, ok := st.Intent(id)
+	if !ok {
 		return failed(string(tkerr.PlanInvalid))
 	}
-	if err := st.ClaimRun(id); err != nil {
-		return failed(codeOf(err))
+	auditPath := cfg.AuditPath()
+	if !parentIntentInLog(auditPath, marker, p) {
+		return failed(string(tkerr.PlanInvalid))
 	}
 	approval, err := VerifySignature(ctx, st, cfg.Config.Gate, p, time.Now())
 	if err != nil {
@@ -232,7 +252,62 @@ func RunChildWith(ctx context.Context, cfg *config.Loaded, st plan.Store, id str
 	if err := gate.Check(p, approval, time.Now(), cfg.Config.Gate, cfg.Dirs.State); err != nil {
 		return failed(codeOf(err))
 	}
-	return runStep(ctx, cfg, p, getenv, opt)
+	if err := st.ClaimRun(id); err != nil {
+		return failed(codeOf(err))
+	}
+	log, err := audit.Open(auditPath, nil)
+	if err != nil {
+		return failed(codeOf(err))
+	}
+	if _, _, err := log.AppendRecord("write_intent", childAuditFields(p, approval, nil)); err != nil {
+		// Failing closed: no line, no request.
+		return failed(codeOf(err))
+	}
+	r := runStep(ctx, cfg, p, getenv, opt)
+	if _, _, err := log.AppendRecord("write_result", childAuditFields(p, approval,
+		map[string]any{"step": r.Step, "status": r.Status, "http_status": r.HTTPStatus})); err != nil {
+		r.Detail = appendDetail(r.Detail, "the child could not record its result ("+codeOf(err)+")")
+	}
+	return r
+}
+
+// parentIntentInLog reports whether the marker names the parent's write_intent line
+// for this plan: the line's position and hash, its event, its plan and its digest
+// must all agree. A forged marker, or one pointing at a changed line, is refused.
+func parentIntentInLog(path string, marker plan.IntentRecord, p plan.Plan) bool {
+	entry, found, err := audit.Find(path, marker.Seq, marker.Hash)
+	if err != nil || !found {
+		return false
+	}
+	return entry["event"] == "write_intent" && entry["plan"] == p.ID && entry["digest"] == p.Digest
+}
+
+// childAuditFields is the closed metadata of a child's own write lines: the source
+// that says a child wrote it, the plan's identifiers, the verified approval and,
+// when given, the result. It never carries an argument or a result detail.
+func childAuditFields(p plan.Plan, a plan.Approval, extra map[string]any) map[string]any {
+	f := map[string]any{
+		"source": "child", "context": p.Context, "tailnet": p.TailnetID,
+		"plan": p.ID, "digest": p.Digest, "tier": p.EffectiveTier,
+	}
+	if len(p.Steps) > 0 && p.Steps[0].Tool != "" {
+		f["tool"] = p.Steps[0].Tool
+	}
+	if a.Approver != "" {
+		f["approver"], f["principal"], f["assurance"] = a.Approver, a.Principal, a.Assurance
+	}
+	for k, v := range extra {
+		f[k] = v
+	}
+	return f
+}
+
+// appendDetail adds a note to a result's detail, capped and sanitized.
+func appendDetail(detail, note string) string {
+	if detail == "" {
+		return sanitize.String(note, maxChildDetail)
+	}
+	return sanitize.String(detail+": "+note, maxChildDetail)
 }
 
 // tagArgs is the one input this slice's child accepts.

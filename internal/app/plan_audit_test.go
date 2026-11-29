@@ -10,9 +10,15 @@ import (
 
 	"github.com/abm9111/tailkeeper/internal/api/apitest"
 	"github.com/abm9111/tailkeeper/internal/audit"
+	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
+
+// verifiedApproval is the approval a caller passes after the signer verified it.
+func verifiedApproval() plan.Approval {
+	return plan.Approval{Approver: "signature", Principal: "owner@example.com", Assurance: config.AssuranceSession}
+}
 
 func auditApp(t *testing.T) (*App, string) {
 	t.Helper()
@@ -35,8 +41,9 @@ func intentPlan() plan.Plan {
 			Tool: "device_set_tags",
 			Args: json.RawMessage(`{"device":"nAAAA11CNTRL","tags":["tag:secret-project"]}`),
 		}},
-		Digest:   "sha256:" + strings.Repeat("a", 64),
-		Approval: &plan.Approval{Approver: "signature", Assurance: "presence"},
+		Digest: "sha256:" + strings.Repeat("a", 64),
+		// A plan value's own Approval field is never the authority.
+		Approval: &plan.Approval{Approver: "policy", Assurance: "automation"},
 	}
 }
 
@@ -46,7 +53,7 @@ func intentPlan() plan.Plan {
 func TestIntentLineHoldsNoArgsText(t *testing.T) {
 	a, path := auditApp(t)
 	p := intentPlan()
-	if err := a.RecordIntent(p); err != nil {
+	if _, err := a.RecordIntent(p, verifiedApproval()); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
@@ -62,7 +69,7 @@ func TestIntentLineHoldsNoArgsText(t *testing.T) {
 	if line == "" {
 		t.Fatalf("the log holds no write_intent line: %s", data)
 	}
-	for _, want := range []string{p.ID, p.Digest, "device_set_tags", "escalation", "signature", "presence"} {
+	for _, want := range []string{p.ID, p.Digest, "device_set_tags", "escalation", "signature", "session"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("intent line %q lacks %q", line, want)
 		}
@@ -85,7 +92,7 @@ func TestRecordIntentFailsClosedWhenAuditFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = a.RecordIntent(intentPlan())
+	_, err = a.RecordIntent(intentPlan(), verifiedApproval())
 	e := tkerr.From(err)
 	if e == nil || e.Code != tkerr.AuditUnavailable {
 		t.Fatalf("RecordIntent with an unreadable audit log = %v, want audit_unavailable", err)
@@ -104,11 +111,11 @@ func TestRecordIntentFailsClosedWhenAuditFails(t *testing.T) {
 func TestResultLineRecordsStatusWithoutDetail(t *testing.T) {
 	a, path := auditApp(t)
 	p := intentPlan()
-	if err := a.RecordIntent(p); err != nil {
+	if _, err := a.RecordIntent(p, verifiedApproval()); err != nil {
 		t.Fatal(err)
 	}
 	r := plan.Result{Step: 0, Status: "applied", HTTPStatus: 200, Detail: "tag:secret-project"}
-	if err := a.RecordResult(p, r); err != nil {
+	if err := a.RecordResult(p, verifiedApproval(), r); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
@@ -141,7 +148,7 @@ func TestWriteRecordsCarryThePlansContextAndTailnet(t *testing.T) {
 	p := intentPlan()
 	p.Context = a.Context
 	p.TailnetID = "T9999CNTRL"
-	if err := a.RecordIntent(p); err != nil {
+	if _, err := a.RecordIntent(p, verifiedApproval()); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
@@ -158,7 +165,7 @@ func TestWriteRecordsCarryThePlansContextAndTailnet(t *testing.T) {
 func TestRecordIntentRefusesADifferentContext(t *testing.T) {
 	a, _ := auditApp(t)
 	a.Context = "another"
-	err := a.RecordIntent(intentPlan())
+	_, err := a.RecordIntent(intentPlan(), verifiedApproval())
 	e := tkerr.From(err)
 	if e == nil || e.Code != tkerr.ConfigInvalid {
 		t.Fatalf("RecordIntent with a plan for another context = %v, want config_invalid", err)
@@ -170,7 +177,7 @@ func TestRecordIntentRefusesADifferentContext(t *testing.T) {
 func TestRecordIntentRefusesAuditReadsNone(t *testing.T) {
 	a, _ := auditApp(t)
 	a.AuditReads = "none"
-	err := a.RecordIntent(intentPlan())
+	_, err := a.RecordIntent(intentPlan(), verifiedApproval())
 	e := tkerr.From(err)
 	if e == nil || e.Code != tkerr.ConfigInvalid {
 		t.Fatalf("RecordIntent with audit.reads none = %v, want config_invalid", err)
@@ -180,7 +187,7 @@ func TestRecordIntentRefusesAuditReadsNone(t *testing.T) {
 func TestRecordIntentRefusesWithoutAnAuditLog(t *testing.T) {
 	a, _ := auditApp(t)
 	a.Audit = nil
-	err := a.RecordIntent(intentPlan())
+	_, err := a.RecordIntent(intentPlan(), verifiedApproval())
 	e := tkerr.From(err)
 	if e == nil || e.Code != tkerr.AuditUnavailable {
 		t.Fatalf("RecordIntent without a log = %v, want audit_unavailable", err)
@@ -194,13 +201,49 @@ func TestRecordResultRestoresTheLockWait(t *testing.T) {
 	const previous = 7 * time.Second
 	a.Audit.SetLockWait(previous)
 	p := intentPlan()
-	if err := a.RecordIntent(p); err != nil {
+	if _, err := a.RecordIntent(p, verifiedApproval()); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.RecordResult(p, plan.Result{Step: 0, Status: "applied", HTTPStatus: 200}); err != nil {
+	if err := a.RecordResult(p, verifiedApproval(), plan.Result{Step: 0, Status: "applied", HTTPStatus: 200}); err != nil {
 		t.Fatal(err)
 	}
 	if got := a.Audit.LockWait(); got != previous {
 		t.Errorf("lock wait after RecordResult = %s, want %s", got, previous)
+	}
+}
+
+// The audit lines carry the approval the caller verified, never the Approval field
+// of a plan value it was handed: a plan file cannot attribute its own approval.
+func TestWriteRecordsUseTheVerifiedApprovalNotThePlanField(t *testing.T) {
+	a, path := auditApp(t)
+	p := intentPlan()
+	verified := verifiedApproval()
+	if _, err := a.RecordIntent(p, verified); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RecordResult(p, verified, plan.Result{Step: 0, Status: "applied", HTTPStatus: 200}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if !strings.Contains(line, `"write_intent"`) && !strings.Contains(line, `"write_result"`) {
+			continue
+		}
+		written++
+		for _, want := range []string{`"approver":"signature"`, `"assurance":"session"`} {
+			if !strings.Contains(line, want) {
+				t.Errorf("write line %q lacks %q", line, want)
+			}
+		}
+		if strings.Contains(line, "automation") || strings.Contains(line, `"approver":"policy"`) {
+			t.Errorf("write line %q carries the plan's own Approval field", line)
+		}
+	}
+	if written != 2 {
+		t.Errorf("the log holds %d write lines, want 2: %s", written, data)
 	}
 }

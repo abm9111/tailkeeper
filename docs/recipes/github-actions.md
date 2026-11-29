@@ -53,7 +53,7 @@ With 1 and 2, a person approves each run of the `live` job before it can mint a 
 
 ## Where files go
 
-The job sets `XDG_CONFIG_HOME` and `XDG_STATE_HOME` under `runner.temp`. The audit log is `$XDG_STATE_HOME/tailkeeper/audit.jsonl`. tailkeeper writes that log and does not write the policy, the workspace, or the cache of `tailscale/gitops-acl-action` (this recipe does not run that action). The release archive, its checksums and its signature are downloaded into `$RUNNER_TEMP/tailkeeper/download`, not into the workspace, which holds the pull request's files: a file of the pull request cannot be a link that a download writes through.
+The job sets `XDG_CONFIG_HOME` and `XDG_STATE_HOME` under `runner.temp`. The audit log is not moved by `XDG_STATE_HOME` (it is `~/.local/state/tailkeeper/audit.jsonl` on Linux, from the home directory only); name it with `audit.file` to put it somewhere else. tailkeeper writes that log and does not write the policy, the workspace, or the cache of `tailscale/gitops-acl-action` (this recipe does not run that action). The release archive, its checksums and its signature are downloaded into `$RUNNER_TEMP/tailkeeper/download`, not into the workspace, which holds the pull request's files: a file of the pull request cannot be a link that a download writes through.
 
 A system directory `/etc/tailkeeper` wins when it contains `config.hujson`: tailkeeper loads that file and ignores the one this job writes. The Check step stops when that file exists (exit 6, which the last step turns into a failure), so it does not validate with a configuration it did not write.
 

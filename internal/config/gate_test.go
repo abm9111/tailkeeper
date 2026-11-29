@@ -163,3 +163,61 @@ func TestA072ConfigStillLoads(t *testing.T) {
 		t.Errorf("the 0.7.2 configuration read back as %+v", c)
 	}
 }
+
+// On Linux the audit log lives in the same fixed per-user state directory as the
+// kill switch, derived from the home directory alone: an environment variable must
+// not be able to move the log away from the gate that writes it.
+func TestDefaultDirsKeepsTheLinuxAuditLogWithTheState(t *testing.T) {
+	home := "/home/tester"
+	env := map[string]string{"XDG_STATE_HOME": "/tmp/elsewhere", "XDG_CONFIG_HOME": "/tmp/config"}
+	d, err := defaultDirs("linux", home, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, ".local", "state", "tailkeeper")
+	if d.State != want || d.Logs != want {
+		t.Errorf("state %q, logs %q, want both %q", d.State, d.Logs, want)
+	}
+	if d.User != filepath.Join("/tmp/config", "tailkeeper") {
+		t.Errorf("user directory = %q", d.User)
+	}
+}
+
+// macOS keeps its audit log where 0.7 wrote it.
+func TestDefaultDirsKeepsTheMacOSAuditLogInLogs(t *testing.T) {
+	d, err := defaultDirs("darwin", "/Users/tester", func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/Users/tester/Library/Logs/tailkeeper"; d.Logs != want {
+		t.Errorf("logs = %q, want %q", d.Logs, want)
+	}
+}
+
+// audit.file names an existing log explicitly; a relative path would name whatever
+// directory tailkeeper happens to run in.
+func TestAuditFileMustBeAbsolute(t *testing.T) {
+	_, err := Parse(configWithContext(`,"audit":{"file":"logs/audit.jsonl"}`))
+	e, ok := tkerr.As(err)
+	if !ok || e.Code != tkerr.ConfigInvalid || !strings.Contains(e.Message, "audit.file") {
+		t.Errorf("err = %v, want config_invalid naming audit.file", err)
+	}
+}
+
+// The configured audit.file wins; without it the log is audit.jsonl in the log
+// directory. A log left at XDG_STATE_HOME's old path is read only when the
+// configuration names that path.
+func TestAuditPathPrefersTheConfiguredFile(t *testing.T) {
+	cfg, err := Parse(configWithContext(`,"audit":{"file":"/tmp/elsewhere/audit.jsonl"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &Loaded{Config: cfg, Dirs: Dirs{Logs: "/tmp/logs"}}
+	if got, want := l.AuditPath(), "/tmp/elsewhere/audit.jsonl"; got != want {
+		t.Errorf("AuditPath = %q, want %q", got, want)
+	}
+	l = &Loaded{Dirs: Dirs{Logs: "/tmp/logs"}}
+	if got, want := l.AuditPath(), filepath.Join("/tmp/logs", "audit.jsonl"); got != want {
+		t.Errorf("AuditPath = %q, want %q", got, want)
+	}
+}

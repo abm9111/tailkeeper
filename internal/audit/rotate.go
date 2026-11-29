@@ -131,7 +131,7 @@ func (l *Log) link(dir string) (string, error) {
 // replace writes the new log, whose first entry continues the archive, and puts
 // it at the log path in one rename.
 func (l *Log) replace(dir string, seq uint64, hash, archive string) error {
-	line, err := l.encodeLine(1, "", "rotated", map[string]any{"from": filepath.Base(archive), "fromSeq": seq, "fromHash": hash})
+	line, _, err := l.encodeLine(1, "", "rotated", map[string]any{"from": filepath.Base(archive), "fromSeq": seq, "fromHash": hash})
 	if err != nil {
 		return err
 	}

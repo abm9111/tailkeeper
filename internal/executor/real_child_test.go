@@ -13,6 +13,7 @@ import (
 
 	"github.com/abm9111/tailkeeper/internal/api"
 	"github.com/abm9111/tailkeeper/internal/api/apitest"
+	"github.com/abm9111/tailkeeper/internal/audit"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/signer"
@@ -25,12 +26,16 @@ const realDevice = "nAAAA11CNTRL"
 type realApp struct {
 	cfg     *config.Loaded
 	wrapper []string
+	log     *audit.Log
 }
 
-func (a *realApp) RecordIntent(plan.Plan) error              { return nil }
-func (a *realApp) RecordResult(plan.Plan, plan.Result) error { return nil }
-func (a *realApp) GateConfig() (config.Gate, string)         { return a.cfg.Config.Gate, a.cfg.Dirs.State }
-func (a *realApp) ContextName() string                       { return "p" }
+func (a *realApp) RecordIntent(p plan.Plan, _ plan.Approval) (plan.IntentRecord, error) {
+	seq, hash, err := a.log.AppendRecord("write_intent", map[string]any{"plan": p.ID, "digest": p.Digest})
+	return plan.IntentRecord{Seq: seq, Hash: hash}, err
+}
+func (a *realApp) RecordResult(plan.Plan, plan.Approval, plan.Result) error { return nil }
+func (a *realApp) GateConfig() (config.Gate, string)                        { return a.cfg.Config.Gate, a.cfg.Dirs.State }
+func (a *realApp) ContextName() string                                      { return "p" }
 func (a *realApp) WriteProvider() (config.Provider, bool) {
 	return config.Provider{Provider: "exec", Command: a.wrapper}, true
 }
@@ -89,8 +94,10 @@ func TestRealChildAppliesAPlan(t *testing.T) {
 		"TAILKEEPER_WRITE_CLIENT_ID=" + apitest.ClientID,
 		"TAILKEEPER_WRITE_CLIENT_SECRET=" + apitest.ClientSecret}
 	plansDir := filepath.Join(state, "plans")
+	auditFile := filepath.Join(home, "audit.jsonl")
 	cfg := &config.Loaded{
 		Config: config.Config{
+			Audit: config.Audit{File: auditFile},
 			Contexts: map[string]config.Context{"p": {
 				TailnetID: apitest.Tailnet,
 				Credentials: config.Credentials{
@@ -100,7 +107,7 @@ func TestRealChildAppliesAPlan(t *testing.T) {
 			}},
 			Gate: config.Gate{PlansDir: plansDir, AllowedSigners: allowed, SSHKeygen: keygen},
 		},
-		Dirs: config.Dirs{State: state},
+		Dirs: config.Dirs{State: state, Logs: state},
 	}
 	data, err := json.Marshal(cfg.Config)
 	if err != nil {
@@ -157,7 +164,11 @@ func TestRealChildAppliesAPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a := &realApp{cfg: cfg, wrapper: wrapper}
+	log, err := audit.Open(auditFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &realApp{cfg: cfg, wrapper: wrapper, log: log}
 	spawn := func(ctx context.Context, w []string, _ string, args []string) ([]byte, []byte, error) {
 		return execSpawner(ctx, w, bin, args)
 	}

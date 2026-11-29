@@ -117,7 +117,7 @@ func TestVerifyRefusesARotatedEntryNamingNoArchive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		line, err := l.encodeLine(1, "", "rotated", map[string]any{"from": from, "fromSeq": 1, "fromHash": "sha256:x"})
+		line, _, err := l.encodeLine(1, "", "rotated", map[string]any{"from": from, "fromSeq": 1, "fromHash": "sha256:x"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -251,7 +251,7 @@ func TestVerifyCatchesAReplacedLastArchiveLine(t *testing.T) {
 	}
 	kept := strings.SplitAfterN(string(b), "\n", 3)
 	other := &Log{path: archive, now: fixedNow}
-	line, err := other.encodeLine(3, lines[1]["hash"].(string), "read", map[string]any{"tool": "something_else"})
+	line, _, err := other.encodeLine(3, lines[1]["hash"].(string), "read", map[string]any{"tool": "something_else"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +423,7 @@ func TestRotateWaitsForALineBeingWritten(t *testing.T) {
 	l := openLog(t)
 	appendN(t, l, 2)
 	last := readLines(t, l.Path())[1]
-	line, err := l.encodeLine(3, last["hash"].(string), "read", map[string]any{"tool": "in_flight"})
+	line, _, err := l.encodeLine(3, last["hash"].(string), "read", map[string]any{"tool": "in_flight"})
 	if err != nil {
 		t.Fatal(err)
 	}

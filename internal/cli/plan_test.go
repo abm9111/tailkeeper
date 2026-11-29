@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,8 +27,17 @@ func planHarness(t *testing.T, hostile bool) (*harness, plan.Store, plan.Plan) {
 	state := t.TempDir()
 	plansDir := filepath.Join(state, "plans")
 	loaded := &config.Loaded{
-		Config: config.Config{Gate: config.Gate{PlansDir: plansDir}},
-		Dirs:   config.Dirs{State: state},
+		Config: config.Config{
+			Contexts: map[string]config.Context{"test": {
+				TailnetID: apitest.Tailnet,
+				Credentials: config.Credentials{
+					Read:  config.Provider{Provider: "env"},
+					Write: &config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}},
+				},
+			}},
+			Gate: config.Gate{PlansDir: plansDir},
+		},
+		Dirs: config.Dirs{State: state, Logs: state},
 	}
 	h.app.Loaded = loaded
 	h.app.Context = "test"
@@ -248,5 +259,106 @@ func TestPlanStatusReadsThePersistedResult(t *testing.T) {
 		if err := json.Unmarshal(h.out.Bytes(), &got); err != nil || got.Status != status {
 			t.Errorf("%s: output %s (%v)", status, h.out, err)
 		}
+	}
+}
+
+// A confirmation that is not the plan ID signs nothing: the prompt is a check that
+// the person read the plan, not only a place to type.
+func TestPlanSignWithAWrongConfirmationSignsNothing(t *testing.T) {
+	const keygen = "/usr/bin/ssh-keygen"
+	if _, err := os.Stat(keygen); err != nil {
+		t.Skip("ssh-keygen is not installed")
+	}
+	h, st, p := planHarness(t, false)
+	dir := t.TempDir()
+	key := filepath.Join(dir, "k")
+	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+	pub, err := os.ReadFile(key + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(dir, "allowed_signers")
+	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
+	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.app.Loaded.Config.Gate.AllowedSigners = allowed
+	h.app.Loaded.Config.Gate.SSHKeygen = keygen
+	h.r.Ask = func(string) (string, error) { return "not the plan id", nil }
+	if code := h.run("plan", "sign", p.ID, "--key", key); code != 3 {
+		t.Fatalf("exit %d, want 3: %s", code, h.err)
+	}
+	if files, _ := filepath.Glob(filepath.Join(st.Dir, "*.sig")); len(files) != 0 {
+		t.Errorf("signature files = %v, want none after a wrong confirmation", files)
+	}
+}
+
+// Signing reads the confirmation from the controlling terminal only. With no
+// terminal, it refuses even when standard input is a pipe carrying the right plan
+// ID: an agent that pipes the answer must not sign for the owner.
+func TestPlanSignRefusesWithoutATTYEvenWhenStdinCarriesThePlanID(t *testing.T) {
+	const keygen = "/usr/bin/ssh-keygen"
+	if _, err := os.Stat(keygen); err != nil {
+		t.Skip("ssh-keygen is not installed")
+	}
+	h, st, p := planHarness(t, false)
+	dir := t.TempDir()
+	key := filepath.Join(dir, "k")
+	if out, err := exec.Command(keygen, "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+	pub, err := os.ReadFile(key + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(dir, "allowed_signers")
+	line := `owner@example.com namespaces="tailkeeper-plan" ` + strings.TrimSpace(string(pub)) + "\n"
+	if err := os.WriteFile(allowed, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.app.Loaded.Config.Gate.AllowedSigners = allowed
+	h.app.Loaded.Config.Gate.SSHKeygen = keygen
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(); _ = w.Close() }()
+	if _, err := w.WriteString(p.ID + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	h.r.Stdin = r
+	opened := false
+	h.r.OpenTerminal = func() (*os.File, error) {
+		opened = true
+		return nil, errors.New("no controlling terminal")
+	}
+	if code := h.run("plan", "sign", p.ID, "--key", key); code != 3 {
+		t.Fatalf("exit %d, want 3: %s", code, h.err)
+	}
+	if !opened {
+		t.Error("plan sign did not try to open the controlling terminal")
+	}
+	if !strings.Contains(h.err.String(), "terminal") {
+		t.Errorf("stderr = %q, want a refusal naming the terminal", h.err)
+	}
+	if files, _ := filepath.Glob(filepath.Join(st.Dir, "*.sig")); len(files) != 0 {
+		t.Errorf("signature files = %v, want none", files)
+	}
+}
+
+// __exec-plan refuses a direct call with a terminal on standard input, whatever
+// TAILKEEPER_REEXEC says: a person's terminal is not the executor's pipe.
+func TestExecPlanRefusesATerminalStdin(t *testing.T) {
+	h, _, p := planHarness(t, false)
+	h.r.Getenv = func(string) string { return "1" }
+	h.r.Stdin = strings.NewReader("")
+	h.r.IsTTY = func(io.Reader) bool { return true }
+	if code := h.run("__exec-plan", p.ID); code != 2 {
+		t.Fatalf("exit %d, want 2: %s", code, h.err)
+	}
+	if !strings.Contains(h.err.String(), "internal") {
+		t.Errorf("stderr = %q, want a refusal saying the command is internal", h.err)
 	}
 }

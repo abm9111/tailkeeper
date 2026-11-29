@@ -3,6 +3,7 @@ package gate_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -139,5 +140,31 @@ func TestMinAssuranceDefaultsToSession(t *testing.T) {
 	cfg := config.Gate{MinAssurance: map[string]string{"irreversible": config.AssurancePresence}}
 	if got := gate.MinAssurance(cfg, "irreversible"); got != config.AssurancePresence {
 		t.Errorf("MinAssurance with a configured override = %q, want %q", got, config.AssurancePresence)
+	}
+}
+
+// The kill switch fails closed: a marker that cannot be looked for because the
+// state directory or the marker itself cannot be read stops the write. Only a
+// missing marker lets it through.
+func TestUnreadableKillSwitchStops(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a mode-0000 directory does not deny the owner access on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory with no permissions")
+	}
+	state := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(state, 0o700) })
+	err := gate.Check(approved(), approval(), now, config.Gate{}, state)
+	_ = wantCode(t, err, tkerr.KillSwitch)
+	on, kerr := gate.KillSwitchOn(state)
+	if !on || kerr == nil {
+		t.Errorf("KillSwitchOn = %v, %v, want on with an error", on, kerr)
 	}
 }

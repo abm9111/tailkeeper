@@ -327,7 +327,11 @@ func (r *Runner) confirm(prompt string) (string, error) {
 	if r.Stdin == nil {
 		return "", terminalRefusal()
 	}
-	tty, err := openControllingTerminal()
+	open := openControllingTerminal
+	if r.OpenTerminal != nil {
+		open = r.OpenTerminal
+	}
+	tty, err := open()
 	if err != nil {
 		return "", terminalRefusal()
 	}
@@ -484,7 +488,11 @@ func (r *Runner) execPlan(ctx context.Context, g globals, args []string) int {
 	if len(args) != 1 {
 		return r.fail(tkerr.New(tkerr.Usage, "__exec-plan takes one plan ID", "this command is internal"), g.json)
 	}
-	if getenv(creds.EnvReexec) != "1" || terminalReader(r.Stdin) {
+	isTTY := terminalReader
+	if r.IsTTY != nil {
+		isTTY = r.IsTTY
+	}
+	if getenv(creds.EnvReexec) != "1" || isTTY(r.Stdin) {
 		return r.fail(tkerr.New(tkerr.Usage, "__exec-plan is internal and refuses a direct call", "run `tailkeeper plan apply`"), g.json)
 	}
 	a, err := r.planApp(ctx, g.context)

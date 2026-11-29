@@ -93,24 +93,38 @@ func (s Store) Load(id string) (Plan, error) {
 			fmt.Sprintf("the plan file's version is %d, want %d", p.Version, Version),
 			"make a new plan with this tailkeeper")
 	}
-	canonical, err := Canonical(p)
-	if err != nil {
-		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "make a new plan")
+	if p.Approval != nil || len(p.Results) > 0 {
+		return Plan{}, tkerr.New(tkerr.PlanInvalid, "the plan file carries an approval or a result, which are written beside it",
+			"make a new plan; an approval is the signature file, and a result is the result file")
 	}
-	if !bytes.Equal(canonical, data) {
-		return Plan{}, tkerr.New(tkerr.PlanInvalid, "the plan file is not in canonical form", "make a new plan")
-	}
-	want, err := Digest(p)
-	if err != nil {
-		return Plan{}, tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "make a new plan")
-	}
-	if p.Digest == "" || want != p.Digest {
-		return Plan{}, tkerr.New(tkerr.PlanInvalid, "the plan digest does not match its contents", "make a new plan")
+	if err := checkSealed(p, data); err != nil {
+		return Plan{}, err
 	}
 	if !p.Expires.IsZero() && s.now().After(p.Expires) {
 		return Plan{}, tkerr.New(tkerr.PlanExpired, fmt.Sprintf("plan %s expired at %s", id, p.Expires.UTC().Format(time.RFC3339)), "make a new plan from the current state")
 	}
 	return p, nil
+}
+
+// checkSealed refuses bytes that are not exactly the canonical encoding of the plan
+// they decode to, and a plan whose digest does not match its contents: what a
+// caller reads is what the approver signed.
+func checkSealed(p Plan, data []byte) error {
+	canonical, err := Canonical(p)
+	if err != nil {
+		return tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "make a new plan")
+	}
+	if !bytes.Equal(canonical, data) {
+		return tkerr.New(tkerr.PlanInvalid, "the plan file is not in canonical form", "make a new plan")
+	}
+	want, err := Digest(p)
+	if err != nil {
+		return tkerr.Wrap(tkerr.PlanInvalid, err, "the plan cannot be encoded as canonical JSON", "make a new plan")
+	}
+	if p.Digest == "" || want != p.Digest {
+		return tkerr.New(tkerr.PlanInvalid, "the plan digest does not match its contents", "make a new plan")
+	}
+	return nil
 }
 
 // SaveResult writes the results a plan's steps produced beside the plan, as
@@ -164,18 +178,34 @@ func (s Store) LoadResult(id string) ([]Result, error) {
 	return results, nil
 }
 
+// IntentRecord is what the parent's intent marker carries: where the parent's
+// write_intent line sits in the audit log. The child looks that line up, and
+// refuses to write unless it holds the plan's ID and digest (design §14).
+type IntentRecord struct {
+	Seq  uint64 `json:"seq"`
+	Hash string `json:"hash"`
+}
+
 // MarkIntent writes the marker that says the parent recorded a write-ahead intent
-// for this plan. It is idempotent: a second attempt to start a plan that never ran
-// may record its intent again. The child refuses to run without it.
-func (s Store) MarkIntent(id string) error {
+// for this plan, naming the audit line it wrote. It is idempotent: a second attempt
+// to start a plan that never ran may record its intent again. The child refuses to
+// run without a marker that names a matching line.
+func (s Store) MarkIntent(id string, rec IntentRecord) error {
 	if !idPattern.MatchString(id) {
 		return invalidID(id)
+	}
+	if rec.Seq == 0 || rec.Hash == "" {
+		return tkerr.New(tkerr.PlanInvalid, "the intent marker names no audit line", "record the intent before the plan runs")
+	}
+	data, err := Canonical(rec)
+	if err != nil {
+		return tkerr.Wrap(tkerr.PlanInvalid, err, "the intent marker cannot be encoded", "")
 	}
 	if err := s.prepareDir(); err != nil {
 		return err
 	}
 	marker := filepath.Join(s.Dir, id+".intent")
-	err := safefile.WritePrivate(marker, []byte("intent\n"), nil)
+	err = safefile.WritePrivate(marker, append(data, '\n'), nil)
 	if err == nil {
 		return nil
 	}
@@ -185,13 +215,23 @@ func (s Store) MarkIntent(id string) error {
 	return err
 }
 
-// Intent reports whether the parent recorded the plan's intent marker.
-func (s Store) Intent(id string) bool {
+// Intent returns the audit position the parent's intent marker names. A malformed
+// ID, an absent marker or a marker that is not an IntentRecord is false.
+func (s Store) Intent(id string) (IntentRecord, bool) {
 	if !idPattern.MatchString(id) {
-		return false
+		return IntentRecord{}, false
 	}
-	_, err := os.Lstat(filepath.Join(s.Dir, id+".intent"))
-	return err == nil
+	data, err := safefile.ReadPrivate(filepath.Join(s.Dir, id+".intent"))
+	if err != nil {
+		return IntentRecord{}, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var rec IntentRecord
+	if err := dec.Decode(&rec); err != nil || rec.Seq == 0 || rec.Hash == "" {
+		return IntentRecord{}, false
+	}
+	return rec, true
 }
 
 // ClaimRun takes the plan's run marker with O_EXCL, so exactly one child sends the

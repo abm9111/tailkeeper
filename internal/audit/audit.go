@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -125,22 +126,31 @@ func (l *Log) wait() time.Duration {
 
 // Append writes one event. fields must be JSON-marshalable and must not use the
 // reserved names v, seq, ts, prev, event or hash.
+func (l *Log) Append(event string, fields map[string]any) error {
+	_, _, err := l.AppendRecord(event, fields)
+	return err
+}
+
+// AppendRecord writes one event and returns its sequence number and hash: the pair
+// a later reader uses to find the line and know it is the one that was written
+// (design §14: a plan's intent marker names its parent's write_intent line).
 //
 // An error does not always mean the line is missing. When Sync fails the line has been
 // written, so it is probably on disk, and when the final Close fails the line was
-// written and synced; Append still returns an error, and the caller reports the read as
-// not audited. That is the safe direction: a read may be reported as unaudited although
-// its line is in the log. Only a failed write is undone (the file is truncated to its
-// old size); when that undo fails too, the error says the log may end in part of a line.
-func (l *Log) Append(event string, fields map[string]any) (err error) {
+// written and synced; AppendRecord still returns an error, and the caller reports the
+// read as not audited. That is the safe direction: a read may be reported as unaudited
+// although its line is in the log. Only a failed write is undone (the file is truncated
+// to its old size); when that undo fails too, the error says the log may end in part of
+// a line.
+func (l *Log) AppendRecord(event string, fields map[string]any) (seq uint64, hash string, err error) {
 	for k := range fields {
 		if reserved[k] {
-			return tkerr.New(tkerr.Internal, "audit field name "+k+" is reserved", "")
+			return 0, "", tkerr.New(tkerr.Internal, "audit field name "+k+" is reserved", "")
 		}
 	}
 	f, err := l.openLocked()
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	// The log was written through f: a Close that fails is returned, unless an
 	// earlier error is. Closing drops the lock as well, so a failed unlock changes
@@ -151,13 +161,13 @@ func (l *Log) Append(event string, fields map[string]any) (err error) {
 			err = unavailable(cerr, "the entry was written and synced and is in the log, but closing "+l.path+" failed, so the append is reported as failed")
 		}
 	}()
-	seq, prev, size, err := lastLine(f)
+	prevSeq, prev, size, err := lastLine(f)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
-	line, err := l.encodeLine(seq+1, prev, event, fields)
+	line, hash, err := l.encodeLine(prevSeq+1, prev, event, fields)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	write := l.write
 	if write == nil {
@@ -166,16 +176,16 @@ func (l *Log) Append(event string, fields map[string]any) (err error) {
 	if n, err := write(f, append(line, '\n')); err != nil {
 		// Never leave half a line behind: the next Append would refuse the log.
 		if terr := l.cutBack(f, size, size+int64(n)); terr != nil {
-			return tkerr.Wrap(tkerr.AuditUnavailable, errors.Join(err, terr),
+			return 0, "", tkerr.Wrap(tkerr.AuditUnavailable, errors.Join(err, terr),
 				"cannot write "+l.path+", and cutting it back to its last whole line failed: the log may end in part of a line, and later appends refuse it",
 				"run `tailkeeper audit verify`; do not delete the log")
 		}
-		return unavailable(err, "cannot write "+l.path)
+		return 0, "", unavailable(err, "cannot write "+l.path)
 	}
 	if err := f.Sync(); err != nil {
-		return unavailable(err, "cannot sync "+l.path)
+		return 0, "", unavailable(err, "cannot sync "+l.path)
 	}
-	return nil
+	return prevSeq + 1, hash, nil
 }
 
 // cutBack truncates the log to size after a failed write that left it at written bytes.
@@ -217,7 +227,7 @@ func (l *Log) cutBack(f *os.File, size, written int64) error {
 // encodeLine builds the line for one entry, hashed exactly as Verify will rebuild
 // it: decoded with UseNumber into plain maps, so struct field order or a custom
 // marshaller cannot make an untouched line fail verification.
-func (l *Log) encodeLine(seq uint64, prev, event string, fields map[string]any) ([]byte, error) {
+func (l *Log) encodeLine(seq uint64, prev, event string, fields map[string]any) ([]byte, string, error) {
 	entry := map[string]any{}
 	for k, v := range fields {
 		entry[k] = v
@@ -229,25 +239,25 @@ func (l *Log) encodeLine(seq uint64, prev, event string, fields map[string]any) 
 	entry["event"] = event
 	canon, err := canonical(entry)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	sum, err := hashOf(canon)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	canon["hash"] = sum
 	line, err := json.Marshal(canon)
 	if err != nil {
-		return nil, tkerr.Wrap(tkerr.Internal, err, "cannot encode audit entry", "")
+		return nil, "", tkerr.Wrap(tkerr.Internal, err, "cannot encode audit entry", "")
 	}
 	if len(line)+1 > MaxLine {
-		return nil, tkerr.New(tkerr.Internal, fmt.Sprintf("an audit entry of %d bytes exceeds the %d-byte line limit", len(line)+1, MaxLine),
+		return nil, "", tkerr.New(tkerr.Internal, fmt.Sprintf("an audit entry of %d bytes exceeds the %d-byte line limit", len(line)+1, MaxLine),
 			"audit entries hold metadata only; this is a tailkeeper bug")
 	}
 	if err := tripwire.Check(line); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return line, nil
+	return line, sum, nil
 }
 
 // openLocked opens the log and takes its lock. A rotation replaces the file at
@@ -485,7 +495,83 @@ func Tail(path string, n int) ([]map[string]any, error) {
 	return ring, nil
 }
 
+// Find returns the line with sequence number seq, when its hash is hash and every
+// line before it chains, so a marker that names a line cannot be forged or pointed
+// at a line that was changed. A missing log, a missing sequence number or a hash
+// that is not the line's is found=false and no error; a log that does not chain, or
+// one that cannot be read, is an error. The child uses this to check the parent's
+// write_intent line before it writes (design §14).
+func Find(path string, seq uint64, hash string) (map[string]any, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, unavailable(err, "cannot open "+path)
+	}
+	defer func() { _ = f.Close() }() // read only
+	br := bufio.NewReaderSize(f, maxVerifiedLine)
+	prev := ""
+	var line uint64
+	for {
+		raw, rerr := br.ReadSlice('\n')
+		switch {
+		case errors.Is(rerr, bufio.ErrBufferFull):
+			return nil, false, brokenAt(line+1, "is longer than 4 MiB")
+		case rerr != nil && rerr != io.EOF:
+			return nil, false, unavailable(rerr, "cannot read "+path)
+		case len(raw) == 0 && rerr == io.EOF:
+			return nil, false, nil
+		case rerr == io.EOF:
+			// Append refuses such a log, so Find must not pass it either.
+			return nil, false, brokenAt(line+1, "has no newline at its end: the log was cut short or edited")
+		}
+		line++
+		entry, got, err := findLine(bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r")), line, prev)
+		if err != nil {
+			return nil, false, err
+		}
+		prev = got
+		if line == seq {
+			if got != hash {
+				return nil, false, nil
+			}
+			return entry, true, nil
+		}
+	}
+}
+
+// findLine checks one line of the chain and returns the entry and its hash.
+func findLine(raw []byte, want uint64, prev string) (map[string]any, string, error) {
+	var entry map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&entry); err != nil {
+		return nil, "", brokenAt(want, "is not JSON")
+	}
+	if n, _ := entry["seq"].(json.Number); n.String() != fmt.Sprint(want) {
+		return nil, "", brokenAt(want, fmt.Sprintf("has seq %v, want %d (a line was removed or inserted)", entry["seq"], want))
+	}
+	if p, _ := entry["prev"].(string); p != prev {
+		return nil, "", brokenAt(want, "does not chain to the previous line")
+	}
+	got, err := hashOf(entry)
+	if err != nil {
+		return nil, "", err
+	}
+	if h, _ := entry["hash"].(string); h != got {
+		return nil, "", brokenAt(want, "hash does not match its content (the line was modified)")
+	}
+	return entry, got, nil
+}
+
 func broken(line int, what string) error {
+	return tkerr.New(tkerr.AuditUnavailable, fmt.Sprintf("audit log line %d %s", line, what),
+		"keep the file for investigation and do not repair it by hand; to go on, move it aside while no tailkeeper process runs, and the next run starts a new log")
+}
+
+// brokenAt is broken for a line number counted by Find, which holds it as uint64.
+func brokenAt(line uint64, what string) error {
 	return tkerr.New(tkerr.AuditUnavailable, fmt.Sprintf("audit log line %d %s", line, what),
 		"keep the file for investigation and do not repair it by hand; to go on, move it aside while no tailkeeper process runs, and the next run starts a new log")
 }

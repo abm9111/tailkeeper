@@ -17,6 +17,7 @@ import (
 
 	"github.com/abm9111/tailkeeper/internal/api"
 	"github.com/abm9111/tailkeeper/internal/api/apitest"
+	"github.com/abm9111/tailkeeper/internal/audit"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/executor"
@@ -64,7 +65,7 @@ func testConfig(t *testing.T) *config.Loaded {
 			}},
 			Gate: config.Gate{AllowedSigners: allowed, SSHKeygen: keygen},
 		},
-		Dirs: config.Dirs{State: state},
+		Dirs: config.Dirs{State: state, Logs: state},
 	}
 }
 
@@ -142,7 +143,15 @@ func approvedPlan(t *testing.T, cfg *config.Loaded, st plan.Store, approved bool
 	}
 	if approved {
 		signPlan(t, cfg, st, p.ID)
-		if err := st.MarkIntent(p.ID); err != nil {
+		log, err := audit.Open(cfg.AuditPath(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seq, hash, err := log.AppendRecord("write_intent", map[string]any{"plan": p.ID, "digest": p.Digest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkIntent(p.ID, plan.IntentRecord{Seq: seq, Hash: hash}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -155,34 +164,63 @@ func childOutput(ctx context.Context, cfg *config.Loaded, st plan.Store, id stri
 	return append(b, '\n')
 }
 
-// stubApp is the executor.App the parent tests use.
+// stubApp is the executor.App the parent tests use. A log, when set, receives the
+// intent line the child looks for, exactly as app.App's does.
 type stubApp struct {
 	intents, results int
 	intentErr        error
 	provider         config.Provider
+	noProvider       bool
 	gate             config.Gate
 	state            string
+	log              *audit.Log
+	approvals        []plan.Approval
+	recorded         []plan.Result
 }
 
-func (s *stubApp) RecordIntent(plan.Plan) error { s.intents++; return s.intentErr }
-func (s *stubApp) RecordResult(plan.Plan, plan.Result) error {
+func (s *stubApp) RecordIntent(p plan.Plan, a plan.Approval) (plan.IntentRecord, error) {
+	s.intents++
+	s.approvals = append(s.approvals, a)
+	if s.intentErr != nil {
+		return plan.IntentRecord{}, s.intentErr
+	}
+	if s.log == nil {
+		return plan.IntentRecord{}, nil
+	}
+	seq, hash, err := s.log.AppendRecord("write_intent", map[string]any{"plan": p.ID, "digest": p.Digest})
+	return plan.IntentRecord{Seq: seq, Hash: hash}, err
+}
+func (s *stubApp) RecordResult(p plan.Plan, a plan.Approval, r plan.Result) error {
 	s.results++
+	s.approvals = append(s.approvals, a)
+	s.recorded = append(s.recorded, r)
 	return nil
 }
-func (s *stubApp) GateConfig() (config.Gate, string)      { return s.gate, s.state }
-func (s *stubApp) WriteProvider() (config.Provider, bool) { return s.provider, true }
-func (s *stubApp) ContextName() string                    { return "p" }
+func (s *stubApp) GateConfig() (config.Gate, string) { return s.gate, s.state }
+func (s *stubApp) WriteProvider() (config.Provider, bool) {
+	return s.provider, !s.noProvider
+}
+func (s *stubApp) ContextName() string { return "p" }
 
-func newStub(t *testing.T) *stubApp {
+func newStub(t *testing.T, cfg *config.Loaded) *stubApp {
 	t.Helper()
-	return &stubApp{provider: config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}}, state: t.TempDir()}
+	s := &stubApp{provider: config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}}, state: t.TempDir()}
+	if cfg != nil {
+		s.state, s.gate = cfg.Dirs.State, cfg.Config.Gate
+		log, err := audit.Open(cfg.AuditPath(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.log = log
+	}
+	return s
 }
 
 func TestApplyRefusesUnsignedPlan(t *testing.T) {
 	st := testStore(t)
 	approvedPlan(t, nil, st, false, []string{"tag:a"}, []string{"tag:b"})
 	spawned := 0
-	a := newStub(t)
+	a := newStub(t, nil)
 	_, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab",
 		func(context.Context, []string, string, []string) ([]byte, []byte, error) {
 			spawned++
@@ -193,6 +231,9 @@ func TestApplyRefusesUnsignedPlan(t *testing.T) {
 	}
 	if spawned != 0 {
 		t.Errorf("spawned %d children, want 0", spawned)
+	}
+	if a.intents != 0 {
+		t.Errorf("RecordIntent was called %d times for an unsigned plan", a.intents)
 	}
 }
 
@@ -205,8 +246,7 @@ func TestChildRechecksTheGate(t *testing.T) {
 	cfg := testConfig(t)
 	st := testStore(t)
 	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
-	a := newStub(t)
-	a.state, a.gate = cfg.Dirs.State, cfg.Config.Gate
+	a := newStub(t, cfg)
 	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, []byte, error) {
 		if err := writeFile(gate.KillSwitchPath(cfg.Dirs.State)); err != nil {
 			t.Fatal(err)
@@ -311,8 +351,7 @@ func TestSecondApplyIsPlanUsed(t *testing.T) {
 	cfg := testConfig(t)
 	st := testStore(t)
 	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
-	a := newStub(t)
-	a.state, a.gate = cfg.Dirs.State, cfg.Config.Gate
+	a := newStub(t, cfg)
 	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, []byte, error) {
 		return childOutput(ctx, cfg, st, "0123456789ab", f), nil, nil
 	}
@@ -362,8 +401,7 @@ func TestIntentFailureMeansNoWrite(t *testing.T) {
 	cfg := testConfig(t)
 	st := testStore(t)
 	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
-	a := newStub(t)
-	a.state, a.gate = cfg.Dirs.State, cfg.Config.Gate
+	a := newStub(t, cfg)
 	a.intentErr = errors.New("the audit log is full")
 	spawned := 0
 	_, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab",
@@ -451,8 +489,7 @@ func TestChildStderrIsCappedSanitizedAndPersisted(t *testing.T) {
 	cfg := testConfig(t)
 	st := testStore(t)
 	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
-	a := newStub(t)
-	a.state, a.gate = cfg.Dirs.State, cfg.Config.Gate
+	a := newStub(t, cfg)
 	stderr := append([]byte("\x1b[31m"), bytes.Repeat([]byte("x"), 5000)...)
 	spawn := func(context.Context, []string, string, []string) ([]byte, []byte, error) {
 		return []byte("not a result\n"), stderr, nil
@@ -491,7 +528,7 @@ func TestApplyRefusesAPlanForAnotherContext(t *testing.T) {
 	if err := st.Save(other); err != nil {
 		t.Fatal(err)
 	}
-	_, err := executor.ApplyWith(context.Background(), newStub(t), st, other.ID, nil)
+	_, err := executor.ApplyWith(context.Background(), newStub(t, nil), st, other.ID, nil)
 	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.ConfigInvalid {
 		t.Fatalf("ApplyWith = %v, want config_invalid", err)
 	}
@@ -512,5 +549,306 @@ func TestVerifySignatureErrorNeverYieldsAnApproval(t *testing.T) {
 	}
 	if approval != (plan.Approval{}) {
 		t.Errorf("approval = %+v, want the zero value", approval)
+	}
+}
+
+// childOutputEnv runs the child in process with a provider environment of its own,
+// so a test can make the child's credential resolution fail.
+func childOutputEnv(ctx context.Context, cfg *config.Loaded, st plan.Store, id string, getenv func(string) string, f *apitest.Fake) []byte {
+	r := executor.RunChildWith(ctx, cfg, st, id, getenv, options(f))
+	b, _ := json.Marshal(r)
+	return append(b, '\n')
+}
+
+// intentLine appends the parent's write_intent line and writes the marker that names
+// it, as the executor does before it spawns the child.
+func intentLine(t *testing.T, cfg *config.Loaded, st plan.Store, p plan.Plan) {
+	t.Helper()
+	log, err := audit.Open(cfg.AuditPath(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, hash, err := log.AppendRecord("write_intent", map[string]any{"plan": p.ID, "digest": p.Digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkIntent(p.ID, plan.IntentRecord{Seq: seq, Hash: hash}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// logHasChildEvent reports, without failing the test, whether the log holds a line
+// of this event from the child. It runs inside an HTTP handler, where t.FailNow
+// would end the wrong goroutine.
+func logHasChildEvent(path, event string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.Contains(line, `"source":"child"`) && strings.Contains(line, `"event":"`+event+`"`) {
+			return true
+		}
+	}
+	return false
+}
+
+// A marker that names no matching write_intent line is refused before anything is
+// sent: a hand-written marker cannot make the child write a plan.
+func TestChildRefusesAForgedIntentMarker(t *testing.T) {
+	for name, marker := range map[string]func(t *testing.T, cfg *config.Loaded, p plan.Plan) plan.IntentRecord{
+		"no such line": func(t *testing.T, cfg *config.Loaded, p plan.Plan) plan.IntentRecord {
+			return plan.IntentRecord{Seq: 99, Hash: "sha256:" + strings.Repeat("0", 64)}
+		},
+		"another plan's line": func(t *testing.T, cfg *config.Loaded, p plan.Plan) plan.IntentRecord {
+			log, err := audit.Open(cfg.AuditPath(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seq, hash, err := log.AppendRecord("write_intent", map[string]any{"plan": "ffffffffffff", "digest": "sha256:other"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return plan.IntentRecord{Seq: seq, Hash: hash}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := apitest.New(t)
+			f.Scope = "devices:core"
+			f.SetDevice(childDevice, []string{"tag:a"})
+			cfg := testConfig(t)
+			st := testStore(t)
+			p := approvedPlan(t, cfg, st, false, []string{"tag:a"}, []string{"tag:b"})
+			signPlan(t, cfg, st, p.ID)
+			if err := st.MarkIntent(p.ID, marker(t, cfg, p)); err != nil {
+				t.Fatal(err)
+			}
+			r := executor.RunChildWith(context.Background(), cfg, st, p.ID, writeEnv, options(f))
+			if r.Status != "failed" || r.Detail != string(tkerr.PlanInvalid) {
+				t.Fatalf("result = %+v, want failed plan_invalid", r)
+			}
+			if len(f.Writes()) != 0 {
+				t.Errorf("%d writes, want 0", len(f.Writes()))
+			}
+		})
+	}
+}
+
+// The child records its own intent before the request and its own result after,
+// with the source "child", so the write has a record even if the parent dies. The
+// intent line is in the log when the API request arrives.
+func TestChildWritesItsOwnAuditLines(t *testing.T) {
+	f := apitest.New(t)
+	f.Scope = "devices:core"
+	f.SetDevice(childDevice, []string{"tag:a"})
+	cfg := testConfig(t)
+	st := testStore(t)
+	p := approvedPlan(t, cfg, st, false, []string{"tag:a"}, []string{"tag:b"})
+	signPlan(t, cfg, st, p.ID)
+	intentLine(t, cfg, st, p)
+
+	intentBefore := false
+	f.Handle("POST", api.Path("device/%s/tags", childDevice), func(w http.ResponseWriter, _ *http.Request) {
+		intentBefore = logHasChildEvent(cfg.AuditPath(), "write_intent")
+		f.SetDevice(childDevice, []string{"tag:b"})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"` + childDevice + `","tags":["tag:b"]}`))
+	})
+	r := executor.RunChildWith(context.Background(), cfg, st, p.ID, writeEnv, options(f))
+	if r.Status != "applied" {
+		t.Fatalf("result = %+v, want applied", r)
+	}
+	if !intentBefore {
+		t.Error("the API request arrived before the child's write_intent line")
+	}
+	for _, event := range []string{"write_intent", "write_result"} {
+		if !logHasChildEvent(cfg.AuditPath(), event) {
+			t.Errorf("the audit log holds no child %s line", event)
+		}
+	}
+}
+
+// The child verifies the signature and re-checks the gate before it takes the
+// single-use run marker: an unsigned plan must not burn the plan's one run.
+func TestUnsignedChildRunLeavesNoRunMarker(t *testing.T) {
+	f := apitest.New(t)
+	f.Scope = "devices:core"
+	f.SetDevice(childDevice, []string{"tag:a"})
+	cfg := testConfig(t)
+	st := testStore(t)
+	p := approvedPlan(t, cfg, st, false, []string{"tag:a"}, []string{"tag:b"})
+	intentLine(t, cfg, st, p)
+	r := executor.RunChildWith(context.Background(), cfg, st, p.ID, writeEnv, options(f))
+	if r.Status != "failed" || r.Detail != string(tkerr.SignatureRequired) {
+		t.Fatalf("result = %+v, want failed signature_required", r)
+	}
+	if _, err := os.Stat(filepath.Join(st.Dir, p.ID+".ran")); err == nil {
+		t.Error("the unsigned child took the run marker before it verified the signature")
+	}
+	if len(f.Writes()) != 0 {
+		t.Errorf("%d writes, want 0", len(f.Writes()))
+	}
+}
+
+// The checks before RecordIntent are ordered: a used plan and a missing write
+// provider are refused without an audit line, an intent marker or a spawn.
+func TestApplyRefusesAUsedPlanBeforeRecordingAnIntent(t *testing.T) {
+	f := apitest.New(t)
+	f.Scope = "devices:core"
+	f.SetDevice(childDevice, []string{"tag:a"})
+	cfg := testConfig(t)
+	st := testStore(t)
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	a := newStub(t, cfg)
+	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, []byte, error) {
+		return childOutput(ctx, cfg, st, "0123456789ab", f), nil, nil
+	}
+	if _, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab", spawn); err != nil {
+		t.Fatalf("first ApplyWith: %v", err)
+	}
+	a.intents, a.results, a.recorded = 0, 0, nil
+	_, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab", spawn)
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.PlanUsed {
+		t.Fatalf("second ApplyWith = %v, want plan_used", err)
+	}
+	if a.intents != 0 || a.results != 0 {
+		t.Errorf("a used plan was recorded again: %d intents, %d results", a.intents, a.results)
+	}
+}
+
+func TestApplyChecksTheWriteProviderBeforeRecordingAnIntent(t *testing.T) {
+	cfg := testConfig(t)
+	st := testStore(t)
+	p := approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	a := newStub(t, cfg)
+	a.noProvider = true
+	spawned := 0
+	_, err := executor.ApplyWith(context.Background(), a, st, p.ID,
+		func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+			spawned++
+			return nil, nil, nil
+		})
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.CredentialClassDisabled {
+		t.Fatalf("ApplyWith = %v, want credential_class_disabled", err)
+	}
+	if a.intents != 0 || spawned != 0 {
+		t.Errorf("a plan without a write provider was recorded or spawned: %d intents, %d spawns", a.intents, spawned)
+	}
+	if st.Used(p.ID) {
+		t.Error("a plan without a write provider was marked used")
+	}
+}
+
+// The gate is re-checked before the intent is recorded: a kill switch that is on
+// when apply runs stops the plan without an audit line, a marker or a spawn.
+func TestApplyRefusesAGateFailureBeforeRecordingAnIntent(t *testing.T) {
+	cfg := testConfig(t)
+	st := testStore(t)
+	p := approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	a := newStub(t, cfg)
+	if err := os.WriteFile(gate.KillSwitchPath(cfg.Dirs.State), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spawned := 0
+	_, err := executor.ApplyWith(context.Background(), a, st, p.ID,
+		func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+			spawned++
+			return nil, nil, nil
+		})
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.KillSwitch {
+		t.Fatalf("ApplyWith = %v, want kill_switch", err)
+	}
+	if a.intents != 0 || spawned != 0 || st.Used(p.ID) {
+		t.Errorf("a plan the gate refused was recorded, spawned or used: %d intents, %d spawns, used %t",
+			a.intents, spawned, st.Used(p.ID))
+	}
+}
+
+// After the plan is marked used, every failure still records and persists an
+// outcome: a spawn failure, a child that cannot resolve its credential, output
+// that is not a result, and a result that cannot be saved. The last one still
+// writes the result line to the audit log.
+func TestApplyRecordsAnOutcomeOnEveryFailureAfterMarkUsed(t *testing.T) {
+	applied := []byte(`{"step":0,"status":"applied","http_status":200}` + "\n")
+	cases := []struct {
+		name       string
+		spawn      func(context.Context, *config.Loaded, plan.Store, *apitest.Fake) ([]byte, []byte, error)
+		prepare    func(*testing.T, plan.Store)
+		wantStatus string
+		wantDetail string
+		wantErr    bool
+		wantSaved  bool
+	}{
+		{
+			name: "spawn failure",
+			spawn: func(context.Context, *config.Loaded, plan.Store, *apitest.Fake) ([]byte, []byte, error) {
+				return nil, nil, tkerr.New(tkerr.CredentialUnavailable, "the wrapper is missing", "")
+			},
+			wantStatus: "failed", wantDetail: string(tkerr.CredentialUnavailable), wantErr: true, wantSaved: true,
+		},
+		{
+			name: "provider failure",
+			spawn: func(ctx context.Context, cfg *config.Loaded, st plan.Store, f *apitest.Fake) ([]byte, []byte, error) {
+				return childOutputEnv(ctx, cfg, st, "0123456789ab", func(string) string { return "" }, f), nil, nil
+			},
+			wantStatus: "failed", wantDetail: string(tkerr.CredentialUnavailable), wantSaved: true,
+		},
+		{
+			name: "unparsable output",
+			spawn: func(context.Context, *config.Loaded, plan.Store, *apitest.Fake) ([]byte, []byte, error) {
+				return []byte("not a result\n"), nil, nil
+			},
+			wantStatus: "outcome_unknown", wantDetail: "the child did not report a result", wantSaved: true,
+		},
+		{
+			name: "save failure",
+			spawn: func(context.Context, *config.Loaded, plan.Store, *apitest.Fake) ([]byte, []byte, error) {
+				return applied, nil, nil
+			},
+			prepare: func(t *testing.T, st plan.Store) {
+				t.Helper()
+				dir := filepath.Join(st.Dir, "0123456789ab.result.json")
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "keep"), []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantStatus: "applied", wantErr: true,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := apitest.New(t)
+			f.Scope = "devices:core"
+			f.SetDevice(childDevice, []string{"tag:a"})
+			cfg := testConfig(t)
+			st := testStore(t)
+			approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+			if c.prepare != nil {
+				c.prepare(t, st)
+			}
+			a := newStub(t, cfg)
+			p, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab",
+				func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, []byte, error) {
+					return c.spawn(ctx, cfg, st, f)
+				})
+			if (err != nil) != c.wantErr {
+				t.Fatalf("ApplyWith error = %v, want error %t", err, c.wantErr)
+			}
+			if a.results != 1 || len(a.recorded) != 1 {
+				t.Fatalf("%d results recorded (%+v), want exactly 1", a.results, a.recorded)
+			}
+			if got := a.recorded[0]; got.Status != c.wantStatus || !strings.Contains(got.Detail, c.wantDetail) {
+				t.Errorf("recorded result = %+v, want %s containing %q", got, c.wantStatus, c.wantDetail)
+			}
+			if len(p.Results) != 1 || p.Results[0].Status != c.wantStatus {
+				t.Errorf("returned results = %+v", p.Results)
+			}
+			if _, lerr := st.LoadResult("0123456789ab"); (lerr == nil) != c.wantSaved {
+				t.Errorf("LoadResult error = %v, want saved %t", lerr, c.wantSaved)
+			}
+		})
 	}
 }

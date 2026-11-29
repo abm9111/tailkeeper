@@ -468,3 +468,53 @@ func TestAppendWaitsTwoSecondsUnlessTold(t *testing.T) {
 		}
 	}
 }
+
+// AppendRecord says where the line went, so a later reader can find it again: the
+// child's marker names the parent's write_intent line this way (design §14).
+func TestAppendRecordReturnsTheLinePositionAndFindLocatesIt(t *testing.T) {
+	l := openLog(t)
+	seq, hash, err := l.AppendRecord("write_intent", map[string]any{"plan": "0123456789ab", "digest": "sha256:x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq != 1 || !strings.HasPrefix(hash, "sha256:") {
+		t.Fatalf("AppendRecord = seq %d, hash %q, want seq 1 and a sha256 hash", seq, hash)
+	}
+	entry, found, err := Find(l.Path(), seq, hash)
+	if err != nil || !found {
+		t.Fatalf("Find = %v, %v, want the line", found, err)
+	}
+	if entry["event"] != "write_intent" || entry["plan"] != "0123456789ab" {
+		t.Errorf("Find returned %v, want the intent line", entry)
+	}
+	if _, found, err := Find(l.Path(), seq, "sha256:"+strings.Repeat("0", 64)); err != nil || found {
+		t.Errorf("Find with a hash the line does not have = %v, %v, want not found", found, err)
+	}
+	if _, found, err := Find(l.Path(), seq+1, hash); err != nil || found {
+		t.Errorf("Find at a sequence number that does not exist = %v, %v, want not found", found, err)
+	}
+	if _, found, err := Find(filepath.Join(t.TempDir(), "absent", FileName), seq, hash); err != nil || found {
+		t.Errorf("Find in a missing log = %v, %v, want not found and no error", found, err)
+	}
+}
+
+// A line whose content was changed without rehashing it is not the line the marker
+// names: Find refuses the log rather than trust a forged position.
+func TestFindRefusesAModifiedLine(t *testing.T) {
+	l := openLog(t)
+	seq, hash, err := l.AppendRecord("write_intent", map[string]any{"plan": "0123456789ab"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(l.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := bytes.Replace(data, []byte("0123456789ab"), []byte("0123456789ac"), 1)
+	if err := os.WriteFile(l.Path(), forged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := Find(l.Path(), seq, hash); err == nil || found {
+		t.Fatalf("Find on a modified line = %v, %v, want an error and no line", found, err)
+	}
+}

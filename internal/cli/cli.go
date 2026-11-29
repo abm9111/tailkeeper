@@ -70,6 +70,11 @@ type Runner struct {
 	// Ask reads one confirmation line for a command that needs a person at the
 	// terminal. nil reads Stdin, which must then be a terminal.
 	Ask func(prompt string) (string, error)
+	// OpenTerminal opens the controlling terminal a confirmation is read from; nil
+	// opens /dev/tty (the console on Windows).
+	OpenTerminal func() (*os.File, error)
+	// IsTTY reports whether a reader is a terminal; nil asks the kernel.
+	IsTTY func(io.Reader) bool
 	// Spawn runs a plan's child; nil runs it as a real process.
 	Spawn executor.Spawner
 	// API is the child's API options. It is empty in a release binary; only a

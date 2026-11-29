@@ -100,6 +100,10 @@ type MCP struct {
 // Audit configures tailkeeper's own audit log.
 type Audit struct {
 	Reads string `json:"reads,omitempty"` // "metadata" (default) or "none"
+	// File names the audit log explicitly. It is unset by default, when the log is
+	// audit.jsonl in the platform's log directory (design §14). Naming a path keeps
+	// an existing log where it is, including one left at an old default.
+	File string `json:"file,omitempty"`
 }
 
 // ACL configures the policy checks (acl validate, acl diff). The keys are read by
@@ -288,6 +292,7 @@ func (p Provider) validate(where string) error {
 // validateGate checks the paths and assurance levels of the gate block.
 func (c Config) validateGate() error {
 	for _, p := range []struct{ key, path string }{
+		{"audit.file", c.Audit.File},
 		{"gate.allowedSigners", c.Gate.AllowedSigners},
 		{"gate.sshKeygen", c.Gate.SSHKeygen},
 		{"gate.plansDir", c.Gate.PlansDir},

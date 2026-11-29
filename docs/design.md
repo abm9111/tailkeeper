@@ -172,12 +172,16 @@ caller → tool.Run(ctx, input)
                                notifications if a synchronous approver is available
   5. immediately before writing, re-check: kill switch, policy validity and expiry, deny and require rules,
      ownership map, minimum assurance, rate buckets (charged per step). Any refusal stops the plan.
-  6. append audit `intent` (fails closed: no intent line, no write)
+  6. append audit `intent` and write its sequence number and hash into the plan's intent
+   marker (fails closed: no intent line, no write); the child checks that line before it writes
   7. for each run of consecutive steps sharing a credential class, spawn one child:
        <provider wrapper for that class> tailkeeper __exec-plan <plan-id> --steps i..j
-       child: verify plan digest and approval record
+       child: refuse unless the intent marker names a matching `intent` line in the audit log
+              verify plan digest, signature and approval record; re-check the gate
+              append audit `intent` (source `child`; no line, no request)
               mint a token scoped to those steps' required scopes (and tags)
               for each step: re-read; check precondition; perform one API call; read back; record result
+              append audit `result` (source `child`)
               route returned secrets to the sink named in the plan; never print them
   8. append audit `result`; return typed result (applied, partially_applied, outcome_unknown, failed)
 ```
@@ -699,7 +703,7 @@ For `sk-` keys, tailkeeper requires the user-presence flag in the signature blob
 3. asks for confirmation;
 4. signs.
 
-0.8.0 note: `plan sign` signs the canonical bytes of the sealed plan file (the plan with its digest, and without an approval or a result); `plan apply` verifies that signature over the same bytes, and the child verifies it again before it re-checks the gate.
+0.8.0 note: `plan sign` signs the canonical bytes of the sealed plan file (the plan with its digest, and without an approval or a result); `plan apply` verifies that signature over the same bytes, and the child verifies it again before it re-checks the gate and appends its own `write_intent` and `write_result` lines to the audit log.
 
 Signing on another machine requires the plan file and tailkeeper (or the small stand-alone `plan-render` tool shipped beside it) on that machine. Signing a bare digest with `ssh-keygen -Y sign` is possible, because OpenSSH cannot prevent it, and the documentation calls it blind signing and tells owners not to do it: an agent could show a harmless summary next to the digest of a different plan.
 
@@ -1100,7 +1104,7 @@ The `oidc` provider makes CI runs secret-free. `workflow_ci_identity` creates th
 
 ## 14. Audit log
 
-Append-only JSONL at `~/Library/Logs/tailkeeper/audit.jsonl` (macOS) or `$XDG_STATE_HOME/tailkeeper/audit.jsonl`, mode 0600.
+Append-only JSONL at `~/Library/Logs/tailkeeper/audit.jsonl` (macOS), `%LocalAppData%\tailkeeper\audit.jsonl` (Windows), or `~/.local/state/tailkeeper/audit.jsonl` on Linux — the same fixed per-user state directory as the kill switch, from the home directory only and never from `XDG_STATE_HOME` — mode 0600. `audit.file` names another path explicitly, which is how an existing log left at an old default is kept.
 
 ```json
 {"v":2,"seq":42,"ts":"2026-10-10T09:14:21Z","prev":"sha256:…","event":"result","context":"prod","tailnet":"T1234CNTRL",
@@ -1140,6 +1144,8 @@ The exact attribution format is a live acceptance item. Exit 8 on findings.
 2. User: `$XDG_CONFIG_HOME/tailkeeper/` or `~/Library/Application Support/tailkeeper/`.
 
 Files: `config.hujson`, `policy.hujson` + `.sig`, `invariants.hujson` + `.sig`, `allowed_signers`, `DISABLED`.
+
+The audit log is outside these files: `audit.jsonl` in the platform's log directory (§14), or the path `audit.file` names.
 
 **Everything in these files is gate configuration**, including contexts, credentials, approvers, approval levels, policy settings, the signer files, limits, ownership, ACL settings, JIT attributes, the secret sink and consumers, events and notifications, and audit settings.
 

@@ -539,3 +539,59 @@ func TestCanonicalRefusesDuplicateKeysAndInvalidUTF8(t *testing.T) {
 		t.Errorf("Canonical refused valid input: %v", err)
 	}
 }
+
+// A plan file is never the authority for an approval or a result, so Load refuses
+// one that carries either, exactly as Save does: a hand-edited file must not read
+// as an approved plan.
+func TestLoadRefusesAnApprovalOrResultInThePlanFile(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		mutate func(*Plan)
+	}{
+		{"approval", func(p *Plan) {
+			p.Approval = &Approval{Approver: "signature", Principal: "owner@example.com", Assurance: "presence"}
+		}},
+		{"results", func(p *Plan) { p.Results = []Result{{Step: 0, Status: "applied", HTTPStatus: 200}} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := testPlan(t)
+			c.mutate(&p)
+			if err := Seal(&p); err != nil {
+				t.Fatal(err)
+			}
+			data, err := Canonical(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := Store{Dir: filepath.Join(t.TempDir(), "plans"), Now: func() time.Time { return p.Created }}
+			if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(s.Dir, p.ID+".json"), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.Load(p.ID)
+			wantPlanCode(t, err, tkerr.PlanInvalid)
+		})
+	}
+}
+
+// The intent marker carries the audit log position of the parent's write_intent
+// line, so the child can look the line up before it writes (design §14).
+func TestIntentMarkerCarriesTheAuditPosition(t *testing.T) {
+	s := Store{Dir: filepath.Join(t.TempDir(), "plans")}
+	rec := IntentRecord{Seq: 7, Hash: "sha256:" + strings.Repeat("a", 64)}
+	if err := s.MarkIntent("0123456789ab", rec); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := s.Intent("0123456789ab")
+	if !ok || got != rec {
+		t.Fatalf("Intent = %+v, %v, want %+v", got, ok, rec)
+	}
+	if _, ok := s.Intent("ffffffffffff"); ok {
+		t.Error("Intent found a marker that was never written")
+	}
+	if _, ok := s.Intent("../x"); ok {
+		t.Error("Intent accepted a malformed ID")
+	}
+}

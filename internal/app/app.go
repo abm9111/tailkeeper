@@ -200,6 +200,9 @@ func Build(ctx context.Context, o Options) (*App, error) {
 	}
 
 	a.AuditPath = filepath.Join(dirs.Logs, audit.FileName)
+	if a.Loaded != nil {
+		a.AuditPath = a.Loaded.AuditPath()
+	}
 	a.Audit, a.AuditErr = audit.Open(a.AuditPath, o.Now)
 	return a, nil
 }
@@ -414,29 +417,36 @@ func (a *App) Record(fields map[string]any) error {
 // RecordIntent appends the write-ahead intent line for a plan before any child
 // starts (design §4 step 6, §14). It fails closed: a write proceeds only when the
 // line is in the log, so an error here means no write. The line carries the plan
-// ID and the decision metadata, never an argument (§14: values never appear).
-func (a *App) RecordIntent(p plan.Plan) error {
+// ID, the verified approval and the decision metadata, never an argument (§14:
+// values never appear); p's own Approval field is never read. The position of the
+// line is returned for the child's intent marker.
+func (a *App) RecordIntent(p plan.Plan, approval plan.Approval) (plan.IntentRecord, error) {
 	if a.AuditReads == "none" {
-		return tkerr.New(tkerr.ConfigInvalid, `a write is always recorded, and audit.reads is "none"`,
+		return plan.IntentRecord{}, tkerr.New(tkerr.ConfigInvalid, `a write is always recorded, and audit.reads is "none"`,
 			`set audit.reads to "metadata" (the default) in the configuration, or remove the setting`)
 	}
 	if a.Audit == nil {
 		if a.AuditErr != nil {
-			return a.AuditErr
+			return plan.IntentRecord{}, a.AuditErr
 		}
-		return tkerr.New(tkerr.AuditUnavailable, "the audit log is not open, so the write is refused", "run `tailkeeper doctor`")
+		return plan.IntentRecord{}, tkerr.New(tkerr.AuditUnavailable, "the audit log is not open, so the write is refused", "run `tailkeeper doctor`")
 	}
 	if p.Context != a.Context {
-		return tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+a.Context,
+		return plan.IntentRecord{}, tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+a.Context,
 			"select the plan's context and apply it again")
 	}
-	return a.Audit.Append("write_intent", a.writeFields(p))
+	seq, hash, err := a.Audit.AppendRecord("write_intent", a.writeFields(p, approval))
+	if err != nil {
+		return plan.IntentRecord{}, err
+	}
+	return plan.IntentRecord{Seq: seq, Hash: hash}, nil
 }
 
 // RecordResult appends the result line after the plan's steps ran (design §4 step
 // 8, §14). The result can be written by another process than the intent, so it
-// waits longer for the log's lock than a read does.
-func (a *App) RecordResult(p plan.Plan, r plan.Result) error {
+// waits longer for the log's lock than a read does. The approval is the verified
+// one, as for the intent.
+func (a *App) RecordResult(p plan.Plan, approval plan.Approval, r plan.Result) error {
 	if a.AuditReads == "none" {
 		return tkerr.New(tkerr.ConfigInvalid, `a write is always recorded, and audit.reads is "none"`,
 			`set audit.reads to "metadata" (the default) in the configuration, or remove the setting`)
@@ -450,16 +460,16 @@ func (a *App) RecordResult(p plan.Plan, r plan.Result) error {
 	previous := a.Audit.LockWait()
 	a.Audit.SetLockWait(30 * time.Second)
 	defer a.Audit.SetLockWait(previous)
-	f := a.writeFields(p)
+	f := a.writeFields(p, approval)
 	f["step"], f["status"], f["http_status"] = r.Step, r.Status, r.HTTPStatus
 	return a.Audit.Append("write_result", f)
 }
 
 // writeFields is the closed metadata of a plan's intent and result lines:
-// identifiers, the tier and the decision, never an argument, a summary or a
-// result detail. The context and tailnet are the plan's, because the change is
+// identifiers, the verified approval and the decision, never an argument, a summary
+// or a result detail. The context and tailnet are the plan's, because the change is
 // made there whatever context this process selected.
-func (a *App) writeFields(p plan.Plan) map[string]any {
+func (a *App) writeFields(p plan.Plan, approval plan.Approval) map[string]any {
 	f := map[string]any{
 		"context": p.Context, "tailnet": p.TailnetID,
 		"plan": p.ID, "digest": p.Digest, "tier": p.EffectiveTier,
@@ -467,8 +477,8 @@ func (a *App) writeFields(p plan.Plan) map[string]any {
 	if len(p.Steps) > 0 && p.Steps[0].Tool != "" {
 		f["tool"] = p.Steps[0].Tool
 	}
-	if p.Approval != nil {
-		f["approver"], f["assurance"] = p.Approval.Approver, p.Approval.Assurance
+	if approval.Approver != "" {
+		f["approver"], f["principal"], f["assurance"] = approval.Approver, approval.Principal, approval.Assurance
 	}
 	return f
 }

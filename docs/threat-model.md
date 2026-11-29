@@ -1,6 +1,6 @@
 # tailkeeper threat model
 
-This is section 3 of the design (`docs/design.md`), published on its own as the design requires. Section numbers in it refer to that document. It describes the whole design, including the approval gate and hardened mode, which later milestones build. 0.8.0 ships the first slice of the write path: one write tool, `device_set_tags`, behind a sealed plan and the `signature` approver. The parent verifies the signature over the sealed plan file bytes and the child verifies it again, the gate is re-checked in the child, a plan is single-use in both, and every step is audited. Bundles, the other approvers, undo, secret sinks and hardened mode do not exist yet.
+This is section 3 of the design (`docs/design.md`), published on its own as the design requires. Section numbers in it refer to that document. It describes the whole design, including the approval gate and hardened mode, which later milestones build. 0.8.0 ships the first slice of the write path: one write tool, `device_set_tags`, behind a sealed plan and the `signature` approver. The parent verifies the signature over the sealed plan file bytes and the child verifies it again, the gate is re-checked in the child, a plan is single-use in both, and the parent and the child each append the write's intent and result to the audit log. Bundles, the other approvers, undo, secret sinks and hardened mode do not exist yet.
 
 ## Assets
 
@@ -49,7 +49,7 @@ This is section 3 of the design (`docs/design.md`), published on its own as the 
 ## What the gate does not stop
 
 **In personal mode:**
-- **Same-user code with a shell.** The gate's files are the user's files. Code running as the owner can edit the gate configuration and `allowed_signers`, replace a plan in the plans directory, delete the kill switch, and reach a write credential through the provider that releases it. Then it can run the whole ceremony itself, sign the plan with a key it can read, or call the API directly. Personal mode stops misuse that arrives through tool calls; it does not stop code that runs as you.
+- **Same-user code with a shell.** The gate's files are the user's files. Code running as the owner can edit the gate configuration and `allowed_signers`, replace a plan in the plans directory, delete the kill switch, and reach a write credential through the provider that releases it. Then it can run the whole ceremony itself, sign the plan with a key it can read, or call the Tailscale API directly with that write secret, outside tailkeeper. The gate stops misuse that arrives through tailkeeper's tools; it does not stop code that runs as you, and hardened mode (M6) is what stops the rest.
   - Mitigations: run the agent's shell in a sandbox that cannot write tailkeeper's directories or read the secret store (§21 ships the Claude Code sandbox settings); keep credential classes separate (§7); use agent-host deny rules and a hook (§21).
   - Detection: *Planned, not implemented in 0.6.0:* `audit_reconcile` compares Tailscale's audit log against tailkeeper's plans (§14). How Tailscale attributes OAuth-client actions is a live acceptance item.
   - Hardened mode removes this exposure.

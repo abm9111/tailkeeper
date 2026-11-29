@@ -27,6 +27,27 @@ func KillSwitchPath(stateDir string) string {
 	return filepath.Join(stateDir, "DISABLED")
 }
 
+// KillSwitchOn reports whether the kill switch is on for a state directory. It
+// fails closed: no state directory, one that cannot be looked in, and a marker that
+// is present or cannot be read are all on; only a missing marker is off. When the
+// check itself fails, on is true and the error carries the kill_switch code.
+func KillSwitchOn(stateDir string) (bool, error) {
+	if stateDir == "" {
+		return true, tkerr.New(tkerr.KillSwitch, "the gate has no state directory, so the kill switch cannot be checked; writes are stopped",
+			"configure a state directory")
+	}
+	path := KillSwitchPath(stateDir)
+	_, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	}
+	return true, tkerr.Wrap(tkerr.KillSwitch, err, "cannot read the kill switch at "+path+", so writes are stopped",
+		"check the state directory's permissions, then remove "+path+" to allow writes")
+}
+
 // MinAssurance returns the weakest assurance an approval of a plan of tier may
 // carry. In this slice every write tier defaults to session: there is no
 // automation approver yet, so a policy allow rule approves nothing.
@@ -47,19 +68,14 @@ func MinAssurance(cfg config.Gate, tier string) string {
 // is the design's (§4 step 5): kill switch, expiry, approval present, the signature
 // approver, then the assurance against the tier's minimum.
 func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDir string) error {
-	if stateDir == "" {
-		return tkerr.New(tkerr.KillSwitch, "the gate has no state directory, so the kill switch cannot be checked; writes are stopped",
-			"configure a state directory")
+	on, err := KillSwitchOn(stateDir)
+	if err != nil {
+		return err
 	}
-	path := KillSwitchPath(stateDir)
-	_, err := os.Lstat(path)
-	switch {
-	case err == nil:
+	if on {
+		path := KillSwitchPath(stateDir)
 		return tkerr.New(tkerr.KillSwitch, "the kill switch is on: "+path+" exists",
 			"remove "+path+" to allow writes again")
-	case !errors.Is(err, fs.ErrNotExist):
-		return tkerr.Wrap(tkerr.KillSwitch, err, "cannot read the kill switch at "+path+", so writes are stopped",
-			"check the state directory's permissions, then remove "+path+" to allow writes")
 	}
 	if !now.Before(p.Expires) {
 		return tkerr.New(tkerr.PlanExpired, "the plan expired at "+p.Expires.UTC().Format(time.RFC3339),
