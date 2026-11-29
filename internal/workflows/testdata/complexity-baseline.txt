@@ -59,7 +59,7 @@
 21	internal/probe/command.go	parseArgs
 19	internal/probe/probes.go	h1
 17	internal/probe/report.go	Render
-27	internal/registry/registry.go	(*Registry).Add
+21	internal/registry/registry.go	(*Registry).Add
 18	internal/safefile/safefile.go	windowsNameProblem
 37	internal/sanitize/personal.go	(Masker).emails
 25	internal/sanitize/personal.go	(Masker).mask

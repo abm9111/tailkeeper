@@ -58,6 +58,9 @@ const (
 	// CredOptional is for a read tool that can also run without a credential, for
 	// example on two local files. The input type says when, through OfflineInput.
 	CredOptional Credential = "optional"
+	// CredWrite is the class a plan-gated write runs under: resolved only in the
+	// per-plan child, never in the resident process (design §7.1).
+	CredWrite Credential = "write"
 )
 
 // OptionalScope is an OAuth scope that enables one feature of a tool without being
@@ -77,7 +80,10 @@ type Meta struct {
 	Stage      Stage
 	PlanGate   string // documented plan gating; "" means all plans
 	Credential Credential
-	Scopes     []string // minimal OAuth scopes, companions included
+	// Plans says the tool builds a plan and returns a PlanReceipt instead of
+	// performing the write itself (design §4, §8.5).
+	Plans  bool
+	Scopes []string // minimal OAuth scopes, companions included
 	// PartialScopes means each scope reads part of the result (settings fields,
 	// key types): a missing one narrows the result instead of failing the tool.
 	PartialScopes bool
@@ -99,6 +105,30 @@ type Meta struct {
 	// (Claude Code's anthropic/maxResultSizeChars); 0 leaves the default, which
 	// list tools raise to 200,000 characters.
 	MaxResultChars int
+}
+
+// PlanReceipt is what a plan-gated tool returns when it built a plan but did not
+// run it (design §8.5). Approval is asynchronous: the owner approves the plan
+// with `tailkeeper plan sign` and then applies it with `tailkeeper plan apply`, or
+// an agent calls plan_apply.
+type PlanReceipt struct {
+	Status        string    `json:"status"` // "approval_required"
+	PlanID        string    `json:"plan_id"`
+	Digest        string    `json:"digest"`
+	Expires       time.Time `json:"expires"`
+	EffectiveTier string    `json:"effective_tier"`
+	Summary       string    `json:"summary"`
+	ApproveVia    []string  `json:"approve_via"`
+}
+
+// IsWriteTier reports whether t is a plan-gated write tier: reversible, escalation
+// or irreversible.
+func IsWriteTier(t Tier) bool {
+	switch t {
+	case TierReversible, TierEscalation, TierIrreversible:
+		return true
+	}
+	return false
 }
 
 // Env is everything a tool may use at run time.
@@ -388,21 +418,8 @@ func (r *Registry) Add(t Tool) error {
 	default:
 		return fmt.Errorf("tool %s: stage %q is not ga, beta or alpha", m.Name, m.Stage)
 	}
-	switch m.Tier {
-	case TierRead:
-		if (m.Credential != CredRead && m.Credential != CredOptional) || len(m.Scopes) == 0 {
-			return fmt.Errorf("tool %s: read tools use the read credential (or an optional one) and declare scopes", m.Name)
-		}
-	case TierLocal, TierOffline:
-		if m.Credential != CredNone || len(m.Scopes) != 0 {
-			return fmt.Errorf("tool %s: local and offline tools use no credential", m.Name)
-		}
-	case TierPrivilegedRead, TierReversible, TierEscalation, TierIrreversible:
-		// The approval gate arrives in milestone M2. Until then, nothing that writes
-		// (or needs a write-level credential) can be registered.
-		return fmt.Errorf("tool %s: tier %q needs the approval gate (milestone M2)", m.Name, m.Tier)
-	default:
-		return fmt.Errorf("tool %s: unknown tier %q", m.Name, m.Tier)
+	if err := checkTier(m); err != nil {
+		return err
 	}
 	if (m.OpenWorld || len(m.OptionalScopes) > 0) && m.Tier != TierRead {
 		return fmt.Errorf("tool %s: only API tools can be open-world or have optional scopes (only read tools use scopes)", m.Name)
@@ -414,7 +431,7 @@ func (r *Registry) Add(t Tool) error {
 		if !operationRE.MatchString(op) {
 			return fmt.Errorf("tool %s: operation %q must be GET or POST and a path", m.Name, op)
 		}
-		if m.Tier != TierRead {
+		if m.Tier != TierRead && !IsWriteTier(m.Tier) {
 			return fmt.Errorf("tool %s: only API tools call operations", m.Name)
 		}
 	}
@@ -426,6 +443,33 @@ func (r *Registry) Add(t Tool) error {
 	}
 	r.tools[m.Name] = t
 	r.verbs[m.Area+" "+m.Verb] = m.Name
+	return nil
+}
+
+// checkTier refuses a tier whose credential, scopes or operations do not match
+// what it means. A write tier is accepted only with the write credential, a plan
+// receipt and the operations the child may send (design §5.3, §7.1, §9).
+func checkTier(m Meta) error {
+	switch m.Tier {
+	case TierRead:
+		if (m.Credential != CredRead && m.Credential != CredOptional) || len(m.Scopes) == 0 {
+			return fmt.Errorf("tool %s: read tools use the read credential (or an optional one) and declare scopes", m.Name)
+		}
+	case TierLocal, TierOffline:
+		if m.Credential != CredNone || len(m.Scopes) != 0 {
+			return fmt.Errorf("tool %s: local and offline tools use no credential", m.Name)
+		}
+	case TierPrivilegedRead:
+		// A privileged read changes nothing but needs a write-level scope; its
+		// approval path is not part of this slice.
+		return fmt.Errorf("tool %s: tier %q needs the approval gate (milestone M2)", m.Name, m.Tier)
+	case TierReversible, TierEscalation, TierIrreversible:
+		if m.Credential != CredWrite || !m.Plans || len(m.Operations) == 0 {
+			return fmt.Errorf("tool %s: a write tier needs the write credential, plans and at least one operation", m.Name)
+		}
+	default:
+		return fmt.Errorf("tool %s: unknown tier %q", m.Name, m.Tier)
+	}
 	return nil
 }
 
@@ -557,9 +601,18 @@ func (r *Registry) All() []Tool {
 	return out
 }
 
-// Profile returns the tools an MCP profile advertises (spec §5.4). Profiles are a
-// context-budget control on stdio, not a security boundary.
+// Profile returns the tools an MCP profile advertises (spec §5.4), assuming a
+// write credential is configured. Profiles are a context-budget control on stdio,
+// not a security boundary.
 func (r *Registry) Profile(profile string, enableAlpha bool) ([]Tool, error) {
+	return r.ProfileWith(profile, enableAlpha, true)
+}
+
+// ProfileWith returns the tools a profile advertises. writeEnabled says whether
+// the selected context has a write credential: without one, write tools are
+// hidden from MCP (design §7.1). The CLI keeps them and answers
+// credential_class_disabled when one runs.
+func (r *Registry) ProfileWith(profile string, enableAlpha, writeEnabled bool) ([]Tool, error) {
 	switch profile {
 	case "", "reads", "core", "full":
 	default:
@@ -570,8 +623,12 @@ func (r *Registry) Profile(profile string, enableAlpha bool) ([]Tool, error) {
 		if t.Meta.Stage == StageAlpha && !enableAlpha {
 			continue
 		}
+		write := IsWriteTier(t.Meta.Tier)
+		if write && !writeEnabled {
+			continue
+		}
 		if profile == "" || profile == "reads" {
-			if t.Meta.Tier != TierRead && t.Meta.Tier != TierLocal && t.Meta.Tier != TierOffline {
+			if write || t.Meta.Tier != TierRead && t.Meta.Tier != TierLocal && t.Meta.Tier != TierOffline {
 				continue
 			}
 		}
