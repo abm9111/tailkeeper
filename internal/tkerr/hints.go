@@ -44,6 +44,9 @@ var programHints = map[Code]string{
 	LocalRateLimited:        "Wait a minute, then retry once: local commands are limited to 30 per minute.",
 	LocalCommandFailed:      "Read the message and do not retry the same call unchanged.",
 
+	SignatureRequired: "Do not retry: present a signature from a key in allowed_signers, in the tailkeeper-plan namespace.",
+	SignatureInvalid:  "Do not retry: the signature is malformed or the security key was not touched; sign the plan again.",
+
 	PlanExpired: "Do not retry: the plan is older than its lifetime; make a new plan from the current state.",
 	PlanUsed:    "Do not retry: a plan runs once; make a new plan for another change.",
 	PlanInvalid: "Do not retry: the plan file is missing, malformed or altered; make a new plan.",

@@ -1368,6 +1368,7 @@ Every error carries a code, a message and the one action that fixes it. API erro
 | `validation_failed` | HTTP 400 (not in policy mode, where the strict reader of §12.2 reads a 400 as a `rejected` or `unknown` result), unparsable input, failed AWS role validation (422), a proposal or patch the tripwire matches (refused before it is sent), a pseudonym that matches no user or several | 2 |
 | `tests_failed` | ACL tests, SSH tests or invariants failed (in `acl apply` pre-checks; `acl_test` and `acl_validate` return a typed `fail` instead, with Tailscale's reasons, which the CLI maps to exit 9, scheduled runs included) | 9 |
 | `signature_required` | The plan carries the signature-required flag and no valid signature was presented | 3 |
+| `signature_invalid` | The signature is malformed or a security key signed without user presence | 3 |
 | `daemon_unavailable` | Hardened mode: the socket is missing or `tailkeeperd` is not running | 5 |
 | `payment_required` | HTTP 402: plan or billing state; message says which change | 1 |
 | `feature_unavailable` | Plan-gated or unsupported (404 where documented) | 1 |

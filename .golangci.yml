@@ -93,6 +93,14 @@ linters:
         text: G204
         source: 'exec\.CommandContext\(ctx, path, args\.\.\.\)'
 
+      # G204 (subprocess with variable arguments): the signer runs ssh-keygen at the
+      # absolute path the configuration names (spec §8.2), with a fixed argument
+      # list and the plan bytes on stdin, without a shell.
+      - path: internal/signer/keygen\.go
+        linters: [gosec]
+        text: G204
+        source: 'exec\.CommandContext\(ctx, k\.Path, args\.\.\.\)'
+
       # G204 (subprocess with variable arguments): the exec provider's command is
       # the owner's configuration (spec §7.3), and the process replaces itself with
       # it, with no shell.

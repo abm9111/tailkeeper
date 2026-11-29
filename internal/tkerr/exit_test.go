@@ -95,6 +95,9 @@ var wantExit = map[Code]int{
 	LocalRateLimited:        1,
 	LocalCommandFailed:      1,
 
+	SignatureRequired: 3,
+	SignatureInvalid:  3,
+
 	PlanExpired: 4,
 	PlanUsed:    4,
 	PlanInvalid: 4,
