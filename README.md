@@ -167,6 +167,7 @@ Put `TAILKEEPER_PRIVACY_KEY`, 64 hexadecimal characters (`openssl rand -hex 32`)
 | `contexts.<name>.credentials.read.clientId` | `oidc`: the federated identity's client ID (not a credential; the GitHub Actions recipe keeps it in an environment secret anyway, so that no log shows it) |
 | `contexts.<name>.credentials.read.audience` | `oidc`: the token's audience; `api.tailscale.com/<clientId>` when left out |
 | `contexts.<name>.credentials.read.tokenFile` | `oidc`: the absolute path of a file that holds the identity token |
+| `contexts.<name>.credentials.write` | a provider block for the write class; `exec` or `oidc` only. The write secret reaches only the child that runs a plan's steps |
 | `defaultContext` | the context to use when none is named |
 | `local.tailscaleBinary` | absolute path of the `tailscale` CLI; otherwise the first of its usual install locations that exists |
 | `local.socket` | absolute path of tailscaled's socket, passed to the CLI as `--socket` |
@@ -176,6 +177,10 @@ Put `TAILKEEPER_PRIVACY_KEY`, 64 hexadecimal characters (`openssl rand -hex 32`)
 | `audit.reads` | `metadata` (the default: which tool ran, for whom, how much it returned) or `none`. The security assessment records every source it reads, before and after, in the audit log, so with `none` it refuses to run and says to set `metadata` |
 | `acl.invariantsFile` | absolute path of the invariants file (a HuJSON object with `tests` and `sshTests` and nothing else) that `acl_validate` and `acl validate` add to every validation, the live policy's included; unset by default (`--invariants FILE` replaces it for one command, `--no-invariants` leaves it out). It must be a regular file that you own, in a directory you own, and writable by no one else (on Windows only the regular file is checked). A path that is set and cannot be read fails every call that uses it: `config_invalid` for a file that is missing or unreadable, `config_unsafe` for the wrong owner or mode, both exit 6. A 0.5.0 binary refuses this key, so set it in a context only 0.6.0 uses |
 | `acl.validatePerMinute` | a whole number from 1 to 120 (default 30): how many policy validation requests one tailkeeper process decides to send per minute (a retry of a request takes no token). A 0.5.0 binary refuses this key |
+| `gate.allowedSigners` | absolute path of the `allowed_signers` file plan signatures are verified against (M2) |
+| `gate.minAssurance.<name>` | the weakest assurance accepted for a tier or tool: `presence` or `session` in this slice; a lower level is refused at load |
+| `gate.sshKeygen` | absolute path of `ssh-keygen`; `/usr/bin/ssh-keygen` when left out (M2) |
+| `gate.plansDir` | absolute path of the directory that holds plans; `<state>/plans` when left out (M2) |
 | `personalData` | `mask` (the default) or `show` |
 
 The context is chosen by `--context NAME` (before the command, or after `mcp`), then `TAILKEEPER_CONTEXT`, then `defaultContext`, then the only context there is. A system configuration, `/etc/tailkeeper/config.hujson` (Windows: `%ProgramData%\tailkeeper\config.hujson`), wins outright over yours; `doctor` says which file it read. Your configuration lives at `~/Library/Application Support/tailkeeper/config.hujson` (macOS), `$XDG_CONFIG_HOME/tailkeeper/config.hujson`, by default `~/.config/tailkeeper/config.hujson` (Linux), or `%AppData%\tailkeeper\config.hujson` (Windows). The audit log is `~/Library/Logs/tailkeeper/audit.jsonl` (macOS), `$XDG_STATE_HOME/tailkeeper/audit.jsonl`, by default `~/.local/state/tailkeeper/audit.jsonl` (Linux), or `%LocalAppData%\tailkeeper\audit.jsonl` (Windows).

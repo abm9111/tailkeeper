@@ -32,6 +32,7 @@ type Config struct {
 	MCP            MCP                `json:"mcp,omitzero"`
 	Audit          Audit              `json:"audit,omitzero"`
 	ACL            ACL                `json:"acl,omitzero"`
+	Gate           Gate               `json:"gate,omitzero"`
 	// PersonalData is "mask" (the default) or "show": whether tool results carry
 	// login names, display names, email addresses and public IP addresses whole
 	// (spec Appendix C).
@@ -50,10 +51,28 @@ type Context struct {
 	Credentials Credentials `json:"credentials"`
 }
 
-// Credentials per class. M1 implements the read class only.
+// Credentials per class. The read class is resident; the write class is resolved
+// only in the child that performs a plan's steps (spec §7.1).
 type Credentials struct {
-	Read Provider `json:"read"`
+	Read  Provider  `json:"read"`
+	Write *Provider `json:"write,omitempty"`
 }
+
+// Gate holds the settings of the approval gate (spec §8, §9).
+type Gate struct {
+	AllowedSigners string            `json:"allowedSigners,omitempty"` // absolute; the signer file
+	MinAssurance   map[string]string `json:"minAssurance,omitempty"`   // tier -> presence|session
+	SSHKeygen      string            `json:"sshKeygen,omitempty"`      // absolute; /usr/bin/ssh-keygen when empty
+	PlansDir       string            `json:"plansDir,omitempty"`       // absolute; <state>/plans when empty
+}
+
+// The assurance levels gate.minAssurance may name in this slice. Lower levels
+// (identity, host, automation) are refused at load: no approver that gives them
+// exists yet.
+const (
+	AssurancePresence = "presence"
+	AssuranceSession  = "session"
+)
 
 // Provider says where a credential comes from (spec §7.3).
 type Provider struct {
@@ -152,14 +171,10 @@ func Parse(data []byte) (Config, error) {
 
 // Validate checks every field that can be checked without touching the system.
 func (c Config) Validate() error {
-	if len(c.Contexts) == 0 {
-		return invalid("at least one context is required under \"contexts\"")
+	names, err := c.contextNames()
+	if err != nil {
+		return err
 	}
-	names := make([]string, 0, len(c.Contexts))
-	for name := range c.Contexts {
-		names = append(names, name)
-	}
-	sort.Strings(names)
 	for _, name := range names {
 		ctx := c.Contexts[name]
 		if !contextNameRE.MatchString(name) {
@@ -168,7 +183,7 @@ func (c Config) Validate() error {
 		if ctx.TailnetID == "-" || !tailnetIDRE.MatchString(ctx.TailnetID) {
 			return invalid(fmt.Sprintf("context %q: tailnetId must be the explicit tailnet ID (never \"-\")", name))
 		}
-		if err := ctx.Credentials.Read.validate(name + ".credentials.read"); err != nil {
+		if err := ctx.Credentials.validate(name + ".credentials"); err != nil {
 			return err
 		}
 	}
@@ -198,11 +213,39 @@ func (c Config) Validate() error {
 	if n := c.ACL.ValidatePerMinute; n != nil && (*n < MinValidatePerMinute || *n > MaxValidatePerMinute) {
 		return invalid(fmt.Sprintf("acl.validatePerMinute must be a whole number from %d to %d", MinValidatePerMinute, MaxValidatePerMinute))
 	}
+	if err := c.validateGate(); err != nil {
+		return err
+	}
 	if c.Local.TailscaleBinary != "" && !filepath.IsAbs(c.Local.TailscaleBinary) {
 		return invalid("local.tailscaleBinary must be an absolute path")
 	}
 	if c.Local.Socket != "" && !filepath.IsAbs(c.Local.Socket) {
 		return invalid("local.socket must be an absolute path")
+	}
+	return nil
+}
+
+// contextNames returns the configured context names in sorted order, refusing a
+// configuration with none.
+func (c Config) contextNames() ([]string, error) {
+	if len(c.Contexts) == 0 {
+		return nil, invalid("at least one context is required under \"contexts\"")
+	}
+	names := make([]string, 0, len(c.Contexts))
+	for name := range c.Contexts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// validate checks every class of the context's credentials.
+func (c Credentials) validate(where string) error {
+	if err := c.Read.validate(where + ".read"); err != nil {
+		return err
+	}
+	if c.Write != nil {
+		return c.Write.validateWrite(where + ".write")
 	}
 	return nil
 }
@@ -240,6 +283,46 @@ func (p Provider) validate(where string) error {
 		return invalid(fmt.Sprintf("%s: provider %q must be env, file, exec or oidc", where, p.Provider))
 	}
 	return nil
+}
+
+// validateGate checks the paths and assurance levels of the gate block.
+func (c Config) validateGate() error {
+	for _, p := range []struct{ key, path string }{
+		{"gate.allowedSigners", c.Gate.AllowedSigners},
+		{"gate.sshKeygen", c.Gate.SSHKeygen},
+		{"gate.plansDir", c.Gate.PlansDir},
+	} {
+		if p.path != "" && !filepath.IsAbs(p.path) {
+			return invalid(p.key + " must be an absolute path")
+		}
+	}
+	tiers := make([]string, 0, len(c.Gate.MinAssurance))
+	for tier := range c.Gate.MinAssurance {
+		tiers = append(tiers, tier)
+	}
+	sort.Strings(tiers)
+	for _, tier := range tiers {
+		switch level := c.Gate.MinAssurance[tier]; level {
+		case AssurancePresence, AssuranceSession:
+		default:
+			return invalid(fmt.Sprintf("gate.minAssurance.%s %q must be presence or session", tier, level))
+		}
+	}
+	return nil
+}
+
+// validateWrite checks a write provider. Only exec and oidc keep the secret out of
+// the resident process in this slice: an environment variable or a file the parent
+// reads would put the write credential where every read is already served from.
+func (p Provider) validateWrite(where string) error {
+	switch p.Provider {
+	case "exec", "oidc":
+		return p.validate(where)
+	case "env", "file":
+		return invalid(where + ": the write provider must be exec or oidc: a write secret never sits in the environment or in a file the parent reads")
+	default:
+		return invalid(fmt.Sprintf("%s: provider %q must be exec or oidc", where, p.Provider))
+	}
 }
 
 func invalid(msg string) error {
