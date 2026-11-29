@@ -168,3 +168,29 @@ func TestUnreadableKillSwitchStops(t *testing.T) {
 		t.Errorf("KillSwitchOn = %v, %v, want on with an error", on, kerr)
 	}
 }
+
+func touchIDApproval() plan.Approval {
+	return plan.Approval{Approver: "touchid", Principal: "touchid:0123456789abcdef",
+		Assurance: "presence", At: now.Add(-time.Minute)}
+}
+
+// The Touch ID approver is the second kind the gate accepts: a presence
+// approval for an escalation plan passes exactly as a signature approval does.
+func TestTouchIDApproverPassesGate(t *testing.T) {
+	if err := gate.Check(approved(), touchIDApproval(), now, config.Gate{}, t.TempDir()); err != nil {
+		t.Fatalf("Check with a touchid approval = %v, want nil", err)
+	}
+}
+
+// A key-P approval is session assurance and stops at a presence minimum. The
+// refusal must be the assurance comparison, not the approver name.
+func TestTouchIDSessionBelowPresenceMinimumStops(t *testing.T) {
+	a := touchIDApproval()
+	a.Assurance = "session"
+	cfg := config.Gate{MinAssurance: map[string]string{"escalation": config.AssurancePresence}}
+	err := gate.Check(approved(), a, now, cfg, t.TempDir())
+	e := wantCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "below the minimum") {
+		t.Errorf("message %q does not say the touchid approval's assurance is below the minimum", e.Message)
+	}
+}

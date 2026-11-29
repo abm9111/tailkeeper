@@ -94,7 +94,7 @@ cover: cover-pkg
 # figure above would hide. Each package is measured on its own, with only its own tests.
 # Fails closed: a package with no statements in its profile, or whose tests fail, fails
 # the target.
-COVER_PKGS    ?= ./internal/acl ./internal/guard ./internal/securitypack ./internal/releasebundle ./internal/executor ./internal/signer ./internal/plan ./internal/gate
+COVER_PKGS    ?= ./internal/acl ./internal/guard ./internal/securitypack ./internal/releasebundle ./internal/executor ./internal/signer ./internal/plan ./internal/gate ./internal/approver
 COVER_PKG_MIN ?= 95
 
 cover-pkg:
