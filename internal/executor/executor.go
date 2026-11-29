@@ -64,7 +64,7 @@ func ApplyWith(ctx context.Context, a App, st plan.Store, id string, spawn Spawn
 		return plan.Plan{}, err
 	}
 	gateCfg, stateDir := a.GateConfig()
-	if err := gate.Check(p, time.Now(), gateCfg, stateDir); err != nil {
+	if err := gate.Check(p, planApproval(p), time.Now(), gateCfg, stateDir); err != nil {
 		return plan.Plan{}, err
 	}
 	if err := st.MarkUsed(id); err != nil {
@@ -171,7 +171,7 @@ func RunChildWith(ctx context.Context, cfg *config.Loaded, st plan.Store, id str
 	if err != nil {
 		return failed(codeOf(err))
 	}
-	if err := gate.Check(p, time.Now(), cfg.Config.Gate, cfg.Dirs.State); err != nil {
+	if err := gate.Check(p, planApproval(p), time.Now(), cfg.Config.Gate, cfg.Dirs.State); err != nil {
 		return failed(codeOf(err))
 	}
 	return runStep(ctx, cfg, p, getenv, opt)
@@ -281,6 +281,17 @@ func sameTags(a, b []string) bool {
 	sort.Strings(x)
 	sort.Strings(y)
 	return slices.Equal(x, y)
+}
+
+// planApproval is the approval a plan carries today. Task 13 replaces it with the
+// result of verifying the signature beside the plan; until then it keeps the
+// parent and child passing an approval to gate.Check rather than letting the gate
+// read the plan file.
+func planApproval(p plan.Plan) plan.Approval {
+	if p.Approval == nil {
+		return plan.Approval{}
+	}
+	return *p.Approval
 }
 
 func failed(detail string) plan.Result {

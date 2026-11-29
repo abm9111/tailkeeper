@@ -132,15 +132,16 @@ func (s *stubApp) GateConfig() (config.Gate, string)      { return s.gate, s.sta
 func (s *stubApp) WriteProvider() (config.Provider, bool) { return s.provider, true }
 func (s *stubApp) ContextName() string                    { return "p" }
 
-func newStub() *stubApp {
-	return &stubApp{provider: config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}}, state: ""}
+func newStub(t *testing.T) *stubApp {
+	t.Helper()
+	return &stubApp{provider: config.Provider{Provider: "exec", Command: []string{"/usr/bin/env", "--"}}, state: t.TempDir()}
 }
 
 func TestApplyRefusesUnsignedPlan(t *testing.T) {
 	st := testStore(t)
 	approvedPlan(t, st, false, []string{"tag:a"}, []string{"tag:b"})
 	spawned := 0
-	a := newStub()
+	a := newStub(t)
 	_, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab",
 		func(context.Context, []string, string, []string) ([]byte, error) {
 			spawned++
@@ -163,7 +164,7 @@ func TestChildRechecksTheGate(t *testing.T) {
 	cfg := testConfig(t)
 	st := testStore(t)
 	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
-	a := newStub()
+	a := newStub(t)
 	a.state = cfg.Dirs.State
 	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, error) {
 		if err := writeFile(gate.KillSwitchPath(cfg.Dirs.State)); err != nil {
@@ -269,7 +270,7 @@ func TestSecondApplyIsPlanUsed(t *testing.T) {
 	cfg := testConfig(t)
 	st := testStore(t)
 	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
-	a := newStub()
+	a := newStub(t)
 	spawn := func(ctx context.Context, _ []string, _ string, _ []string) ([]byte, error) {
 		return childOutput(ctx, cfg, st, "0123456789ab", f), nil
 	}
@@ -311,7 +312,7 @@ func TestIntentFailureMeansNoWrite(t *testing.T) {
 	f.SetDevice(childDevice, []string{"tag:a"})
 	st := testStore(t)
 	approvedPlan(t, st, true, []string{"tag:a"}, []string{"tag:b"})
-	a := newStub()
+	a := newStub(t)
 	a.intentErr = errors.New("the audit log is full")
 	spawned := 0
 	_, err := executor.ApplyWith(context.Background(), a, st, "0123456789ab",

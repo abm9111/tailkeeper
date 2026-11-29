@@ -302,6 +302,11 @@ func (c Config) validateGate() error {
 	}
 	sort.Strings(tiers)
 	for _, tier := range tiers {
+		switch tier {
+		case "reversible", "escalation", "irreversible", "privileged_read":
+		default:
+			return invalid(fmt.Sprintf("gate.minAssurance.%s names no tier that needs an assurance", tier))
+		}
 		switch level := c.Gate.MinAssurance[tier]; level {
 		case AssurancePresence, AssuranceSession:
 		default:

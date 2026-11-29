@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/abm9111/tailkeeper/internal/creds"
+	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
 // The read client keeps the guard it had: it sends GET, and POST to its own
@@ -72,5 +73,52 @@ func TestWriterGuardAllowsOnlyListedOperations(t *testing.T) {
 		if !c.allowed && (err == nil || !strings.Contains(err.Error(), "refuses")) {
 			t.Errorf("%s %s: err = %v", c.method, c.path, err)
 		}
+	}
+}
+
+func newGuardedWriter(t *testing.T, rec *recordingTransport, scopes, allowed []string) *Writer {
+	t.Helper()
+	w, err := NewWriter(context.Background(), "T1234CNTRL",
+		creds.Write{Kind: creds.KindOAuth, ClientID: "test-client-id", ClientSecret: creds.NewSecret("test-client-secret")},
+		scopes, nil, allowed, Options{BaseURL: "https://api.example.test", Transport: rec, Retries: -1})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	return w
+}
+
+// The guard is installed by NewWriter, not only reachable as a bare writeGuard. An
+// operation the plan did not list never reaches the transport.
+func TestWriterThroughNewWriterRefusesAnUnlistedPost(t *testing.T) {
+	// The writer itself refuses a plan with no scopes: without that check there
+	// would be a token request that cannot be narrowed to the plan.
+	if _, err := NewWriter(context.Background(), "T1234CNTRL",
+		creds.Write{Kind: creds.KindOAuth, ClientID: "test-client-id", ClientSecret: creds.NewSecret("test-client-secret")},
+		nil, nil, nil, Options{BaseURL: "https://api.example.test", Retries: -1}); err == nil {
+		t.Fatal("NewWriter accepted a plan with no scopes")
+	}
+	rec := &recordingTransport{}
+	w := newGuardedWriter(t, rec, []string{"devices:core"}, []string{"POST " + Path("device/%s/tags", "nAAAA11CNTRL")})
+	_, err := w.do(context.Background(), http.MethodPost, w.base.String()+Path("device/%s/tags", "nBBBB22CNTRL"),
+		[]byte(`{"tags":["tag:test"]}`), "application/json", "application/json", func(io.Reader, *http.Response) error { return nil })
+	if err == nil {
+		t.Fatal("an unlisted POST was sent")
+	}
+	if e := tkerr.From(err); e == nil || e.Code != tkerr.Internal {
+		t.Errorf("err = %v, want an internal refusal reported as a tailkeeper bug", err)
+	}
+	if len(rec.sent) != 0 {
+		t.Errorf("the unlisted POST reached the transport: %v", rec.sent)
+	}
+}
+
+// A plan names at least one scope; a writer with none would ask for a token it
+// cannot narrow to the plan.
+func TestNewWriterRefusesNoScopes(t *testing.T) {
+	_, err := NewWriter(context.Background(), "T1234CNTRL",
+		creds.Write{Kind: creds.KindOAuth, ClientID: "test-client-id", ClientSecret: creds.NewSecret("test-client-secret")},
+		nil, nil, nil, Options{BaseURL: "https://api.example.test", Retries: -1})
+	if e := tkerr.From(err); e == nil || e.Code != tkerr.Internal {
+		t.Fatalf("NewWriter with no scopes = %v, want an internal refusal", err)
 	}
 }

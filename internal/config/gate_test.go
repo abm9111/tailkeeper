@@ -2,7 +2,9 @@ package config
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -100,6 +102,43 @@ func TestGatePathsMustBeAbsolute(t *testing.T) {
 	}
 	if c.Gate.AllowedSigners != paths.signers || c.Gate.SSHKeygen != paths.keygen || c.Gate.PlansDir != paths.plans {
 		t.Errorf("gate = %+v, want %+v", c.Gate, paths)
+	}
+}
+
+// gate.minAssurance may name only a tier that needs an assurance. A typo would
+// otherwise be silently ignored, leaving a write tier at its default.
+func TestMinAssuranceRefusesAnUnknownTier(t *testing.T) {
+	for _, tier := range []string{"reversible", "escalation", "irreversible", "privileged_read"} {
+		if _, err := Parse(configWithContext(`,"gate":{"minAssurance":{"` + tier + `":"session"}}`)); err != nil {
+			t.Errorf("%s: %v", tier, err)
+		}
+	}
+	_, err := Parse(configWithContext(`,"gate":{"minAssurance":{"escalations":"session"}}`))
+	e, ok := tkerr.As(err)
+	if !ok || e.Code != tkerr.ConfigInvalid || !strings.Contains(e.Message, "escalations") {
+		t.Errorf("err = %v, want config_invalid naming the unknown tier", err)
+	}
+}
+
+// The kill switch and the default plans directory live under a fixed state path.
+// XDG_STATE_HOME is the developer's shell's variable: a write gate that moved with
+// it would move its own kill switch.
+func TestDefaultDirsStateIgnoresXDGStateHome(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "xdg-state"))
+	dirs, err := DefaultDirs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, ".local", "state", "tailkeeper")
+	if runtime.GOOS == "darwin" {
+		want = filepath.Join(home, "Library", "Application Support", "tailkeeper", "state")
+	}
+	if dirs.State != want {
+		t.Errorf("Dirs.State = %q, want %q", dirs.State, want)
 	}
 }
 

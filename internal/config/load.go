@@ -19,11 +19,18 @@ type Dirs struct {
 	Logs   string // audit log
 }
 
-// DefaultDirs returns the platform directories of spec §15.
+// DefaultDirs returns the platform directories of spec §15. State, which holds the
+// kill switch and the default plans directory, is fixed: it comes from the home
+// directory only and never from XDG_STATE_HOME or another variable, so an
+// environment a process happens to run with cannot move the gate's own kill switch.
 func DefaultDirs() (Dirs, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return Dirs{}, tkerr.Wrap(tkerr.ConfigInvalid, err, "cannot determine the home directory", "")
+	}
+	state := filepath.Join(home, ".local", "state", "tailkeeper")
+	if runtime.GOOS == "darwin" {
+		state = filepath.Join(home, "Library", "Application Support", "tailkeeper", "state")
 	}
 	switch runtime.GOOS {
 	case "darwin":
@@ -31,7 +38,7 @@ func DefaultDirs() (Dirs, error) {
 		return Dirs{
 			System: "/etc/tailkeeper",
 			User:   app,
-			State:  app,
+			State:  state,
 			Logs:   filepath.Join(home, "Library", "Logs", "tailkeeper"),
 		}, nil
 	case "windows":
@@ -44,7 +51,7 @@ func DefaultDirs() (Dirs, error) {
 		return Dirs{
 			System: filepath.Join(pd, "tailkeeper"),
 			User:   filepath.Join(ad, "tailkeeper"),
-			State:  filepath.Join(lad, "tailkeeper"),
+			State:  state,
 			Logs:   filepath.Join(lad, "tailkeeper"),
 		}, nil
 	default:
@@ -52,15 +59,15 @@ func DefaultDirs() (Dirs, error) {
 		if cfg == "" {
 			cfg = filepath.Join(home, ".config")
 		}
-		state := os.Getenv("XDG_STATE_HOME")
-		if state == "" {
-			state = filepath.Join(home, ".local", "state")
+		logState := os.Getenv("XDG_STATE_HOME")
+		if logState == "" {
+			logState = filepath.Join(home, ".local", "state")
 		}
 		return Dirs{
 			System: "/etc/tailkeeper",
 			User:   filepath.Join(cfg, "tailkeeper"),
-			State:  filepath.Join(state, "tailkeeper"),
-			Logs:   filepath.Join(state, "tailkeeper"),
+			State:  state,
+			Logs:   filepath.Join(logState, "tailkeeper"),
 		}, nil
 	}
 }

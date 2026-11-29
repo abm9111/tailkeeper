@@ -56,6 +56,10 @@ func NewWriter(ctx context.Context, tailnet string, cred creds.Write, scopes, ta
 	if err != nil || base.Scheme == "" || base.Host == "" {
 		return nil, tkerr.New(tkerr.ConfigInvalid, "invalid API base URL", "")
 	}
+	if len(scopes) == 0 {
+		return nil, tkerr.New(tkerr.Internal, "the plan lists no scopes, so its token cannot be narrowed to it",
+			"this is a tailkeeper bug; report it")
+	}
 	opt = writerDefaults(opt)
 	allowedOps, err := writerOperations(allowed)
 	if err != nil {

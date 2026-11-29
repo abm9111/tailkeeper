@@ -72,3 +72,30 @@ func TestWriterTokenRequestCarriesScopeAndTags(t *testing.T) {
 		t.Errorf("token request grant_type = %q, want client_credentials", got)
 	}
 }
+
+// A write client never follows a redirect: the bearer is attached by the
+// transport, so a followed redirect would carry it to whatever host the answer
+// names. The redirect is reported, not chased.
+func TestWriterDoesNotFollowARedirect(t *testing.T) {
+	// A writer with no scopes is refused before the redirect can matter.
+	if _, err := api.NewWriter(context.Background(), apitest.Tailnet,
+		creds.Write{Kind: creds.KindOAuth, ClientID: apitest.ClientID, ClientSecret: creds.NewSecret(apitest.ClientSecret), Provider: "exec"},
+		nil, nil, nil, api.Options{BaseURL: "https://api.example.test", Retries: -1}); err == nil {
+		t.Fatal("NewWriter accepted a plan with no scopes")
+	}
+	f := apitest.New(t)
+	f.Scope = "devices:core"
+	devicePath := api.Path("device/%s", writerDevice)
+	f.Raw(http.MethodGet, devicePath, http.StatusFound, "", map[string]string{"Location": "/api/v2/elsewhere"})
+	f.Handle(http.MethodGet, "/api/v2/elsewhere", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	w := newWriter(t, f, []string{"devices:core"}, nil, nil)
+	if _, err := w.DeviceTags(context.Background(), writerDevice); err == nil {
+		t.Fatal("a 302 was accepted as a tag read")
+	}
+	requests := f.Requests()
+	if len(requests) != 1 || requests[0].Path != devicePath {
+		t.Errorf("requests = %+v, want exactly the one GET and no followed redirect", requests)
+	}
+}

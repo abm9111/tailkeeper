@@ -133,3 +133,74 @@ func TestResultLineRecordsStatusWithoutDetail(t *testing.T) {
 		t.Errorf("result line %q carries the result detail", line)
 	}
 }
+
+// The write records name the PLAN's context and tailnet, not whichever context
+// this process happens to have selected: the line says where the change goes.
+func TestWriteRecordsCarryThePlansContextAndTailnet(t *testing.T) {
+	a, path := auditApp(t)
+	p := intentPlan()
+	p.Context = a.Context
+	p.TailnetID = "T9999CNTRL"
+	if err := a.RecordIntent(p); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), p.TailnetID) {
+		t.Errorf("the intent line does not carry the plan's tailnet %s: %s", p.TailnetID, data)
+	}
+}
+
+// A plan for another context is refused before any write: the audit line would
+// otherwise name a change this process did not select.
+func TestRecordIntentRefusesADifferentContext(t *testing.T) {
+	a, _ := auditApp(t)
+	a.Context = "another"
+	err := a.RecordIntent(intentPlan())
+	e := tkerr.From(err)
+	if e == nil || e.Code != tkerr.ConfigInvalid {
+		t.Fatalf("RecordIntent with a plan for another context = %v, want config_invalid", err)
+	}
+}
+
+// A write is always recorded: audit.reads "none" turns off read lines, not the
+// write-ahead intent.
+func TestRecordIntentRefusesAuditReadsNone(t *testing.T) {
+	a, _ := auditApp(t)
+	a.AuditReads = "none"
+	err := a.RecordIntent(intentPlan())
+	e := tkerr.From(err)
+	if e == nil || e.Code != tkerr.ConfigInvalid {
+		t.Fatalf("RecordIntent with audit.reads none = %v, want config_invalid", err)
+	}
+}
+
+func TestRecordIntentRefusesWithoutAnAuditLog(t *testing.T) {
+	a, _ := auditApp(t)
+	a.Audit = nil
+	err := a.RecordIntent(intentPlan())
+	e := tkerr.From(err)
+	if e == nil || e.Code != tkerr.AuditUnavailable {
+		t.Fatalf("RecordIntent without a log = %v, want audit_unavailable", err)
+	}
+}
+
+// RecordResult waits longer for the log's lock but puts the previous wait back:
+// the next read must not inherit thirty seconds.
+func TestRecordResultRestoresTheLockWait(t *testing.T) {
+	a, _ := auditApp(t)
+	const previous = 7 * time.Second
+	a.Audit.SetLockWait(previous)
+	p := intentPlan()
+	if err := a.RecordIntent(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RecordResult(p, plan.Result{Step: 0, Status: "applied", HTTPStatus: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Audit.LockWait(); got != previous {
+		t.Errorf("lock wait after RecordResult = %s, want %s", got, previous)
+	}
+}

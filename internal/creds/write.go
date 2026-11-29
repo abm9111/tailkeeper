@@ -54,11 +54,11 @@ func ResolveWrite(ctx context.Context, p config.Provider, sys System) (Write, er
 		return Write{Kind: r.Kind, ClientID: r.ClientID, IDToken: r.IDToken, Provider: "oidc"}, nil
 	case "env":
 		return Write{}, tkerr.New(tkerr.ConfigInvalid,
-			"the write credential's env provider is not allowed: an environment variable puts the write secret in the resident process",
+			"the write credential's env provider is refused before any variable or file is read: an environment variable puts the write secret in the resident process",
 			"configure the write provider as exec (a wrapper injects the secret into the child) or oidc")
 	case "file":
 		return Write{}, tkerr.New(tkerr.ConfigInvalid,
-			"the write credential's file provider is not allowed outside hardened mode",
+			"the write credential's file provider is refused before any variable or file is read: a file the resident process reads is not hardened mode",
 			"configure the write provider as exec or oidc")
 	}
 	return Write{}, tkerr.New(tkerr.ConfigInvalid, fmt.Sprintf("unknown provider %q", p.Provider), "")

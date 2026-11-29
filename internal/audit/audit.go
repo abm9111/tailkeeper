@@ -111,6 +111,10 @@ func (l *Log) Path() string { return l.path }
 // restores the default of 2 seconds.
 func (l *Log) SetLockWait(d time.Duration) { l.lockWait.Store(int64(d)) }
 
+// LockWait returns the wait Append uses for the lock: the value SetLockWait set,
+// or the two-second default when none was set.
+func (l *Log) LockWait() time.Duration { return l.wait() }
+
 // wait is the lock wait Append uses.
 func (l *Log) wait() time.Duration {
 	if d := time.Duration(l.lockWait.Load()); d != 0 {

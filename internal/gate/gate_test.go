@@ -2,6 +2,7 @@ package gate_test
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,11 @@ import (
 
 var now = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 
+func approval() plan.Approval {
+	return plan.Approval{Approver: "signature", Principal: "owner@example.com",
+		Assurance: "presence", At: now.Add(-time.Minute)}
+}
+
 func approved() plan.Plan {
 	return plan.Plan{
 		Version:       plan.Version,
@@ -21,8 +27,6 @@ func approved() plan.Plan {
 		EffectiveTier: "escalation",
 		Expires:       now.Add(time.Hour),
 		Steps:         []plan.Step{{Tool: "device_set_tags", Tier: "escalation"}},
-		Approval: &plan.Approval{Approver: "signature", Principal: "owner@example.com",
-			Assurance: "presence", At: now.Add(-time.Minute)},
 	}
 }
 
@@ -43,32 +47,83 @@ func TestKillSwitchStopsAnApprovedPlan(t *testing.T) {
 	if err := os.WriteFile(gate.KillSwitchPath(dir), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err := gate.Check(approved(), now, config.Gate{}, dir)
+	err := gate.Check(approved(), approval(), now, config.Gate{}, dir)
+	_ = wantCode(t, err, tkerr.KillSwitch)
+}
+
+// A dangling symbolic link is present: the owner put an entry there, so writes stop
+// rather than a lookup that follows the link saying the marker is gone.
+func TestDanglingKillSwitchSymlinkStops(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, "missing"), gate.KillSwitchPath(dir)); err != nil {
+		t.Skipf("this file system cannot make a symbolic link: %v", err)
+	}
+	err := gate.Check(approved(), approval(), now, config.Gate{}, dir)
+	_ = wantCode(t, err, tkerr.KillSwitch)
+}
+
+// There is no gate without a state directory: a check that cannot look for the
+// kill switch fails closed.
+func TestEmptyStateDirectoryStops(t *testing.T) {
+	err := gate.Check(approved(), approval(), now, config.Gate{}, "")
 	_ = wantCode(t, err, tkerr.KillSwitch)
 }
 
 func TestExpiredApprovalStops(t *testing.T) {
 	p := approved()
 	p.Expires = now.Add(-time.Second)
-	err := gate.Check(p, now, config.Gate{}, t.TempDir())
+	err := gate.Check(p, approval(), now, config.Gate{}, t.TempDir())
 	_ = wantCode(t, err, tkerr.PlanExpired)
 }
 
-func TestSessionBelowPresenceMinimumStops(t *testing.T) {
+// The approval is the one the signer verified; a plan file's own Approval field is
+// never consulted, so a plan that carries one without a verified signature is
+// stopped.
+func TestPlanApprovalFieldIsNotAnApproval(t *testing.T) {
 	p := approved()
-	p.Approval.Assurance = "session"
+	p.Approval = &plan.Approval{Approver: "signature", Principal: "owner@example.com", Assurance: "presence"}
+	err := gate.Check(p, plan.Approval{}, now, config.Gate{}, t.TempDir())
+	_ = wantCode(t, err, tkerr.SignatureRequired)
+}
+
+func TestSessionBelowPresenceMinimumStops(t *testing.T) {
+	a := approval()
+	a.Assurance = "session"
 	cfg := config.Gate{MinAssurance: map[string]string{"escalation": config.AssurancePresence}}
-	err := gate.Check(p, now, cfg, t.TempDir())
+	err := gate.Check(approved(), a, now, cfg, t.TempDir())
 	e := wantCode(t, err, tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "assurance") {
 		t.Errorf("message %q does not say the approval's assurance is too weak", e.Message)
 	}
 }
 
+// An assurance the code does not know can never satisfy a minimum. The old table
+// gave it zero and let a minimum it also did not know compare equal.
+func TestUnknownAssuranceLevelsStop(t *testing.T) {
+	for name, c := range map[string]struct {
+		a   plan.Approval
+		cfg config.Gate
+	}{
+		"approval assurance": {
+			a:   plan.Approval{Approver: "signature", Assurance: "superuser"},
+			cfg: config.Gate{MinAssurance: map[string]string{"escalation": "superuser"}},
+		},
+		"configured minimum": {
+			a:   approval(),
+			cfg: config.Gate{MinAssurance: map[string]string{"escalation": "superuser"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := gate.Check(approved(), c.a, now, c.cfg, t.TempDir())
+			_ = wantCode(t, err, tkerr.ApprovalDenied)
+		})
+	}
+}
+
 func TestUnknownApproverStops(t *testing.T) {
-	p := approved()
-	p.Approval.Approver = "dialog"
-	err := gate.Check(p, now, config.Gate{}, t.TempDir())
+	a := approval()
+	a.Approver = "dialog"
+	err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
 	_ = wantCode(t, err, tkerr.ApprovalDenied)
 }
 

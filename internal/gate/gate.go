@@ -39,47 +39,61 @@ func MinAssurance(cfg config.Gate, tier string) string {
 	return config.AssuranceSession
 }
 
-// Check re-checks an approved plan before it is written. It fails closed: a kill
-// switch marker that cannot be read stops the write as a present one does, and
-// every refusal is a tkerr error whose code says why. The order is the design's
-// (§4 step 5): kill switch, expiry, approval present, the signature approver,
-// then the assurance against the tier's minimum.
-func Check(p plan.Plan, now time.Time, cfg config.Gate, stateDir string) error {
-	if stateDir != "" {
-		path := KillSwitchPath(stateDir)
-		_, err := os.Stat(path)
-		switch {
-		case err == nil:
-			return tkerr.New(tkerr.KillSwitch, "the kill switch is on: "+path+" exists",
-				"remove "+path+" to allow writes again")
-		case !errors.Is(err, fs.ErrNotExist):
-			return tkerr.Wrap(tkerr.KillSwitch, err, "cannot read the kill switch at "+path+", so writes are stopped",
-				"check the state directory's permissions, then remove "+path+" to allow writes")
-		}
+// Check re-checks an approved plan before it is written. The approval is the one
+// the signer verified; p's own Approval field is never consulted, so a plan file
+// cannot approve itself. It fails closed: an empty state directory, a kill switch
+// marker that cannot be read, and an assurance level the code does not know all
+// stop the write, and every refusal is a tkerr error whose code says why. The order
+// is the design's (§4 step 5): kill switch, expiry, approval present, the signature
+// approver, then the assurance against the tier's minimum.
+func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDir string) error {
+	if stateDir == "" {
+		return tkerr.New(tkerr.KillSwitch, "the gate has no state directory, so the kill switch cannot be checked; writes are stopped",
+			"configure a state directory")
+	}
+	path := KillSwitchPath(stateDir)
+	_, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		return tkerr.New(tkerr.KillSwitch, "the kill switch is on: "+path+" exists",
+			"remove "+path+" to allow writes again")
+	case !errors.Is(err, fs.ErrNotExist):
+		return tkerr.Wrap(tkerr.KillSwitch, err, "cannot read the kill switch at "+path+", so writes are stopped",
+			"check the state directory's permissions, then remove "+path+" to allow writes")
 	}
 	if !now.Before(p.Expires) {
 		return tkerr.New(tkerr.PlanExpired, "the plan expired at "+p.Expires.UTC().Format(time.RFC3339),
 			"make a new plan from the current state")
 	}
-	if p.Approval == nil {
-		return tkerr.New(tkerr.SignatureRequired, "the plan has no approval",
+	if a.Approver == "" {
+		return tkerr.New(tkerr.SignatureRequired, "the plan has no verified approval",
 			"approve it with `tailkeeper plan sign "+p.ID+"`")
 	}
-	if p.Approval.Approver != "signature" {
-		return tkerr.New(tkerr.ApprovalDenied, "the plan was approved by "+p.Approval.Approver+
+	if a.Approver != "signature" {
+		return tkerr.New(tkerr.ApprovalDenied, "the plan was approved by "+a.Approver+
 			", and this slice accepts only the signature approver",
 			"approve the plan with `tailkeeper plan sign "+p.ID+"`")
 	}
 	min := MinAssurance(cfg, p.EffectiveTier)
-	if rank[p.Approval.Assurance] < rank[min] {
-		return tkerr.New(tkerr.ApprovalDenied, "the approval's assurance, "+p.Approval.Assurance+
+	minRank, ok := rank[min]
+	if !ok {
+		return tkerr.New(tkerr.ApprovalDenied, "gate.minAssurance names an assurance tailkeeper does not know, "+min,
+			"set the minimum to presence or session")
+	}
+	approvalRank, ok := rank[a.Assurance]
+	if !ok {
+		return tkerr.New(tkerr.ApprovalDenied, "the approval's assurance, "+a.Assurance+", is not one tailkeeper knows",
+			"approve the plan with a key whose signature carries an assurance of presence or session")
+	}
+	if approvalRank < minRank {
+		return tkerr.New(tkerr.ApprovalDenied, "the approval's assurance, "+a.Assurance+
 			", is below the minimum for "+p.EffectiveTier+": "+min,
 			"approve the plan with a key whose signature carries "+min+" assurance")
 	}
 	// The signature approver is the only approver that satisfies the
 	// signature-required flag (design §9.4), and it is the only one accepted above,
 	// so a plan carrying the flag is honoured once its signature is present.
-	if p.RequiresSignature && p.Approval.Approver != "signature" {
+	if p.RequiresSignature && a.Approver != "signature" {
 		return tkerr.New(tkerr.SignatureRequired, "this plan requires a signature and no signature approved it",
 			"approve it with `tailkeeper plan sign "+p.ID+"`")
 	}

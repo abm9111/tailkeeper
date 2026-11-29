@@ -416,11 +416,19 @@ func (a *App) Record(fields map[string]any) error {
 // line is in the log, so an error here means no write. The line carries the plan
 // ID and the decision metadata, never an argument (§14: values never appear).
 func (a *App) RecordIntent(p plan.Plan) error {
+	if a.AuditReads == "none" {
+		return tkerr.New(tkerr.ConfigInvalid, `a write is always recorded, and audit.reads is "none"`,
+			`set audit.reads to "metadata" (the default) in the configuration, or remove the setting`)
+	}
 	if a.Audit == nil {
 		if a.AuditErr != nil {
 			return a.AuditErr
 		}
 		return tkerr.New(tkerr.AuditUnavailable, "the audit log is not open, so the write is refused", "run `tailkeeper doctor`")
+	}
+	if p.Context != a.Context {
+		return tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+a.Context,
+			"select the plan's context and apply it again")
 	}
 	return a.Audit.Append("write_intent", a.writeFields(p))
 }
@@ -429,13 +437,19 @@ func (a *App) RecordIntent(p plan.Plan) error {
 // 8, §14). The result can be written by another process than the intent, so it
 // waits longer for the log's lock than a read does.
 func (a *App) RecordResult(p plan.Plan, r plan.Result) error {
+	if a.AuditReads == "none" {
+		return tkerr.New(tkerr.ConfigInvalid, `a write is always recorded, and audit.reads is "none"`,
+			`set audit.reads to "metadata" (the default) in the configuration, or remove the setting`)
+	}
 	if a.Audit == nil {
 		if a.AuditErr != nil {
 			return a.AuditErr
 		}
 		return tkerr.New(tkerr.AuditUnavailable, "the audit log is not open, so the result cannot be recorded", "run `tailkeeper doctor`")
 	}
+	previous := a.Audit.LockWait()
 	a.Audit.SetLockWait(30 * time.Second)
+	defer a.Audit.SetLockWait(previous)
 	f := a.writeFields(p)
 	f["step"], f["status"], f["http_status"] = r.Step, r.Status, r.HTTPStatus
 	return a.Audit.Append("write_result", f)
@@ -443,10 +457,11 @@ func (a *App) RecordResult(p plan.Plan, r plan.Result) error {
 
 // writeFields is the closed metadata of a plan's intent and result lines:
 // identifiers, the tier and the decision, never an argument, a summary or a
-// result detail.
+// result detail. The context and tailnet are the plan's, because the change is
+// made there whatever context this process selected.
 func (a *App) writeFields(p plan.Plan) map[string]any {
 	f := map[string]any{
-		"context": a.Context, "tailnet": a.Tailnet,
+		"context": p.Context, "tailnet": p.TailnetID,
 		"plan": p.ID, "digest": p.Digest, "tier": p.EffectiveTier,
 	}
 	if len(p.Steps) > 0 && p.Steps[0].Tool != "" {

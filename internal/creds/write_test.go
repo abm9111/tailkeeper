@@ -2,6 +2,7 @@ package creds
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -29,6 +30,43 @@ func TestResolveWriteIgnoresReadAndTSVariables(t *testing.T) {
 	if err != nil || w.Kind != KindOAuth || w.ClientID != "test-write-client" ||
 		w.ClientSecret.Reveal() != "test-write-secret" || w.Provider != "exec" {
 		t.Fatalf("ResolveWrite = %+v, %v", w, err)
+	}
+}
+
+// The read class, the user's own Tailscale token and the variables a developer
+// shell exports are never read for a write credential. The test records every name
+// the resolver asks for, so a future fallback cannot read one quietly.
+func TestResolveWriteReadsOnlyTheWriteVariables(t *testing.T) {
+	var asked []string
+	_, err := ResolveWrite(context.Background(), config.Provider{Provider: "exec"}, System{
+		Getenv: func(name string) string {
+			asked = append(asked, name)
+			return ""
+		},
+		ReadSecretFile: func(string) ([]byte, error) { return nil, errors.New("no file") },
+	})
+	if code(err) != tkerr.CredentialUnavailable {
+		t.Fatalf("ResolveWrite = %v, want credential_unavailable", err)
+	}
+	for _, name := range asked {
+		if strings.HasPrefix(name, "TS_") || strings.HasPrefix(name, "TAILSCALE_") || strings.HasPrefix(name, "TAILKEEPER_READ_") || name == EnvClientID || name == EnvClientSecret || name == EnvAPIKey {
+			t.Errorf("ResolveWrite read %s", name)
+		}
+	}
+	for _, provider := range []string{"env", "file"} {
+		read := false
+		_, err := ResolveWrite(context.Background(), config.Provider{Provider: provider}, System{
+			Getenv: func(string) string { read = true; return "value" },
+		})
+		e, ok := tkerr.As(err)
+		if !ok || e.Code != tkerr.ConfigInvalid {
+			t.Errorf("%s provider: err = %v, want config_invalid", provider, err)
+		} else if !strings.Contains(e.Message, "before any variable or file is read") {
+			t.Errorf("%s provider: message %q does not say the provider is refused before the read", provider, e.Message)
+		}
+		if read {
+			t.Errorf("%s provider: ResolveWrite read an environment variable", provider)
+		}
 	}
 }
 
