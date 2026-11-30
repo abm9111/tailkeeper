@@ -13,6 +13,6 @@ import (
 // codesign, rather than pretending a helper can be verified there.
 func TestCheckHelperUnsupportedElsewhere(t *testing.T) {
 	err := CheckHelper(context.Background(), 4242,
-		Expect{Requirement: `identifier "dev.example.helper"`, RequireHardened: true}, nil)
+		Expect{Requirement: `identifier "dev.example.helper"`, AllowUnhardened: false}, nil)
 	_ = requireCode(t, err, tkerr.UnsupportedTarget)
 }

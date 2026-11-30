@@ -133,7 +133,7 @@ func TestDarwinCdhashRequirementAccepts(t *testing.T) {
 		t.Fatalf("CDHash = %q, want 40 hex digits", hardened.cdhash)
 	}
 	err := CheckHelper(context.Background(), hardened.pid,
-		Expect{Requirement: cdhashRequirement(hardened.cdhash), RequireHardened: true}, ExecRunner)
+		Expect{Requirement: cdhashRequirement(hardened.cdhash), AllowUnhardened: false}, ExecRunner)
 	if err != nil {
 		t.Fatalf("CheckHelper = %v, want the hardened ad-hoc signed probe accepted", err)
 	}
@@ -148,7 +148,7 @@ func TestDarwinProductionRequirementRefusesAdHoc(t *testing.T) {
 		t.Fatalf("HelperRequirement = %v, want a requirement", err)
 	}
 	err = CheckHelper(context.Background(), hardened.pid,
-		Expect{Requirement: requirement, RequireHardened: true}, ExecRunner)
+		Expect{Requirement: requirement, AllowUnhardened: false}, ExecRunner)
 	e := requireCode(t, err, tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "the Touch ID helper is not the signed tailkeeper helper") {
 		t.Fatalf("message %q does not name the unsigned helper", e.Message)
@@ -161,11 +161,11 @@ func TestDarwinUnhardenedRefused(t *testing.T) {
 	_, unhardened := startProbes(t)
 	requirement := cdhashRequirement(unhardened.cdhash)
 	if err := CheckHelper(context.Background(), unhardened.pid,
-		Expect{Requirement: requirement, RequireHardened: false}, ExecRunner); err != nil {
+		Expect{Requirement: requirement, AllowUnhardened: true}, ExecRunner); err != nil {
 		t.Fatalf("CheckHelper without the runtime requirement = %v, want the probe accepted", err)
 	}
 	err := CheckHelper(context.Background(), unhardened.pid,
-		Expect{Requirement: requirement, RequireHardened: true}, ExecRunner)
+		Expect{Requirement: requirement, AllowUnhardened: false}, ExecRunner)
 	e := requireCode(t, err, tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "hardened runtime") {
 		t.Fatalf("message %q does not say the hardened runtime is missing", e.Message)
@@ -178,7 +178,7 @@ func TestDarwinWrongIdentifierRefused(t *testing.T) {
 	hardened, _ := startProbes(t)
 	requirement := cdhashRequirement(hardened.cdhash) + ` and identifier "dev.example.other"`
 	_ = requireCode(t, CheckHelper(context.Background(), hardened.pid,
-		Expect{Requirement: requirement, RequireHardened: true}, ExecRunner), tkerr.ApprovalDenied)
+		Expect{Requirement: requirement, AllowUnhardened: false}, ExecRunner), tkerr.ApprovalDenied)
 }
 
 // A pid whose process has exited cannot be verified, so the check refuses it.
@@ -187,7 +187,7 @@ func TestDarwinExitedPidRefused(t *testing.T) {
 	requirement := cdhashRequirement(hardened.cdhash)
 	hardened.stop()
 	_ = requireCode(t, CheckHelper(context.Background(), hardened.pid,
-		Expect{Requirement: requirement, RequireHardened: true}, ExecRunner), tkerr.ApprovalDenied)
+		Expect{Requirement: requirement, AllowUnhardened: false}, ExecRunner), tkerr.ApprovalDenied)
 }
 
 // The runner only starts absolute paths: a bare name would let PATH choose the
@@ -195,6 +195,72 @@ func TestDarwinExitedPidRefused(t *testing.T) {
 func TestExecRunnerRefusesRelativePath(t *testing.T) {
 	if _, _, _, err := ExecRunner(context.Background(), "codesign", []string{"--version"}); err == nil {
 		t.Fatal("ExecRunner started a relative path, want a refusal")
+	}
+}
+
+// I-3: codesign prints Executable=<path> first, so a path that looks like a
+// CodeDirectory line must not be read as the flags. The unhardened probe lives
+// in such a directory; the decoy text names the runtime flag and the real
+// CodeDirectory line does not, so only a check that reads the CodeDirectory line
+// itself refuses it.
+func TestXDarwinDecoyPathUnhardenedRefused(t *testing.T) {
+	if _, err := os.Stat(CodesignPath); err != nil {
+		t.Skipf("skipping: %s is not installed: %v", CodesignPath, err)
+	}
+	dir := t.TempDir()
+	built := filepath.Join(dir, "helperprobe")
+	build := exec.Command("go", "build", "-o", built, "./testdata/helperprobe")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build helperprobe: %v\n%s", err, out)
+	}
+	decoy := filepath.Join(dir, "CodeDirectory v=20500 flags=0x10002(adhoc,runtime) hashes=1")
+	if err := os.MkdirAll(decoy, 0o700); err != nil {
+		t.Fatalf("make the decoy directory: %v", err)
+	}
+	path := filepath.Join(decoy, "helper-unhardened")
+	copyFile(t, built, path)
+	signProbe(t, path, false)
+	p := startProbe(t, path)
+	err := CheckHelper(context.Background(), p.pid,
+		Expect{Requirement: cdhashRequirement(p.cdhash), AllowUnhardened: false}, ExecRunner)
+	e := requireCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "hardened runtime") {
+		t.Fatalf("message %q does not say the hardened runtime is missing", e.Message)
+	}
+}
+
+// M-7: the production requirement is compiled by the system's own requirement
+// parser, not only compared as a string. csreq exits non-zero on a syntax error,
+// so this is the check that the string S2b will sign against is well formed.
+func TestXDarwinProductionRequirementCompiles(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/csreq"); err != nil {
+		t.Skipf("skipping: /usr/bin/csreq is not installed: %v", err)
+	}
+	requirement, err := HelperRequirement("ABCDE12345", probeIdentifier)
+	if err != nil {
+		t.Fatalf("HelperRequirement = %v", err)
+	}
+	cmd := exec.Command("/usr/bin/csreq", "-r-", "-t")
+	cmd.Stdin = strings.NewReader(requirement)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("csreq refused the production requirement: %v\n%s", err, out)
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		t.Fatal("csreq printed no normalised requirement")
+	}
+}
+
+// I-4: a command the runner starts sees an empty environment, so a DYLD_*
+// variable set in tailkeeper's own environment cannot reach codesign.
+func TestXExecRunnerStartsWithAnEmptyEnvironment(t *testing.T) {
+	t.Setenv("TAILKEEPER_TEST_SENTINEL", "leaked")
+	stdout, _, code, err := ExecRunner(context.Background(), "/usr/bin/env", nil)
+	if err != nil || code != 0 {
+		t.Fatalf("ExecRunner(/usr/bin/env) = %d, %v", code, err)
+	}
+	if len(stdout) != 0 {
+		t.Fatalf("the command saw an environment: %q", stdout)
 	}
 }
 

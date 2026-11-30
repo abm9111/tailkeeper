@@ -88,6 +88,12 @@ type Approval struct {
 	PasswordAsPresence bool      `json:"passwordAsPresence,omitempty"`
 }
 
+// passwordAsPresenceField is the JSON member and audit key that records the
+// opt-in on an approval (R7). The struct tag repeats it because a tag cannot
+// name a constant; AuditFields and the tests share this name so the spelling is
+// pinned in one place.
+const passwordAsPresenceField = "passwordAsPresence"
+
 // Result records what one step did (design §9.5). It is written after the plan
 // is sealed, so the digest does not cover it, and a plan file that carries one is
 // refused on disk: results are written beside the plan, once, after it ran.
@@ -468,7 +474,7 @@ func AuditFields(p Plan, a Approval) map[string]any {
 		f["approver"], f["principal"], f["assurance"] = a.Approver, a.Principal, a.Assurance
 		// R7: the owner can find every weaker approval afterwards.
 		if a.PasswordAsPresence {
-			f["passwordAsPresence"] = true
+			f[passwordAsPresenceField] = true
 		}
 	}
 	return f

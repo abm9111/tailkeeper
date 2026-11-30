@@ -66,6 +66,15 @@ var Refusals = []string{
 	"wrong_key_class", "state_unsaved", "presence_unavailable",
 }
 
+// signatureOutcomes is the closed set of outcomes whose result may carry a
+// signature (M-3): a run that reached the write. denied and refused approve
+// nothing, so a signature on them is a malformed result, not an approval.
+var signatureOutcomes = []string{"applied", "precondition_failed", "failed", "outcome_unknown", "not_run"}
+
+// MaxRetryAfterSeconds caps the retry delay a result may name (M-3): a day is
+// longer than any limit the helper keeps, and a huge value would hold a caller.
+const MaxRetryAfterSeconds = 86400
+
 // protocolError is a message this side cannot read. A body that does not follow
 // the protocol is not a plan, so it is internal_error rather than plan_invalid.
 func protocolError(message string) error {
@@ -87,6 +96,9 @@ func NewHello() (Frame, error) {
 func NewApprove(sealed []byte, minAssurance string, explainerModelled bool) (Frame, error) {
 	if minAssurance != "presence" && minAssurance != "session" {
 		return Frame{}, protocolError("min_assurance names " + minAssurance + ", and it is presence or session")
+	}
+	if len(sealed) == 0 {
+		return Frame{}, protocolError("the approve body's sealed plan is empty")
 	}
 	body, err := plan.Canonical(ApproveBody{
 		Epoch:             SecurityEpoch,
@@ -186,11 +198,17 @@ func DecodeResult(f Frame) (ResultBody, error) {
 	} else if body.Refusal != "" {
 		return ResultBody{}, protocolError("the result body names the refusal " + body.Refusal + " with the outcome " + body.Outcome + ", and only a refused outcome carries one")
 	}
+	if len(body.Signature) != 0 && !slices.Contains(signatureOutcomes, body.Outcome) {
+		return ResultBody{}, protocolError("the result body carries a signature with the outcome " + body.Outcome + ", and only a run carries one")
+	}
 	if body.Status < 0 {
 		return ResultBody{}, protocolError("the result body's status is " + strconv.Itoa(body.Status) + ", and a status is not negative")
 	}
 	if body.RetryAfterSeconds < 0 {
 		return ResultBody{}, protocolError("the result body's retry_after_seconds is " + strconv.Itoa(body.RetryAfterSeconds) + ", and a delay is not negative")
+	}
+	if body.RetryAfterSeconds > MaxRetryAfterSeconds {
+		return ResultBody{}, protocolError("the result body's retry_after_seconds is " + strconv.Itoa(body.RetryAfterSeconds) + ", and a delay is at most " + strconv.Itoa(MaxRetryAfterSeconds))
 	}
 	if body.KeyClass != nil && *body.KeyClass != Biometric && *body.KeyClass != Passcode {
 		return ResultBody{}, protocolError("key_class names " + string(*body.KeyClass) + ", and a class is biometric or passcode")
@@ -224,16 +242,18 @@ func DecodePublicKeys(f Frame) ([]PinnedKey, error) {
 }
 
 // CheckResult turns a result body into the approval its signature carries. No
-// signature is no approval and no error. With a signature, Verify checks it over
-// the message the reported passwordAsPresence selects, and the key class the
-// helper reported must be the class of the key that actually signed; a mismatch
-// is signature_invalid, because either the helper's report or its signature is
-// wrong, and the two decide the assurance together.
+// signature is no approval and no error, and an outcome that cannot carry one
+// (denied, refused) approves nothing even if bytes are present (M-3). With a
+// signature, verify checks it over the message the reported passwordAsPresence
+// selects, and the key class the helper reported must be the class of the key
+// that actually signed; a mismatch is signature_invalid, because either the
+// helper's report or its signature is wrong, and the two decide the assurance
+// together.
 func CheckResult(keys []PinnedKey, id string, sealed []byte, r ResultBody, now time.Time) (plan.Approval, error) {
-	if len(r.Signature) == 0 {
+	if len(r.Signature) == 0 || !slices.Contains(signatureOutcomes, r.Outcome) {
 		return plan.Approval{}, nil
 	}
-	approval, err := Verify(keys, id, sealed, r.Signature, r.PasswordAsPresence, now)
+	approval, index, err := verify(keys, id, sealed, r.Signature, r.PasswordAsPresence, now)
 	if err != nil {
 		return plan.Approval{}, err
 	}
@@ -241,17 +261,10 @@ func CheckResult(keys []PinnedKey, id string, sealed []byte, r ResultBody, now t
 		return plan.Approval{}, tkerr.New(tkerr.SignatureInvalid,
 			"the helper reported a signature without a key class", "approve the plan again")
 	}
-	for _, key := range keys {
-		if Principal(key.X963) != approval.Principal {
-			continue
-		}
-		if key.Class != *r.KeyClass {
-			return plan.Approval{}, tkerr.New(tkerr.SignatureInvalid,
-				"the helper reported the key class "+string(*r.KeyClass)+", and the signature verifies under "+string(key.Class),
-				"approve the plan again")
-		}
-		return approval, nil
+	if keys[index].Class != *r.KeyClass {
+		return plan.Approval{}, tkerr.New(tkerr.SignatureInvalid,
+			"the helper reported the key class "+string(*r.KeyClass)+", and the signature verifies under "+string(keys[index].Class),
+			"approve the plan again")
 	}
-	return plan.Approval{}, tkerr.New(tkerr.SignatureInvalid,
-		"the verified key is not in the pinned key set", "run the Touch ID setup again")
+	return approval, nil
 }

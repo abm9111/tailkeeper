@@ -21,11 +21,13 @@ const CodesignPath = "/usr/bin/codesign"
 const helperCheckHint = "reinstall tailkeeper from the signed release, then approve the plan again"
 
 // Expect is what a running helper must prove before Go hands it a socket (R8):
-// the designated requirement its signature must satisfy, and whether it must
-// carry the hardened runtime flag.
+// the designated requirement its signature must satisfy. The runtime flag is
+// required by default; AllowUnhardened is the explicit exception, so a caller
+// that forgets the field asks for the hardened runtime rather than skipping it
+// (M-1).
 type Expect struct {
 	Requirement     string // a full designated requirement
-	RequireHardened bool
+	AllowUnhardened bool   // true accepts a helper without the hardened runtime
 }
 
 // Runner runs one command at an absolute path with an empty environment,
@@ -73,9 +75,13 @@ func KeySetHash(keys []PinnedKey) string {
 }
 
 // CheckKeys compares a helper's keys with the hash pinned at setup (R8). It
-// compares the whole hash in constant time and refuses to compare against no
-// pin at all.
+// refuses a helper that reported no keys and an empty pin, and compares the
+// whole hash in constant time.
 func CheckKeys(keys []PinnedKey, pinned string) error {
+	if len(keys) == 0 {
+		return tkerr.New(tkerr.ConfigInvalid, "the Touch ID helper reported no keys",
+			"run the Touch ID setup again")
+	}
 	if pinned == "" {
 		return tkerr.New(tkerr.ConfigInvalid, "no Touch ID helper key hash is pinned",
 			"run the Touch ID setup again")
@@ -122,7 +128,7 @@ func checkHelper(ctx context.Context, pid int, want Expect, run Runner) error {
 		return tkerr.New(tkerr.ApprovalDenied, "the Touch ID helper's code-signing flags cannot be read",
 			helperCheckHint)
 	}
-	if want.RequireHardened && !hardened {
+	if !want.AllowUnhardened && !hardened {
 		return tkerr.New(tkerr.ApprovalDenied, "the Touch ID helper does not run with the hardened runtime",
 			helperCheckHint)
 	}
@@ -130,12 +136,14 @@ func checkHelper(ctx context.Context, pid int, want Expect, run Runner) error {
 }
 
 // hardenedFlag reads the runtime flag from the CodeDirectory line codesign -d
-// writes to stderr. parsed is false when no line carries a complete flag list,
-// which is a refusal rather than "not hardened": an unreadable line must not
-// pass a binary the check could not inspect.
+// writes to stderr. The line must begin with "CodeDirectory ": codesign prints
+// Executable=<path> first, and a path that happens to carry the flag text must
+// not be read as the flags (I-3). parsed is false when no line carries a
+// complete flag list, which is a refusal rather than "not hardened": an
+// unreadable line must not pass a binary the check could not inspect.
 func hardenedFlag(stderr []byte) (hardened, parsed bool) {
 	for _, line := range strings.Split(string(stderr), "\n") {
-		if !strings.Contains(line, "CodeDirectory ") {
+		if !strings.HasPrefix(line, "CodeDirectory ") {
 			continue
 		}
 		at := strings.Index(line, "flags=0x")

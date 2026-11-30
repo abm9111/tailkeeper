@@ -675,3 +675,27 @@ func TestAuditFieldsRecordPasswordAsPresence(t *testing.T) {
 		t.Errorf("AuditFields carries passwordAsPresence %v for an approval without it", got)
 	}
 }
+
+// R7: Approval's JSON spelling is passwordAsPresence, and an approval that did
+// not use the opt-in omits the member entirely. S3 persists the approval, so the
+// spelling is pinned here rather than discovered when it is first written.
+func TestXApprovalJSONSpelling(t *testing.T) {
+	requireCoverPkgGate(t)
+	if passwordAsPresenceField != "passwordAsPresence" {
+		t.Fatalf("the approval's password-as-presence member is %q, want passwordAsPresence", passwordAsPresenceField)
+	}
+	b, err := json.Marshal(Approval{Approver: "touchid", PasswordAsPresence: true})
+	if err != nil {
+		t.Fatalf("marshal the approval: %v", err)
+	}
+	if !strings.Contains(string(b), `"passwordAsPresence":true`) {
+		t.Fatalf("Approval marshals as %s", b)
+	}
+	b, err = json.Marshal(Approval{Approver: "touchid"})
+	if err != nil {
+		t.Fatalf("marshal the approval: %v", err)
+	}
+	if strings.Contains(string(b), "assword") {
+		t.Fatalf("Approval marshals as %s", b)
+	}
+}

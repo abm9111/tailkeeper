@@ -100,16 +100,25 @@ func Principal(x963 []byte) string {
 // carries password-as-presence. Without the flag the approval is exactly slice
 // 1's.
 func Verify(keys []PinnedKey, id string, sealed, sigDER []byte, passwordAsPresence bool, now time.Time) (plan.Approval, error) {
+	approval, _, err := verify(keys, id, sealed, sigDER, passwordAsPresence, now)
+	return approval, err
+}
+
+// verify is Verify with the position of the key that signed, so a caller that
+// also checks the reported class compares against that key itself rather than
+// looking it up by Principal (M-4): two pinned keys whose 64-bit Principal
+// prefixes collided would otherwise bind the wrong class.
+func verify(keys []PinnedKey, id string, sealed, sigDER []byte, passwordAsPresence bool, now time.Time) (plan.Approval, int, error) {
 	publicKeys, err := checkKeySet(keys)
 	if err != nil {
-		return plan.Approval{}, err
+		return plan.Approval{}, -1, err
 	}
 	if len(sigDER) == 0 {
-		return plan.Approval{}, tkerr.New(tkerr.SignatureInvalid, "the Touch ID signature is empty",
+		return plan.Approval{}, -1, tkerr.New(tkerr.SignatureInvalid, "the Touch ID signature is empty",
 			"approve the plan again")
 	}
 	if !isDERSignature(sigDER) {
-		return plan.Approval{}, tkerr.New(tkerr.SignatureInvalid,
+		return plan.Approval{}, -1, tkerr.New(tkerr.SignatureInvalid,
 			"the Touch ID signature is not a DER-encoded ECDSA signature", "approve the plan again")
 	}
 	digest := sha256.Sum256(Message(id, sealed, passwordAsPresence))
@@ -124,18 +133,18 @@ func Verify(keys []PinnedKey, id string, sealed, sigDER []byte, passwordAsPresen
 			At:        now.UTC(),
 		}
 		if !passwordAsPresence {
-			return approval, nil
+			return approval, i, nil
 		}
 		if keys[i].Class == Biometric {
-			return plan.Approval{}, tkerr.New(tkerr.SignatureInvalid,
+			return plan.Approval{}, -1, tkerr.New(tkerr.SignatureInvalid,
 				"the Touch ID signature verifies a flagged message under a fingerprint key, and a fingerprint approval never carries password-as-presence",
 				"approve the plan again with key P and the opt-in, or with key B without it")
 		}
 		approval.Assurance = "presence"
 		approval.PasswordAsPresence = true
-		return approval, nil
+		return approval, i, nil
 	}
-	return plan.Approval{}, tkerr.New(tkerr.SignatureInvalid, "the Touch ID signature does not match this plan",
+	return plan.Approval{}, -1, tkerr.New(tkerr.SignatureInvalid, "the Touch ID signature does not match this plan",
 		"approve the plan again")
 }
 

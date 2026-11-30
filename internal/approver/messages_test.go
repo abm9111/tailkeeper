@@ -3,6 +3,7 @@ package approver_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -361,6 +362,100 @@ func TestCheckResultFlagged(t *testing.T) {
 	}
 	if got != want {
 		t.Errorf("CheckResult = %+v, want %+v", got, want)
+	}
+}
+
+// I-1: the reported key class binds in both directions, with the flag off and
+// on. A passcode key that signs a message the helper reports as biometric is
+// refused just as a biometric key reported as passcode is; a check that binds
+// only one direction lets a helper's report pick the assurance.
+func TestXCheckResultBindsTheClassBothWays(t *testing.T) {
+	for _, flagged := range []bool{false, true} {
+		key := newKey(t)
+		pass := pinned(t, approver.Passcode, key)
+		sig := signFlagged(t, key, testPlanID, sealedPlan, flagged)
+		bio := approver.Biometric
+		_, err := approver.CheckResult([]approver.PinnedKey{pass}, testPlanID, sealedPlan,
+			approver.ResultBody{KeyClass: &bio, Outcome: "applied", PasswordAsPresence: flagged, Signature: sig}, now)
+		wantContains(t, err, tkerr.SignatureInvalid, "key class")
+	}
+}
+
+// M-3: only the outcomes a run can end in carry a signature. A denied or
+// refused result approves nothing, even when a pinned key verifies the bytes.
+func TestXCheckResultIgnoresUnsignableOutcomes(t *testing.T) {
+	key := newKey(t)
+	pk := pinned(t, approver.Passcode, key)
+	sig := signFlagged(t, key, testPlanID, sealedPlan, false)
+	pass := approver.Passcode
+	for _, outcome := range []string{"denied", "refused"} {
+		got, err := approver.CheckResult([]approver.PinnedKey{pk}, testPlanID, sealedPlan,
+			approver.ResultBody{KeyClass: &pass, Outcome: outcome, Signature: sig}, now)
+		if err != nil {
+			t.Fatalf("%s: CheckResult = %v, want no error", outcome, err)
+		}
+		if got != (plan.Approval{}) {
+			t.Errorf("%s: CheckResult = %+v, want no approval", outcome, got)
+		}
+	}
+}
+
+// M-5: NewApprove must not build a frame its own decoder refuses, whether the
+// empty sealed plan is nil or an empty slice.
+func TestXNewApproveRefusesEmptySealed(t *testing.T) {
+	for _, sealed := range [][]byte{nil, {}} {
+		_, err := approver.NewApprove(sealed, "session", false)
+		wantContains(t, err, tkerr.Internal, "sealed")
+	}
+}
+
+// M-3: a denied or refused result carries no signature, and a retry delay is at
+// most one day. Both shapes are refused; the boundary and the accepted shapes
+// stay accepted.
+func TestXDecodeResultOutcomeInvariants(t *testing.T) {
+	base := `{"key_class":null,"outcome":%s,"password_as_presence":false,"refusal":%s,"retry_after_seconds":%d,"signature":%s,"status":0}`
+	for _, c := range []struct {
+		name      string
+		outcome   string
+		refusal   string
+		signature string
+		retry     int
+		want      string
+	}{
+		{"signature on denied", `"denied"`, `""`, `"c2ln"`, 0, "signature"},
+		{"signature on refused", `"refused"`, `"busy"`, `"c2ln"`, 0, "signature"},
+		{"retry over a day", `"refused"`, `"rate_limited"`, `null`, 86401, "retry_after_seconds"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body := json.RawMessage(fmt.Sprintf(base, c.outcome, c.refusal, c.retry, c.signature))
+			_, err := approver.DecodeResult(bodyFrame(approver.KindResult, body))
+			wantContains(t, err, tkerr.Internal, c.want)
+		})
+	}
+	for _, c := range []struct {
+		name      string
+		outcome   string
+		refusal   string
+		signature string
+		retry     int
+	}{
+		{"retry at the limit", `"refused"`, `"rate_limited"`, `null`, 86400},
+		{"empty signature", `"applied"`, `""`, `""`, 0},
+		{"run with a signature", `"applied"`, `""`, `"c2ln"`, 0},
+	} {
+		body := json.RawMessage(fmt.Sprintf(base, c.outcome, c.refusal, c.retry, c.signature))
+		if _, err := approver.DecodeResult(bodyFrame(approver.KindResult, body)); err != nil {
+			t.Errorf("%s: DecodeResult = %v, want the body", c.name, err)
+		}
+	}
+}
+
+// M-7: trailing whitespace is not the canonical body, even though a loosened
+// comparison would read the same value.
+func TestXDecodeHelloRefusesTrailingWhitespace(t *testing.T) {
+	for _, body := range []string{`{"epoch":1} `, "{\"epoch\":1}\n", ` {"epoch":1}`} {
+		_, err := approver.DecodeHello(bodyFrame(approver.KindHello, json.RawMessage(body)))
+		wantContains(t, err, tkerr.Internal, "canonical")
 	}
 }
 

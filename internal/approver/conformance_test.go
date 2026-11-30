@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -407,6 +408,8 @@ func frameCases(t *testing.T) map[string]corpusCase {
 		{"non-ascii-key", rawFrame([]byte(`{"body":{},"bödy":{},"kind":"hello"}`)), "not_canonical"},
 		{"control-key", rawFrame([]byte("{\"\\u0001kind\":\"hello\",\"body\":{}}")), "not_canonical"},
 		{"duplicate-kind", rawFrame([]byte(`{"body":{},"kind":"hello","kind":"result"}`)), "duplicate_key"},
+		{"hello-duplicate-member", rawFrame([]byte(`{"body":{"epoch":1,"epoch":2},"kind":"hello"}`)), "duplicate_key"},
+		{"hello-plus-one-epoch", rawFrame([]byte(`{"body":{"epoch":+1},"kind":"hello"}`)), "not_canonical"},
 		{"case-variant", rawFrame([]byte(`{"Body":{},"kind":"hello"}`)), "not_canonical"},
 		{"bom-key", rawFrame([]byte("{\"body\":{},\"\ufeffkind\":\"hello\"}")), "not_canonical"},
 		{"whitespace", rawFrame([]byte(`{"body":{}, "kind":"hello"}`)), "not_canonical"},
@@ -482,6 +485,8 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 		json.RawMessage(`{"Epoch":1}`), false, "not_canonical")
 	addBody(t, cases, "hello-not-object", approver.KindHello,
 		json.RawMessage(`null`), false, "not_canonical")
+	addBody(t, cases, "hello-negative-zero", approver.KindHello,
+		json.RawMessage(`{"epoch":-0}`), false, "not_canonical")
 	addBody(t, cases, "hello-wrong-kind", approver.KindApprove,
 		approver.HelloBody{Epoch: 1}, false, "wrong_kind")
 
@@ -503,6 +508,18 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 		false, "not_canonical")
 	addBody(t, cases, "approve-missing-member", approver.KindApprove,
 		json.RawMessage(`{"epoch":1,"min_assurance":"session","sealed":"c2VhbGVk"}`), false, "not_canonical")
+	addBody(t, cases, "approve-case-variant", approver.KindApprove,
+		json.RawMessage(`{"Epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":"c2VhbGVk"}`),
+		false, "not_canonical")
+	addBody(t, cases, "approve-unpadded-base64", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":"c2VhbGVkLXBsYW4tYnl0ZXM"}`),
+		false, "not_canonical")
+	addBody(t, cases, "approve-url-safe-base64", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":"-_8="}`),
+		false, "not_canonical")
+	addBody(t, cases, "approve-null-sealed", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":null}`),
+		false, "bad_field")
 	addBody(t, cases, "approve-wrong-kind", approver.KindHello, validApprove, false, "wrong_kind")
 
 	validResult := approver.ResultBody{
@@ -536,6 +553,33 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 	addBody(t, cases, "result-missing-member", approver.KindResult,
 		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":null}`),
 		false, "not_canonical")
+	addBody(t, cases, "result-case-variant", approver.KindResult,
+		json.RawMessage(`{"Key_Class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":null,"status":0}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-unpadded-base64", approver.KindResult,
+		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":"c2lncw","status":0}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-url-safe-base64", approver.KindResult,
+		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":"-_8=","status":0}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-empty-signature", approver.KindResult,
+		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":"","status":0}`),
+		true, "")
+	addBody(t, cases, "result-flagged-valid", approver.KindResult,
+		approver.ResultBody{KeyClass: keyClassPointer(approver.Passcode), Outcome: "applied", PasswordAsPresence: true, Signature: []byte("sig")},
+		true, "")
+	addBody(t, cases, "result-signature-without-key-class", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Signature: []byte("sig")}, true, "")
+	addBody(t, cases, "result-signature-on-denied", approver.KindResult,
+		approver.ResultBody{Outcome: "denied", Signature: []byte("sig")}, false, "bad_field")
+	addBody(t, cases, "result-signature-on-refused", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "busy", Signature: []byte("sig")}, false, "bad_field")
+	addBody(t, cases, "result-retry-over-limit", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "rate_limited", RetryAfterSeconds: 86401},
+		false, "bad_field")
+	addBody(t, cases, "result-retry-at-limit", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "rate_limited", RetryAfterSeconds: 86400},
+		true, "")
 	addBody(t, cases, "result-wrong-kind", approver.KindApprove, validResult, false, "wrong_kind")
 
 	first := corpusPoint(t, 1)
@@ -573,6 +617,9 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 		json.RawMessage(unknownMember), false, "not_canonical")
 	addBody(t, cases, "public-keys-not-array", approver.KindPublicKeys,
 		json.RawMessage(`{}`), false, "not_canonical")
+	addBody(t, cases, "public-keys-case-variant", approver.KindPublicKeys,
+		json.RawMessage(`[{"Class":"biometric","x963":"`+base64.StdEncoding.EncodeToString(first)+`"}]`),
+		false, "not_canonical")
 	addBody(t, cases, "public-keys-wrong-kind", approver.KindHello, validKeys, false, "wrong_kind")
 
 	return cases
@@ -942,37 +989,53 @@ func TestCorpusReasonsAreSpecific(t *testing.T) {
 func TestConformanceBodies(t *testing.T) {
 	manifest := readManifest(t)
 	required := map[string]bool{
-		"bodies/hello-valid.bin":                      false,
-		"bodies/hello-zero-epoch.bin":                 false,
-		"bodies/hello-unknown-member.bin":             false,
-		"bodies/hello-wrong-kind.bin":                 false,
-		"bodies/approve-valid.bin":                    false,
-		"bodies/approve-unknown-assurance.bin":        false,
-		"bodies/approve-empty-sealed.bin":             false,
-		"bodies/approve-non-canonical-base64.bin":     false,
-		"bodies/approve-wrong-kind.bin":               false,
-		"bodies/result-valid.bin":                     false,
-		"bodies/result-valid-refused.bin":             false,
-		"bodies/result-unknown-outcome.bin":           false,
-		"bodies/result-refusal-on-applied.bin":        false,
-		"bodies/result-refused-without-refusal.bin":   false,
-		"bodies/result-unknown-refusal.bin":           false,
-		"bodies/result-negative-status.bin":           false,
-		"bodies/result-negative-retry.bin":            false,
-		"bodies/result-unknown-key-class.bin":         false,
-		"bodies/result-non-canonical-base64.bin":      false,
-		"bodies/result-wrong-kind.bin":                false,
-		"bodies/public-keys-valid.bin":                false,
-		"bodies/public-keys-empty.bin":                false,
-		"bodies/public-keys-unknown-class.bin":        false,
-		"bodies/public-keys-short-point.bin":          false,
-		"bodies/public-keys-wrong-prefix.bin":         false,
-		"bodies/public-keys-not-a-point.bin":          false,
-		"bodies/public-keys-duplicate-point.bin":      false,
-		"bodies/public-keys-non-canonical-base64.bin": false,
-		"bodies/public-keys-unknown-member.bin":       false,
-		"bodies/public-keys-not-array.bin":            false,
-		"bodies/public-keys-wrong-kind.bin":           false,
+		"bodies/hello-valid.bin":                        false,
+		"bodies/hello-zero-epoch.bin":                   false,
+		"bodies/hello-unknown-member.bin":               false,
+		"bodies/hello-negative-zero.bin":                false,
+		"bodies/hello-wrong-kind.bin":                   false,
+		"bodies/approve-valid.bin":                      false,
+		"bodies/approve-unknown-assurance.bin":          false,
+		"bodies/approve-empty-sealed.bin":               false,
+		"bodies/approve-non-canonical-base64.bin":       false,
+		"bodies/approve-case-variant.bin":               false,
+		"bodies/approve-unpadded-base64.bin":            false,
+		"bodies/approve-url-safe-base64.bin":            false,
+		"bodies/approve-null-sealed.bin":                false,
+		"bodies/approve-wrong-kind.bin":                 false,
+		"bodies/result-valid.bin":                       false,
+		"bodies/result-valid-refused.bin":               false,
+		"bodies/result-unknown-outcome.bin":             false,
+		"bodies/result-refusal-on-applied.bin":          false,
+		"bodies/result-refused-without-refusal.bin":     false,
+		"bodies/result-unknown-refusal.bin":             false,
+		"bodies/result-negative-status.bin":             false,
+		"bodies/result-negative-retry.bin":              false,
+		"bodies/result-unknown-key-class.bin":           false,
+		"bodies/result-non-canonical-base64.bin":        false,
+		"bodies/result-case-variant.bin":                false,
+		"bodies/result-unpadded-base64.bin":             false,
+		"bodies/result-url-safe-base64.bin":             false,
+		"bodies/result-empty-signature.bin":             false,
+		"bodies/result-flagged-valid.bin":               false,
+		"bodies/result-signature-without-key-class.bin": false,
+		"bodies/result-signature-on-denied.bin":         false,
+		"bodies/result-signature-on-refused.bin":        false,
+		"bodies/result-retry-over-limit.bin":            false,
+		"bodies/result-retry-at-limit.bin":              false,
+		"bodies/result-wrong-kind.bin":                  false,
+		"bodies/public-keys-valid.bin":                  false,
+		"bodies/public-keys-empty.bin":                  false,
+		"bodies/public-keys-unknown-class.bin":          false,
+		"bodies/public-keys-short-point.bin":            false,
+		"bodies/public-keys-wrong-prefix.bin":           false,
+		"bodies/public-keys-not-a-point.bin":            false,
+		"bodies/public-keys-duplicate-point.bin":        false,
+		"bodies/public-keys-non-canonical-base64.bin":   false,
+		"bodies/public-keys-unknown-member.bin":         false,
+		"bodies/public-keys-not-array.bin":              false,
+		"bodies/public-keys-case-variant.bin":           false,
+		"bodies/public-keys-wrong-kind.bin":             false,
 	}
 	checked := 0
 	for _, entry := range manifest.Files {

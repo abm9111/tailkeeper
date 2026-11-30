@@ -86,6 +86,10 @@ public enum Messages {
         "wrong_key_class", "state_unsaved", "presence_unavailable",
     ]
 
+    /// maxRetryAfterSeconds caps the delay a result may name, Go's
+    /// MaxRetryAfterSeconds (M-3).
+    private static let maxRetryAfterSeconds = 86400
+
     /// hello builds the hello frame at the given epoch.
     public static func hello(epoch: Int) -> Frame {
         Frame(kind: .hello, body: .object([("epoch", .number(String(epoch)))]))
@@ -244,12 +248,23 @@ public enum Messages {
                 "the result body names the refusal \(refusalText) with the outcome \(outcome), and only a refused outcome carries one"
             ))
         }
+        if let signature = signatureBox, !signature.isEmpty,
+           outcome == "denied" || outcome == "refused" {
+            throw .message(.badField(
+                "the result body carries a signature with the outcome \(outcome), and a denied or refused result carries none"
+            ))
+        }
         guard status >= 0 else {
             throw .message(.badField("the result body's status is \(status), and a status is not negative"))
         }
         guard retry >= 0 else {
             throw .message(.badField(
                 "the result body's retry_after_seconds is \(retry), and a delay is not negative"
+            ))
+        }
+        guard retry <= maxRetryAfterSeconds else {
+            throw .message(.badField(
+                "the result body's retry_after_seconds is \(retry), and a delay is at most \(maxRetryAfterSeconds)"
             ))
         }
         let keyClass: KeyClass?

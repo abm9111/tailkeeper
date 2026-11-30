@@ -165,7 +165,7 @@ func TestCheckKeysAcceptsPinnedHash(t *testing.T) {
 func TestCheckHelperRefusesLowPid(t *testing.T) {
 	for _, pid := range []int{1, 0, -3} {
 		run := &fakeRunner{}
-		err := checkHelper(context.Background(), pid, Expect{Requirement: testRequirement, RequireHardened: true}, run.run)
+		err := checkHelper(context.Background(), pid, Expect{Requirement: testRequirement, AllowUnhardened: false}, run.run)
 		_ = requireCode(t, err, tkerr.ApprovalDenied)
 		if len(run.calls) != 0 {
 			t.Fatalf("checkHelper ran codesign for pid %d", pid)
@@ -178,7 +178,7 @@ func TestCheckHelperRefusesLowPid(t *testing.T) {
 // codesign path.
 func TestCheckHelperArgsExact(t *testing.T) {
 	run := &fakeRunner{results: passingResults(runtimeFlags)}
-	if err := checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, RequireHardened: true}, run.run); err != nil {
+	if err := checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, AllowUnhardened: false}, run.run); err != nil {
 		t.Fatalf("checkHelper = %v, want the fake helper accepted", err)
 	}
 	want := []recordedCall{
@@ -198,7 +198,7 @@ func TestCheckHelperRefusesFailedVerify(t *testing.T) {
 		stderr:   []byte("test-requirement: code failed to satisfy specified code requirement(s)\n"),
 		exitCode: 3,
 	}}}
-	e := requireCode(t, checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, RequireHardened: true}, run.run),
+	e := requireCode(t, checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, AllowUnhardened: false}, run.run),
 		tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "the Touch ID helper is not the signed tailkeeper helper") {
 		t.Fatalf("message %q does not name the unsigned helper", e.Message)
@@ -212,7 +212,7 @@ func TestCheckHelperRefusesFailedVerify(t *testing.T) {
 // asks for it, even though its signature satisfies the requirement.
 func TestCheckHelperRefusesUnhardened(t *testing.T) {
 	run := &fakeRunner{results: passingResults(plainFlags)}
-	e := requireCode(t, checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, RequireHardened: true}, run.run),
+	e := requireCode(t, checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, AllowUnhardened: false}, run.run),
 		tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "hardened runtime") {
 		t.Fatalf("message %q does not say the hardened runtime is missing", e.Message)
@@ -232,7 +232,7 @@ func TestCheckHelperRefusesUnparsableFlags(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := &fakeRunner{results: []runResult{{}, {stderr: []byte(tc.stderr)}}}
-			e := requireCode(t, checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, RequireHardened: true}, run.run),
+			e := requireCode(t, checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, AllowUnhardened: false}, run.run),
 				tkerr.ApprovalDenied)
 			if !strings.Contains(e.Message, "flags") {
 				t.Fatalf("message %q does not say the flags could not be read", e.Message)
@@ -254,7 +254,7 @@ func TestCheckHelperRunnerError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := &fakeRunner{results: tc.results}
-			err := checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, RequireHardened: true}, run.run)
+			err := checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, AllowUnhardened: false}, run.run)
 			_ = requireCode(t, err, tkerr.ApprovalDenied)
 			if !errors.Is(err, cause) {
 				t.Fatalf("error = %v, want the runner failure in its chain", err)
@@ -267,11 +267,63 @@ func TestCheckHelperRunnerError(t *testing.T) {
 // refuses rather than treating the empty output as unhardened.
 func TestCheckHelperRefusesFailedFlagsRead(t *testing.T) {
 	run := &fakeRunner{results: []runResult{{}, {exitCode: 1}}}
-	e := requireCode(t, checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, RequireHardened: true}, run.run),
+	e := requireCode(t, checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, AllowUnhardened: false}, run.run),
 		tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "flags") {
 		t.Fatalf("message %q does not say the flags could not be read", e.Message)
 	}
+}
+
+// I-2: the Team ID and the identifier regexes are anchored. Without the
+// leading anchor a value can carry a valid prefix and then splice another
+// signer's clause into the requirement; each value here is otherwise long
+// enough or shaped like text a requirement could hold.
+func TestXHelperRequirementRefusesSplicedValues(t *testing.T) {
+	for _, team := range []string{`X" or anchor apple generic or "ABCDE12345`, "ABCDE12345\n", "\nABCDE12345", "xABCDE12345"} {
+		if _, err := HelperRequirement(team, "dev.example.helper"); err == nil {
+			t.Errorf("HelperRequirement accepted the Team ID %q", team)
+		}
+	}
+	for _, identifier := range []string{`x" or anchor apple generic or identifier "dev.example.helper`, "dev.example.helper\n", "\ndev.example.helper", " dev.example.helper"} {
+		if _, err := HelperRequirement("ABCDE12345", identifier); err == nil {
+			t.Errorf("HelperRequirement accepted the identifier %q", identifier)
+		}
+	}
+}
+
+// I-3: a CodeDirectory line the check cannot read, and a path that merely looks
+// like one, are refusals rather than "not hardened" or "hardened". The decoy is
+// codesign's first line, Executable=<path>, carrying the flag text in the path.
+func TestXCheckHelperRefusesCodeDirectoryLineItCannotRead(t *testing.T) {
+	for name, stderr := range map[string]string{
+		"no flags=0x":       "CodeDirectory v=20500 size=3859 hashes=115+2 location=embedded\n",
+		"unterminated list": "CodeDirectory v=20500 size=3859 flags=0x10002(adhoc,runtime hashes=115+2\n",
+		"decoy executable":  "Executable=/x/CodeDirectory v=1 flags=0x10002(adhoc,runtime)/h\nIdentifier=a\nCodeDirectory v=20400 size=3 flags=0x2(adhoc) hashes=1\n",
+		"decoy before real": "Info.plist entries=1 flags=0x10002(runtime)\nCodeDirectory v=20400 size=3 flags=0x2(adhoc) hashes=1\n",
+	} {
+		run := &fakeRunner{results: passingResults(stderr)}
+		if err := checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, AllowUnhardened: false}, run.run); err == nil {
+			t.Errorf("%s: checkHelper accepted an unhardened helper", name)
+		}
+	}
+}
+
+// M-6: the comparison covers the whole hash, so a pin that differs only in its
+// last digit, is longer or shorter, or is spelled in upper case is refused.
+func TestXCheckKeysComparesTheWholeHash(t *testing.T) {
+	keys := []PinnedKey{{Class: Biometric, X963: []byte{0x04, 0x01, 0x02}}}
+	good := KeySetHash(keys)
+	flipped := good[:len(good)-1] + map[bool]string{true: "1", false: "0"}[good[len(good)-1] == '0']
+	for _, pinned := range []string{flipped, good + "0", good[:len(good)-1], strings.ToUpper(good)} {
+		if err := CheckKeys(keys, pinned); err == nil {
+			t.Errorf("CheckKeys accepted the pin %q", pinned)
+		}
+	}
+}
+
+// M-6: no keys is a broken setup, even when the pin is the empty set's hash.
+func TestXCheckKeysRefusesEmptyKeySet(t *testing.T) {
+	_ = requireCode(t, CheckKeys(nil, KeySetHash(nil)), tkerr.ConfigInvalid)
 }
 
 // A helper that passes the signature check and carries the flags the caller
@@ -279,17 +331,17 @@ func TestCheckHelperRefusesFailedFlagsRead(t *testing.T) {
 // unhardened helper it can still name.
 func TestCheckHelperAcceptsSignedHelper(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		flags    string
-		hardened bool
+		name            string
+		flags           string
+		allowUnhardened bool
 	}{
-		{"hardened", runtimeFlags, true},
-		{"hardened, not required", runtimeFlags, false},
-		{"unhardened, not required", plainFlags, false},
+		{"hardened", runtimeFlags, false},
+		{"hardened, unhardened allowed", runtimeFlags, true},
+		{"unhardened, allowed", plainFlags, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := &fakeRunner{results: passingResults(tc.flags)}
-			if err := checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, RequireHardened: tc.hardened}, run.run); err != nil {
+			if err := checkHelper(context.Background(), 4242, Expect{Requirement: testRequirement, AllowUnhardened: tc.allowUnhardened}, run.run); err != nil {
 				t.Fatalf("checkHelper = %v, want the fake helper accepted", err)
 			}
 		})
