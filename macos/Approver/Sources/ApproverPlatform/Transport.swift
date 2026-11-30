@@ -82,12 +82,38 @@ public final class URLSessionTransport: Transport, @unchecked Sendable {
             urlRequest.setValue(value, forHTTPHeaderField: name)
         }
 
-        let data: Data
+        // The body is read while it streams (review 3, I2): a 4 MiB answer
+        // must not be held in memory before the cap is checked. The length
+        // the answer declares is refused before the first byte, and the
+        // accumulated bytes are checked before every append.
+        let stream: URLSession.AsyncBytes
         let answer: URLResponse
-        (data, answer) = try await session.data(for: urlRequest)
-        guard let http = answer as? HTTPURLResponse else { throw TransportError.notHTTP }
-        if (300..<400).contains(http.statusCode) { throw TransportError.redirectRefused }
-        guard data.count <= Self.maxResponseBytes else { throw TransportError.tooLarge }
+        (stream, answer) = try await session.bytes(for: urlRequest)
+        guard let http = answer as? HTTPURLResponse else {
+            stream.task.cancel()
+            throw TransportError.notHTTP
+        }
+        if (300..<400).contains(http.statusCode) {
+            stream.task.cancel()
+            throw TransportError.redirectRefused
+        }
+        if http.expectedContentLength > Int64(Self.maxResponseBytes) {
+            stream.task.cancel()
+            throw TransportError.tooLarge
+        }
+        var data = Data()
+        if http.expectedContentLength > 0 {
+            data.reserveCapacity(
+                Int(min(http.expectedContentLength, Int64(Self.maxResponseBytes)))
+            )
+        }
+        for try await byte in stream {
+            guard data.count < Self.maxResponseBytes else {
+                stream.task.cancel()
+                throw TransportError.tooLarge
+            }
+            data.append(byte)
+        }
 
         var headers: [String: String] = [:]
         for (name, value) in http.allHeaderFields {
@@ -98,7 +124,7 @@ public final class URLSessionTransport: Transport, @unchecked Sendable {
         return HTTPResponse(status: http.statusCode, headers: headers, body: Array(data))
     }
 
-    private static func ephemeralConfiguration() -> URLSessionConfiguration {
+    static func ephemeralConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout

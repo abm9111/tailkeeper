@@ -53,6 +53,9 @@ public struct KeychainAPI: Sendable {
 public enum KeychainError: Error, Equatable {
     case status(OSStatus)
     case undecodable
+    /// lockUnavailable is a lock file this process cannot open or lock: the
+    /// update is refused rather than run unserialised.
+    case lockUnavailable
 }
 
 extension KeychainError: CustomStringConvertible {
@@ -62,6 +65,8 @@ extension KeychainError: CustomStringConvertible {
             return "keychain status \(status)"
         case .undecodable:
             return "keychain item does not decode"
+        case .lockUnavailable:
+            return "keychain lock file unavailable"
         }
     }
 }
@@ -175,26 +180,127 @@ private enum KeychainStore {
     }
 }
 
+/// The in-process half of the update lock (review 3, task 15): an async mutex
+/// that holds the whole load-transform-save. The protocol extension in
+/// ApproverCore can only do load, transform and save one after the other, so a
+/// second writer that lands between them would be overwritten; this gate makes
+/// every update in one process run alone.
+final class StateUpdateGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        let immediate: Bool = lock.withLock {
+            if held { return false }
+            held = true
+            return true
+        }
+        guard !immediate else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let take: Bool = lock.withLock {
+                if held {
+                    waiters.append(continuation)
+                    return false
+                }
+                held = true
+                return true
+            }
+            if take { continuation.resume() }
+        }
+    }
+
+    func release() {
+        let next: CheckedContinuation<Void, Never>? = lock.withLock {
+            if waiters.isEmpty {
+                held = false
+                return nil
+            }
+            return waiters.removeFirst()
+        }
+        next?.resume()
+    }
+}
+
+/// The cross-process half: an exclusive flock on a lock file whose path is a
+/// constructor argument, so a helper started twice cannot interleave an
+/// update with itself. S2b passes a file in the helper's container.
+final class StateFileLock: @unchecked Sendable {
+    private let path: String
+
+    init(path: String) {
+        self.path = path
+    }
+
+    func withLock<T>(_ body: () throws -> T) throws -> T {
+        let descriptor = open(path, O_CREAT | O_RDWR, 0o600)
+        guard descriptor >= 0 else { throw KeychainError.lockUnavailable }
+        defer { close(descriptor) }
+        guard flock(descriptor, LOCK_EX) == 0 else { throw KeychainError.lockUnavailable }
+        defer { _ = flock(descriptor, LOCK_UN) }
+        return try body()
+    }
+}
+
 /// The helper's saved state in one Keychain item. A missing item is a fresh,
 /// unconfigured helper; an item that does not decode throws, so a corrupt blob
-/// fails closed instead of quietly resetting the ledger.
+/// fails closed instead of quietly resetting the ledger. update overrides the
+/// StateStore default with the in-process gate and, when a path is given, the
+/// exclusive file lock.
 public struct KeychainStateStore: StateStore, Sendable {
     private static let account = "state"
 
     private let teamID: String
     private let api: KeychainAPI
+    private let gate = StateUpdateGate()
+    private let fileLock: StateFileLock?
 
-    public init(teamID: String, api: KeychainAPI = .live) {
+    public init(teamID: String, lockFile: String? = nil, api: KeychainAPI = .live) {
         self.teamID = teamID
         self.api = api
+        self.fileLock = lockFile.map(StateFileLock.init(path:))
+    }
+
+    private var group: String {
+        KeychainStore.group(teamID: teamID)
     }
 
     public func load() async throws -> HelperState {
+        try Self.loadState(api: api, group: group)
+    }
+
+    public func save(_ state: HelperState) async throws {
+        try Self.saveState(state, api: api, group: group)
+    }
+
+    /// update loads, transforms and saves while no other update in this
+    /// process (and, with a lock file, no other process) is inside the same
+    /// three steps. The load happens inside the lock, never before it.
+    public func update<T: Sendable>(
+        _ transform: @Sendable (inout HelperState) throws -> T
+    ) async throws -> T {
+        await gate.acquire()
+        defer { gate.release() }
+        if let fileLock {
+            return try fileLock.withLock {
+                var helper = try Self.loadState(api: api, group: group)
+                let value = try transform(&helper)
+                try Self.saveState(helper, api: api, group: group)
+                return value
+            }
+        }
+        var helper = try Self.loadState(api: api, group: group)
+        let value = try transform(&helper)
+        try Self.saveState(helper, api: api, group: group)
+        return value
+    }
+
+    private static func loadState(api: KeychainAPI, group: String) throws -> HelperState {
         let data = try KeychainStore.read(
             api: api,
             service: KeychainNames.stateService,
-            account: Self.account,
-            group: KeychainStore.group(teamID: teamID)
+            account: account,
+            group: group
         )
         guard let data else {
             var helper = HelperState()
@@ -208,7 +314,7 @@ public struct KeychainStateStore: StateStore, Sendable {
         }
     }
 
-    public func save(_ state: HelperState) async throws {
+    private static func saveState(_ state: HelperState, api: KeychainAPI, group: String) throws {
         let data: Data
         do {
             data = try JSONEncoder().encode(state)
@@ -218,8 +324,8 @@ public struct KeychainStateStore: StateStore, Sendable {
         try KeychainStore.save(
             api: api,
             service: KeychainNames.stateService,
-            account: Self.account,
-            group: KeychainStore.group(teamID: teamID),
+            account: account,
+            group: group,
             data: data
         )
     }

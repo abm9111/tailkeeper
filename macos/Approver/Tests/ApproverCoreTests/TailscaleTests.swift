@@ -600,4 +600,63 @@ final class TailscaleTests: XCTestCase {
         XCTAssertFalse(dumped.contains(testAccessToken), dumped)
         XCTAssertFalse(dumped.contains("Set-Cookie"), dumped)
     }
+
+    func testRequestMirrorHasExactlyMethodHostAndPath() {
+        let request = HTTPRequest(
+            method: "POST",
+            url: userInfoURL("/api/v2/device/nAAAA11CNTRL/tags", query: "client_secret=" + testAccessToken),
+            headers: ["Authorization": "Bearer " + testAccessToken],
+            body: Array(testAccessToken.utf8)
+        )
+        let mirror = request.customMirror
+        XCTAssertEqual(mirror.children.count, 3, "the mirror carries a member beyond the three safe ones")
+        var labels: [String] = []
+        var values: [String] = []
+        for child in mirror.children {
+            labels.append(child.label ?? "")
+            values.append((child.value as? String) ?? "")
+        }
+        XCTAssertEqual(labels, ["method", "host", "path"])
+        XCTAssertEqual(values, ["POST", "api.tailscale.com", "/api/v2/device/nAAAA11CNTRL/tags"])
+        var dumped = ""
+        dump(request, to: &dumped)
+        XCTAssertFalse(dumped.contains(testAccessToken), dumped)
+        XCTAssertFalse(dumped.contains("example-user"), dumped)
+        XCTAssertFalse(dumped.contains("example-pass"), dumped)
+        XCTAssertFalse(dumped.contains("Authorization"), dumped)
+    }
+
+    func testRequestDescriptionSanitisesMethodAndHidesUserInfo() {
+        let forgedMethod = "POST\nX-Injected: yes"
+        let request = HTTPRequest(
+            method: forgedMethod,
+            url: userInfoURL("/api/v2/device/nAAAA11CNTRL"),
+            headers: [:],
+            body: []
+        )
+        let description = String(describing: request)
+        XCTAssertFalse(description.contains("\n"), description)
+        XCTAssertTrue(description.contains("\\u{A}"), description)
+        XCTAssertTrue(description.hasPrefix("POST\\u{A}X-Injected: yes api.tailscale.com"), description)
+        XCTAssertFalse(description.contains("example-user"), description)
+        XCTAssertFalse(description.contains("example-pass"), description)
+
+        var dumped = ""
+        dump(request, to: &dumped)
+        XCTAssertFalse(dumped.contains("\nX-Injected"), dumped)
+        XCTAssertFalse(dumped.contains("example-pass"), dumped)
+    }
+}
+
+/// A URL whose user info is set through URLComponents, so no credential-shaped
+/// literal sits in the source for the secret scanners to flag.
+private func userInfoURL(_ path: String, query: String? = nil) -> URL {
+    var parts = URLComponents()
+    parts.scheme = "https"
+    parts.user = "example-user"
+    parts.password = "example-pass"
+    parts.host = "api.tailscale.com"
+    parts.path = path
+    parts.query = query
+    return parts.url!
 }

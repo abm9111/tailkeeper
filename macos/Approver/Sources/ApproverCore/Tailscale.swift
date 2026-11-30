@@ -23,7 +23,7 @@ public struct HTTPRequest: Equatable, Sendable {
 
 extension HTTPRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String {
-        "\(method) \(Self.redactedTarget(url))"
+        "\(Self.redactedMethod(method)) \(Self.redactedTarget(url))"
     }
 
     public var debugDescription: String {
@@ -34,7 +34,7 @@ extension HTTPRequest: CustomStringConvertible, CustomDebugStringConvertible, Cu
         Mirror(
             self,
             children: [
-                "method": method,
+                "method": Self.redactedMethod(method),
                 "host": Self.redactedHost(url),
                 "path": Self.redactedPath(url),
             ],
@@ -49,6 +49,13 @@ extension HTTPRequest: CustomStringConvertible, CustomDebugStringConvertible, Cu
     /// log line or a string interpolation.
     private static func redactedTarget(_ url: URL) -> String {
         redactedHost(url) + redactedPath(url)
+    }
+
+    /// redactedMethod sanitises the method the same way the path is: every
+    /// method this client builds is ASCII, but a description of a request it
+    /// did not build must not be able to forge a log line either.
+    private static func redactedMethod(_ method: String) -> String {
+        Display.sanitise(method, limit: Display.maxReasonLength)
     }
 
     private static func redactedHost(_ url: URL) -> String {

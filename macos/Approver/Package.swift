@@ -1,7 +1,10 @@
 // swift-tools-version: 6.0
-// The macOS approver helper is a Swift library only (ruling R2): no platform
-// code, no third-party package. Every dependency the session has is a protocol
-// with an in-memory fake, so the whole flow is tested without a certificate.
+// The macOS approver helper is two Swift libraries and no third-party package:
+// ApproverCore holds the whole decision with no platform code, and
+// ApproverPlatform holds the adapters whose real calls S2b proves by hand on
+// the owner's Mac. Every dependency the session has is a protocol with an
+// in-memory fake, so the whole flow is tested without a certificate, a
+// Secure Enclave or LocalAuthentication.
 import PackageDescription
 
 let package = Package(
@@ -9,6 +12,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "ApproverCore", targets: ["ApproverCore"]),
+        .library(name: "ApproverPlatform", targets: ["ApproverPlatform"]),
     ],
     targets: [
         .target(
