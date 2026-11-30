@@ -79,13 +79,119 @@ func TestFrameRefusesUnknownKind(t *testing.T) {
 		t.Fatal("Encode of an unknown kind = nil error")
 	}
 	payload := []byte(`{"body":{},"kind":"unknown"}`)
-	frame := make([]byte, 4+len(payload))
-	binary.BigEndian.PutUint32(frame, uint32(len(payload)))
-	copy(frame[4:], payload)
+	frame := prefixedFrame(payload)
 	_, err := approver.Decode(frame)
-	e := wantCode(t, err, tkerr.PlanInvalid)
+	e := wantCode(t, err, tkerr.Internal)
 	if !strings.Contains(e.Message, "unknown") {
 		t.Errorf("message %q does not name the unknown kind", e.Message)
+	}
+	if !strings.Contains(e.Hint, "protocol") {
+		t.Errorf("hint %q does not name the helper protocol", e.Hint)
+	}
+}
+
+// prefixedFrame returns payload behind the 4-byte big-endian length prefix.
+func prefixedFrame(payload []byte) []byte {
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
+	return frame
+}
+
+// A frame is exactly one canonical object. A duplicate key is refused rather
+// than resolved to the last value, and the refusal is internal_error: the peer
+// sent a frame this protocol cannot read.
+func TestDecodeRefusesDuplicateKind(t *testing.T) {
+	for name, payload := range map[string]string{
+		"a repeated kind": `{"body":{},"kind":"hello","kind":"result"}`,
+		"a repeated body": `{"body":{},"body":{"n":1},"kind":"hello"}`,
+	} {
+		_, err := approver.Decode(prefixedFrame([]byte(payload)))
+		e := wantCode(t, err, tkerr.Internal)
+		if !strings.Contains(e.Hint, "protocol") {
+			t.Errorf("%s: hint %q does not name the helper protocol", name, e.Hint)
+		}
+	}
+}
+
+// encoding/json matches object keys to fields without regard to case, so only a
+// canonical re-encoding catches a key spelled with another case.
+func TestDecodeRefusesCaseVariantKeys(t *testing.T) {
+	for _, payload := range map[string]string{
+		"a capitalised body": `{"Body":{},"kind":"hello"}`,
+		"a capitalised kind": `{"body":{},"Kind":"hello"}`,
+	} {
+		_, err := approver.Decode(prefixedFrame([]byte(payload)))
+		_ = wantCode(t, err, tkerr.Internal)
+	}
+}
+
+// Whitespace and invalid UTF-8 are not the bytes the helper encodes: the frame
+// must equal the canonical encoding of what it carries.
+func TestDecodeRefusesWhitespaceAndInvalidUTF8(t *testing.T) {
+	for _, payload := range map[string][]byte{
+		"a space":       []byte(`{"body":{}, "kind":"hello"}`),
+		"a newline":     []byte("{\"body\":{},\n\"kind\":\"hello\"}"),
+		"invalid UTF-8": []byte("{\"body\":\"\xff\",\"kind\":\"hello\"}"),
+	} {
+		_, err := approver.Decode(prefixedFrame(payload))
+		_ = wantCode(t, err, tkerr.Internal)
+	}
+}
+
+// countingReader counts the bytes it hands out, so a test can see how far a
+// reader went before refusing.
+type countingReader struct {
+	data []byte
+	n    int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	if len(c.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, c.data)
+	c.data = c.data[n:]
+	c.n += n
+	return n, nil
+}
+
+// ReadFrame refuses a declared length over the limit after the 4-byte prefix,
+// before it allocates or reads a body: a peer cannot make Go reserve 4 GiB.
+func TestReadFrameRefusesOversizeBeforeReading(t *testing.T) {
+	prefix := make([]byte, 4)
+	binary.BigEndian.PutUint32(prefix, approver.MaxFrame+1)
+	reader := &countingReader{data: append(prefix, bytes.Repeat([]byte{'x'}, 1024)...)}
+	_, err := approver.ReadFrame(reader)
+	e := wantCode(t, err, tkerr.Internal)
+	if !strings.Contains(e.Hint, "protocol") {
+		t.Errorf("hint %q does not name the helper protocol", e.Hint)
+	}
+	if reader.n > 4 {
+		t.Errorf("ReadFrame read %d bytes, want at most the 4-byte prefix", reader.n)
+	}
+}
+
+// Exactly MaxFrame of payload is one frame; one more byte is over the limit, and
+// the refusal is the wire's internal_error rather than a plan error.
+func TestExactlyMaxFrameAcceptedAndOneMoreRefused(t *testing.T) {
+	const wrapper = 26 // {"body":"…","kind":"hello"}
+	body := strings.Repeat("a", approver.MaxFrame-wrapper)
+	frame, err := approver.Encode(approver.Frame{Kind: approver.KindHello, Body: json.RawMessage(`"` + body + `"`)})
+	if err != nil {
+		t.Fatalf("Encode of exactly MaxFrame = %v, want a frame", err)
+	}
+	if len(frame) != 4+approver.MaxFrame {
+		t.Fatalf("frame length = %d, want %d", len(frame), 4+approver.MaxFrame)
+	}
+	if _, err := approver.Decode(frame); err != nil {
+		t.Fatalf("Decode of exactly MaxFrame = %v", err)
+	}
+	over := approver.Frame{Kind: approver.KindHello, Body: json.RawMessage(`"` + body + `a"`)}
+	_, err = approver.Encode(over)
+	e := wantCode(t, err, tkerr.Internal)
+	if !strings.Contains(e.Hint, "protocol") {
+		t.Errorf("hint %q does not name the helper protocol", e.Hint)
 	}
 }
 

@@ -59,8 +59,8 @@ func Encode(f Frame) ([]byte, error) {
 		Kind Kind            `json:"kind"`
 	}{Body: f.Body, Kind: f.Kind})
 	if err != nil {
-		return nil, tkerr.Wrap(tkerr.PlanInvalid, err, "approver wire: the frame body cannot be encoded",
-			"send a body that is JSON")
+		return nil, tkerr.Wrap(tkerr.Internal, err, "approver wire: the frame body cannot be encoded",
+			helperProtocolHint)
 	}
 	if len(payload) > MaxFrame {
 		return nil, wireError("the frame is larger than the 64 KiB limit")
@@ -72,7 +72,8 @@ func Encode(f Frame) ([]byte, error) {
 }
 
 // Decode reads exactly one frame: the length must match the bytes that follow,
-// no more and no fewer, and the kind must be one both sides know (R11).
+// no more and no fewer, the payload must be exactly canonical JSON, and the kind
+// must be one both sides know (R11).
 func Decode(frame []byte) (Frame, error) {
 	if len(frame) < 4 {
 		return Frame{}, wireError("the frame is shorter than its length prefix")
@@ -108,6 +109,22 @@ func decodePayload(payload []byte) (Frame, error) {
 	if !wire.Kind.known() {
 		return Frame{}, wireError("the kind " + string(wire.Kind) + " is not one tailkeeper knows")
 	}
+	// The frame must be exactly the canonical encoding of what it carries: a
+	// duplicate key (which encoding/json resolves to the last value), a key
+	// spelled with another case (which encoding/json matches anyway), a space,
+	// invalid UTF-8 (which encoding/json replaces) and an unknown member all
+	// change the re-encoding, so none of them can pass as the bytes the helper
+	// wrote.
+	canonical, err := plan.Canonical(struct {
+		Body json.RawMessage `json:"body"`
+		Kind Kind            `json:"kind"`
+	}{Body: wire.Body, Kind: wire.Kind})
+	if err != nil {
+		return Frame{}, wireError("the frame is not canonical JSON")
+	}
+	if !bytes.Equal(canonical, payload) {
+		return Frame{}, wireError("the frame is not canonical JSON")
+	}
 	return Frame{Kind: wire.Kind, Body: wire.Body}, nil
 }
 
@@ -116,17 +133,19 @@ func decodePayload(payload []byte) (Frame, error) {
 func ReadFrame(r io.Reader) (Frame, error) {
 	var prefix [4]byte
 	if _, err := io.ReadFull(r, prefix[:]); err != nil {
-		return Frame{}, tkerr.Wrap(tkerr.PlanInvalid, err, "approver wire: the frame ended before its length prefix",
-			"check the helper connection")
+		return Frame{}, tkerr.Wrap(tkerr.Internal, err, "approver wire: the frame ended before its length prefix",
+			helperProtocolHint)
 	}
 	length := binary.BigEndian.Uint32(prefix[:])
+	// The limit is checked before make: a peer that announces 4 GiB must not make
+	// Go reserve it, and one that announces MaxFrame+1 must not be read at all.
 	if length > MaxFrame {
 		return Frame{}, wireError("the frame is larger than the 64 KiB limit")
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
-		return Frame{}, tkerr.Wrap(tkerr.PlanInvalid, err, "approver wire: the frame ended before its body",
-			"check the helper connection")
+		return Frame{}, tkerr.Wrap(tkerr.Internal, err, "approver wire: the frame ended before its body",
+			helperProtocolHint)
 	}
 	return decodePayload(payload)
 }
@@ -138,13 +157,18 @@ func WriteFrame(w io.Writer, f Frame) error {
 		return err
 	}
 	if _, err := w.Write(frame); err != nil {
-		return tkerr.Wrap(tkerr.Internal, err, "approver wire: the frame cannot be written", "check the helper connection")
+		return tkerr.Wrap(tkerr.Internal, err, "approver wire: the frame cannot be written", helperProtocolHint)
 	}
 	return nil
 }
 
-// wireError is a malformed frame: its content is refused with plan_invalid,
-// because a frame that cannot be read is not a plan tailkeeper can act on.
+// helperProtocolHint names the helper protocol in every wire refusal, so a
+// reader knows the failure is in the frame exchange rather than the plan.
+const helperProtocolHint = "check that the Touch ID helper speaks the same protocol, then reconnect"
+
+// wireError is a frame this side cannot read. The content is refused with
+// internal_error: a frame that does not follow the protocol is not a plan, and
+// plan_invalid would blame the plan for a broken connection.
 func wireError(message string) error {
-	return tkerr.New(tkerr.PlanInvalid, "approver wire: "+message, "reconnect to the Touch ID helper")
+	return tkerr.New(tkerr.Internal, "approver wire: "+message, helperProtocolHint)
 }

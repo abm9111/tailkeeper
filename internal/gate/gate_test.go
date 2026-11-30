@@ -194,3 +194,35 @@ func TestTouchIDSessionBelowPresenceMinimumStops(t *testing.T) {
 		t.Errorf("message %q does not say the touchid approval's assurance is below the minimum", e.Message)
 	}
 }
+
+// The touchid approver carries exactly two assurances: presence from key B and
+// session from key P. "identity" outranks session in the gate table, but no
+// Touch ID key can produce it, so a plan claiming it is refused rather than
+// trusted for its rank.
+func TestTouchIDIdentityAssuranceRefused(t *testing.T) {
+	a := touchIDApproval()
+	a.Assurance = "identity"
+	err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
+	e := wantCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "identity") {
+		t.Errorf("message %q does not name the refused assurance", e.Message)
+	}
+	if !strings.Contains(e.Message, "presence") || !strings.Contains(e.Message, "session") {
+		t.Errorf("message %q does not name the two assurances a Touch ID approval carries", e.Message)
+	}
+}
+
+// Approver names compare exactly: a lookalike is another approver, not this one.
+// The exact name with an assurance no Touch ID key produces is refused too.
+func TestLookalikeApproverNamesRefused(t *testing.T) {
+	for _, name := range []string{"touchidx", "Touchid", "touchid "} {
+		a := touchIDApproval()
+		a.Approver = name
+		err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
+		_ = wantCode(t, err, tkerr.ApprovalDenied)
+	}
+	a := touchIDApproval()
+	a.Assurance = "identity"
+	err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
+	_ = wantCode(t, err, tkerr.ApprovalDenied)
+}

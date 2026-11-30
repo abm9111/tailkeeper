@@ -5,7 +5,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,6 +147,115 @@ func TestVerifyRefusesUnpinnedKey(t *testing.T) {
 	_ = wantCode(t, err, tkerr.SignatureInvalid)
 }
 
+// An empty signature approves nothing, and the refusal says so rather than
+// reporting a mismatch with a signature that was never made.
+func TestVerifyRefusesEmptySignature(t *testing.T) {
+	key := newKey(t)
+	pk := pinned(t, approver.Biometric, key)
+	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, nil, now)
+	e := wantCode(t, err, tkerr.SignatureInvalid)
+	if !strings.Contains(e.Message, "empty") {
+		t.Errorf("message %q does not say the signature is empty", e.Message)
+	}
+}
+
+// A signature that is not DER at all, or DER cut short, is refused as a broken
+// signature with a message that names the encoding: no pinned key can verify it,
+// and reporting "does not match" would hide a broken helper behind a wrong key.
+func TestVerifyRefusesGarbageAndTruncatedSignatures(t *testing.T) {
+	key := newKey(t)
+	pk := pinned(t, approver.Biometric, key)
+	good := sign(t, key, testPlanID, sealedPlan)
+	for name, sig := range map[string][]byte{
+		"garbage":           {0x01, 0x02, 0x03},
+		"truncated":         good[:len(good)-1],
+		"an empty sequence": {0x30, 0x00},
+	} {
+		_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, now)
+		e := wantCode(t, err, tkerr.SignatureInvalid)
+		if !strings.Contains(e.Message, "DER") {
+			t.Errorf("%s: message %q does not say the signature is not DER", name, e.Message)
+		}
+	}
+}
+
+// Bytes after the DER signature are not part of it: trimming them silently would
+// let a helper pass a different encoding through the same check.
+func TestVerifyRefusesTrailingBytes(t *testing.T) {
+	key := newKey(t)
+	pk := pinned(t, approver.Passcode, key)
+	sig := append(sign(t, key, testPlanID, sealedPlan), 0x00)
+	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, now)
+	e := wantCode(t, err, tkerr.SignatureInvalid)
+	if !strings.Contains(e.Message, "DER") {
+		t.Errorf("message %q does not say the signature is not DER", e.Message)
+	}
+}
+
+// The keys are tried in order, so a signature by the second key reports the
+// second key's class. The whole set is validated first: one unknown class
+// refuses the approval even though another key would verify it.
+func TestVerifyTwoKeySetUsesTheSigningKeysClass(t *testing.T) {
+	first, second := newKey(t), newKey(t)
+	one := pinned(t, approver.Biometric, first)
+	two := pinned(t, approver.Passcode, second)
+	sig := sign(t, second, testPlanID, sealedPlan)
+	got, err := approver.Verify([]approver.PinnedKey{one, two}, testPlanID, sealedPlan, sig, now)
+	if err != nil {
+		t.Fatalf("Verify with the second key signing = %v, want an approval", err)
+	}
+	if got.Assurance != "session" || got.Principal != approver.Principal(two.X963) {
+		t.Fatalf("Verify = %+v, want the second key's session approval", got)
+	}
+	unknown := pinned(t, approver.KeyClass("webauthn"), newKey(t))
+	_, err = approver.Verify([]approver.PinnedKey{unknown, two}, testPlanID, sealedPlan, sig, now)
+	_ = wantCode(t, err, tkerr.ConfigInvalid)
+}
+
+// One public key pinned twice is a broken configuration: the two copies could
+// carry two classes, so the approval would depend on their order.
+func TestVerifyRefusesDuplicatePoint(t *testing.T) {
+	key := newKey(t)
+	pk := pinned(t, approver.Biometric, key)
+	sig := sign(t, key, testPlanID, sealedPlan)
+	_, err := approver.Verify([]approver.PinnedKey{pk, pk}, testPlanID, sealedPlan, sig, now)
+	_ = wantCode(t, err, tkerr.ConfigInvalid)
+}
+
+// A key class outside the two R7 names maps to no assurance, so the key set is
+// broken rather than the signature: refuse before verifying anything.
+func TestVerifyRefusesUnknownClass(t *testing.T) {
+	key := newKey(t)
+	sig := sign(t, key, testPlanID, sealedPlan)
+	bad := pinned(t, approver.KeyClass("webauthn"), key)
+	_, err := approver.Verify([]approver.PinnedKey{bad}, testPlanID, sealedPlan, sig, now)
+	e := wantCode(t, err, tkerr.ConfigInvalid)
+	if !strings.Contains(e.Message, "webauthn") {
+		t.Errorf("message %q does not name the unknown class", e.Message)
+	}
+	empty := pinned(t, approver.KeyClass(""), key)
+	_, err = approver.Verify([]approver.PinnedKey{empty}, testPlanID, sealedPlan, sig, now)
+	_ = wantCode(t, err, tkerr.ConfigInvalid)
+}
+
+// The principal is a known answer: the P-256 generator point has fixed bytes, so
+// it must always name the same key. The principal names the point, not the class,
+// so pinning that point twice is refused before any signature is tried.
+func TestPrincipalKnownAnswer(t *testing.T) {
+	generator, err := hex.DecodeString("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+	if err != nil {
+		t.Fatalf("decode the generator point: %v", err)
+	}
+	if got, want := approver.Principal(generator), "touchid:698bea63dc44a344"; got != want {
+		t.Fatalf("Principal of the P-256 generator = %q, want %q", got, want)
+	}
+	_, err = approver.Verify([]approver.PinnedKey{
+		{Class: approver.Biometric, X963: generator},
+		{Class: approver.Passcode, X963: generator},
+	}, testPlanID, sealedPlan, nil, now)
+	_ = wantCode(t, err, tkerr.ConfigInvalid)
+}
+
 // A pinned key that is not a valid P-256 point is a broken configuration, not
 // a bad signature: an empty point is not on the curve.
 func TestVerifyRefusesBadPoint(t *testing.T) {
@@ -154,7 +265,7 @@ func TestVerifyRefusesBadPoint(t *testing.T) {
 	bad[0] = 4
 	_, err := approver.Verify([]approver.PinnedKey{{Class: approver.Biometric, X963: bad}},
 		testPlanID, sealedPlan, sig, now)
-	_ = wantCode(t, err, tkerr.ConfigUnsafe)
+	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }
 
 // No pinned key at all verifies nothing; the code refuses rather than falling
@@ -163,7 +274,7 @@ func TestVerifyRefusesAnEmptyKeySet(t *testing.T) {
 	key := newKey(t)
 	sig := sign(t, key, testPlanID, sealedPlan)
 	_, err := approver.Verify(nil, testPlanID, sealedPlan, sig, now)
-	_ = wantCode(t, err, tkerr.ConfigUnsafe)
+	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }
 
 // The principal names the key, not the plan or the moment: the same point gives

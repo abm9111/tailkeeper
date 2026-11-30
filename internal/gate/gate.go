@@ -90,6 +90,15 @@ func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDi
 			", and this slice accepts only the signature and touchid approvers",
 			"approve the plan with `tailkeeper plan sign "+p.ID+"` or the Touch ID helper")
 	}
+	// The Touch ID approver carries exactly the two assurances its two keys
+	// produce (R7). The rank table accepts others, such as identity, that no key
+	// in this approver can carry, so the set is checked explicitly rather than
+	// ranked.
+	if a.Approver == "touchid" && a.Assurance != "presence" && a.Assurance != "session" {
+		return tkerr.New(tkerr.ApprovalDenied, "the touchid approval carries the assurance "+a.Assurance+
+			", and a Touch ID approval carries presence or session",
+			"approve the plan with key B (presence) or key P (session)")
+	}
 	min := MinAssurance(cfg, p.EffectiveTier)
 	minRank, ok := rank[min]
 	if !ok {
