@@ -23,7 +23,7 @@ public struct HTTPRequest: Equatable, Sendable {
 
 extension HTTPRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String {
-        "\(method) \(url.host ?? "")\(url.path)"
+        "\(method) \(Self.redactedTarget(url))"
     }
 
     public var debugDescription: String {
@@ -33,15 +33,36 @@ extension HTTPRequest: CustomStringConvertible, CustomDebugStringConvertible, Cu
     public var customMirror: Mirror {
         Mirror(
             self,
-            children: ["method": method, "host": url.host ?? "", "path": url.path],
+            children: [
+                "method": method,
+                "host": Self.redactedHost(url),
+                "path": Self.redactedPath(url),
+            ],
             displayStyle: .struct
         )
+    }
+
+    /// redactedTarget names the host and the path as they were written. The
+    /// query, the user info and the fragment are never printed: a query can
+    /// carry a token. The path keeps its percent escapes and is sanitised, so a
+    /// decoded newline, carriage return, quote or bidi override cannot forge a
+    /// log line or a string interpolation.
+    private static func redactedTarget(_ url: URL) -> String {
+        redactedHost(url) + redactedPath(url)
+    }
+
+    private static func redactedHost(_ url: URL) -> String {
+        Display.sanitise(url.host ?? "", limit: Display.maxReasonLength)
+    }
+
+    private static func redactedPath(_ url: URL) -> String {
+        Display.sanitise(url.path(percentEncoded: true), limit: Display.maxReasonLength)
     }
 }
 
 /// One HTTP response a transport returns. Its description names only the
 /// status: headers and body can carry a token.
-public struct HTTPResponse: Sendable {
+public struct HTTPResponse: Equatable, Sendable {
     public let status: Int
     public let headers: [String: String]
     public let body: [UInt8]

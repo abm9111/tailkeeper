@@ -15,9 +15,19 @@ let package = Package(
             name: "ApproverCore",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
+        .target(
+            name: "ApproverPlatform",
+            dependencies: ["ApproverCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
         .testTarget(
             name: "ApproverCoreTests",
             dependencies: ["ApproverCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "ApproverPlatformTests",
+            dependencies: ["ApproverPlatform", "ApproverCore"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
     ]

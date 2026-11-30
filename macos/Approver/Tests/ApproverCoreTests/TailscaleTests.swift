@@ -514,4 +514,90 @@ final class TailscaleTests: XCTestCase {
             XCTAssertEqual(error as? TailscaleError, .badBody)
         }
     }
+
+    func testRequestDescriptionHidesSecret() {
+        let request = HTTPRequest(
+            method: "POST",
+            url: URL(string: "https://api.tailscale.com/api/v2/device/nAAAA11CNTRL/tags?client_secret=" + testAccessToken)!,
+            headers: ["Authorization": "Bearer " + testAccessToken],
+            body: Array(("{\"access_token\":\"" + testAccessToken + "\"}").utf8)
+        )
+        let description = String(describing: request)
+        XCTAssertFalse(description.contains(testAccessToken), "the description carried the body or a header")
+        XCTAssertFalse(description.contains("Authorization"), "the description carried a header name")
+        XCTAssertEqual(description, "POST api.tailscale.com/api/v2/device/nAAAA11CNTRL/tags")
+
+        // A path that percent-encodes control characters, a quote and a bidi
+        // override must stay as it was written: decoding it puts all four into
+        // the string verbatim, so a log line could be forged.
+        let forged = HTTPRequest(
+            method: "POST",
+            url: URL(
+                string: "https://api.tailscale.com/api/v2/device/nAAAA11CNTRL%0Aforged%0D%22quoted%22%E2%80%AEright-to-left"
+            )!,
+            headers: ["Authorization": "Bearer " + testAccessToken],
+            body: []
+        )
+        let forgedDescription = String(describing: forged)
+        XCTAssertFalse(forgedDescription.contains("\n"), forgedDescription)
+        XCTAssertFalse(forgedDescription.contains("\r"), forgedDescription)
+        XCTAssertFalse(forgedDescription.contains("\u{202E}"), forgedDescription)
+        XCTAssertFalse(forgedDescription.contains("\""), forgedDescription)
+        XCTAssertTrue(forgedDescription.contains("%0A"), forgedDescription)
+    }
+
+    func testRequestReflectionHidesSecret() {
+        let request = HTTPRequest(
+            method: "POST",
+            url: URL(string: "https://api.tailscale.com/api/v2/oauth/token?client_secret=" + testAccessToken)!,
+            headers: ["Authorization": "Bearer " + testAccessToken],
+            body: Array(testAccessToken.utf8)
+        )
+        var dumped = ""
+        dump(request, to: &dumped)
+        let reflected = String(reflecting: request)
+        for text in [dumped, reflected] {
+            XCTAssertFalse(text.contains(testAccessToken), text)
+            XCTAssertFalse(text.contains("Authorization"), text)
+        }
+
+        let forged = HTTPRequest(
+            method: "GET",
+            url: URL(string: "https://api.tailscale.com/api/v2/x%0Ay%22z%E2%80%AEw")!,
+            headers: [:],
+            body: []
+        )
+        var forgedDump = ""
+        dump(forged, to: &forgedDump)
+        let forgedReflection = String(reflecting: forged)
+        XCTAssertTrue(forgedDump.contains("%0A"), forgedDump)
+        XCTAssertTrue(forgedReflection.contains("%0A"), forgedReflection)
+        XCTAssertFalse(forgedReflection.contains("\n"), forgedReflection)
+        XCTAssertFalse(forgedReflection.contains("\u{202E}"), forgedReflection)
+    }
+
+    func testResponseDescriptionHidesToken() {
+        let response = HTTPResponse(
+            status: 200,
+            headers: ["Set-Cookie": testAccessToken],
+            body: Array(("{\"access_token\":\"" + testAccessToken + "\"}").utf8)
+        )
+        let same = HTTPResponse(
+            status: 200,
+            headers: ["Set-Cookie": testAccessToken],
+            body: Array(("{\"access_token\":\"" + testAccessToken + "\"}").utf8)
+        )
+        let different = HTTPResponse(status: 200, headers: [:], body: [])
+        // Redaction must not blur two answers: the token-bearing one still
+        // compares as itself and differs from one without the token.
+        XCTAssertEqual(response, same)
+        XCTAssertNotEqual(response, different)
+        for text in [String(describing: response), String(reflecting: response)] {
+            XCTAssertEqual(text, "HTTP 200")
+        }
+        var dumped = ""
+        dump(response, to: &dumped)
+        XCTAssertFalse(dumped.contains(testAccessToken), dumped)
+        XCTAssertFalse(dumped.contains("Set-Cookie"), dumped)
+    }
 }
