@@ -103,10 +103,9 @@ func TestVerifyRunsTheSwiftApproverTestsOnMacOSOnly(t *testing.T) {
 }
 
 // requireApproverNightlyFuzzEntry holds the other CI leg this task adds: the
-// approver's FuzzDecode target must have its own nightly job and the Makefile's
-// default must count it, or the target never runs at night. Without this
-// assertion the Swift-step tests would pass against a tree that lacks the
-// task's workflow change.
+// approver's FuzzDecode target must have its own nightly job, or the target
+// never runs at night. The Makefile's FUZZ_MIN is judged by the fuzz matrix
+// test, which counts every target; this helper must not hard-code its value.
 func requireApproverNightlyFuzzEntry(t *testing.T) {
 	t.Helper()
 	data, err := os.ReadFile("../../.github/workflows/fuzz.yml")
@@ -144,13 +143,6 @@ func requireApproverNightlyFuzzEntry(t *testing.T) {
 	if !listed {
 		t.Fatal("the nightly fuzz matrix does not list ./internal/approver: FuzzDecode never runs at night")
 	}
-	mk, err := os.ReadFile("../../Makefile")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(mk), "FUZZ_MIN ?= 20") {
-		t.Errorf("the Makefile's FUZZ_MIN does not count the approver's fuzz target")
-	}
 }
 
 // TestSwiftStepIsExact holds the macOS leg to the one command the Makefile
@@ -173,6 +165,28 @@ func TestSwiftStepIsExact(t *testing.T) {
 		t.Errorf("the test-os matrix is %v, want macos-26 in it", j.Strategy.Matrix.OS)
 	}
 	requireApproverNightlyFuzzEntry(t)
+}
+
+// TestSwiftStepHasNoEnv refuses any value for SWIFT_TEST_FLAGS on the Swift
+// step: a value there would change what CI runs. The step must carry the
+// explicit empty pin, so the no-env contract is a fact of the workflow and not
+// an accident of omission; any other env variable is refused too.
+func TestSwiftStepHasNoEnv(t *testing.T) {
+	wf := loadSwiftWorkflow(t)
+	j, ok := wf.Jobs["test-os"]
+	if !ok {
+		t.Fatal("verify.yml has no test-os job")
+	}
+	s := swiftStep(t, j)
+	if s.Env == nil {
+		t.Fatal("the swift-test step has no env map: it must pin SWIFT_TEST_FLAGS to empty")
+	}
+	if value := s.Env["SWIFT_TEST_FLAGS"]; value != "" {
+		t.Errorf("the swift-test step sets SWIFT_TEST_FLAGS=%q: the step must run the Makefile target as written", value)
+	}
+	if len(s.Env) != 1 {
+		t.Errorf("the swift-test step sets env %v, want only SWIFT_TEST_FLAGS pinned to empty", s.Env)
+	}
 }
 
 // TestSwiftStepCannotBeSoftened refuses the two ways the macOS leg could stop

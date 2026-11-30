@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/abm9111/tailkeeper/internal/plan"
@@ -63,7 +64,7 @@ func Encode(f Frame) ([]byte, error) {
 			helperProtocolHint)
 	}
 	if len(payload) > MaxFrame {
-		return nil, wireError("the frame is larger than the 64 KiB limit")
+		return nil, sizeError(uint64(len(payload)))
 	}
 	frame := make([]byte, 4+len(payload))
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload))) //nolint:gosec // G115: the length was just bounded by MaxFrame, which fits a uint32
@@ -80,7 +81,7 @@ func Decode(frame []byte) (Frame, error) {
 	}
 	length := binary.BigEndian.Uint32(frame[:4])
 	if length > MaxFrame {
-		return Frame{}, wireError("the frame is larger than the 64 KiB limit")
+		return Frame{}, sizeError(uint64(length))
 	}
 	if uint64(len(frame)) < 4+uint64(length) {
 		return Frame{}, wireError("the frame ends before its length says")
@@ -140,7 +141,7 @@ func ReadFrame(r io.Reader) (Frame, error) {
 	// The limit is checked before make: a peer that announces 4 GiB must not make
 	// Go reserve it, and one that announces MaxFrame+1 must not be read at all.
 	if length > MaxFrame {
-		return Frame{}, wireError("the frame is larger than the 64 KiB limit")
+		return Frame{}, sizeError(uint64(length))
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
@@ -171,4 +172,11 @@ const helperProtocolHint = "check that the Touch ID helper speaks the same proto
 // plan_invalid would blame the plan for a broken connection.
 func wireError(message string) error {
 	return tkerr.New(tkerr.Internal, "approver wire: "+message, helperProtocolHint)
+}
+
+// sizeError is the one refusal for a frame over MaxFrame. It names the
+// announced payload count, so a size refusal is distinguishable from a short
+// read even when the body never arrived (R11).
+func sizeError(announced uint64) error {
+	return wireError(fmt.Sprintf("the frame announces %d bytes, over the 64 KiB limit", announced))
 }

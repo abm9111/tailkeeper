@@ -28,6 +28,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/approver"
 	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
 var updateCorpus = flag.Bool("update", false, "regenerate the Go-Swift conformance corpus")
@@ -389,6 +390,9 @@ func frameCases(t *testing.T) map[string]corpusCase {
 		{"short", hello[:len(hello)-1], "short"},
 		{"trailing", append(append([]byte{}, hello...), 'x'), "trailing"},
 		{"unknown-kind", rawFrame([]byte(`{"body":{},"kind":"unknown"}`)), "unknown_kind"},
+		{"missing-body", rawFrame([]byte(`{"kind":"hello"}`)), "not_canonical"},
+		{"non-ascii-key", rawFrame([]byte(`{"body":{},"bödy":{},"kind":"hello"}`)), "not_canonical"},
+		{"control-key", rawFrame([]byte("{\"\\u0001kind\":\"hello\",\"body\":{}}")), "not_canonical"},
 		{"duplicate-kind", rawFrame([]byte(`{"body":{},"kind":"hello","kind":"result"}`)), "duplicate_key"},
 		{"case-variant", rawFrame([]byte(`{"Body":{},"kind":"hello"}`)), "not_canonical"},
 		{"bom-key", rawFrame([]byte("{\"body\":{},\"\ufeffkind\":\"hello\"}")), "not_canonical"},
@@ -798,6 +802,11 @@ func frameReasonHolds(data []byte, reason string) bool {
 		if err != nil {
 			return false
 		}
+		// A frame is exactly {"body":…,"kind":…}: an absent member is as much a
+		// defect as one outside the schema.
+		if !keys["body"] || !keys["kind"] {
+			return true
+		}
 		for key := range keys {
 			if key != "body" && key != "kind" {
 				return true
@@ -824,6 +833,78 @@ func knownFrameKind(kind string) bool {
 		return true
 	}
 	return false
+}
+
+// goFrameReason maps a Decode refusal onto the manifest's vocabulary, the same
+// words the Swift helper uses. The structural refusals name themselves; a
+// duplicate key and invalid UTF-8 both surface as the canonical-bytes refusal,
+// so the bytes decide those two.
+func goFrameReason(t *testing.T, data []byte, err error) string {
+	t.Helper()
+	e := tkerr.From(err)
+	switch {
+	case strings.Contains(e.Message, "over the 64 KiB limit"):
+		return "too_large"
+	case strings.Contains(e.Message, "shorter than its length prefix"),
+		strings.Contains(e.Message, "ends before its length says"):
+		return "short"
+	case strings.Contains(e.Message, "bytes after it"):
+		return "trailing"
+	case strings.Contains(e.Message, "is not one tailkeeper knows"):
+		return "unknown_kind"
+	}
+	if len(data) >= 4 {
+		payload := data[4:]
+		if !utf8.Valid(payload) {
+			return "invalid_utf8"
+		}
+		if hasDuplicateKey(payload) {
+			return "duplicate_key"
+		}
+	}
+	return "not_canonical"
+}
+
+// TestCorpusGoReasonsMatch holds Go's refusal to the same reason the manifest
+// names for Swift: a file both sides refuse for different reasons is not a
+// conformance corpus. Plans are covered by TestCorpusReasonsAreSpecific and by
+// the Swift plan-reason mapping; this test owns the frames Go's codec reads.
+// The three frames that made Go refuse a missing member and a hostile key must
+// be in the manifest, so a corpus that lost them fails here.
+func TestCorpusGoReasonsMatch(t *testing.T) {
+	manifest := readManifest(t)
+	required := map[string]bool{
+		"frames/missing-body.bin":  false,
+		"frames/non-ascii-key.bin": false,
+		"frames/control-key.bin":   false,
+	}
+	checked := 0
+	for _, entry := range manifest.Files {
+		if _, ok := required[entry.File]; ok {
+			required[entry.File] = true
+		}
+		if entry.Accept || !strings.HasPrefix(entry.File, "frames/") {
+			continue
+		}
+		data := readCorpusFile(t, entry.File)
+		_, err := approver.Decode(data)
+		if err == nil {
+			t.Errorf("%s is accepted by Go, want a refusal", entry.File)
+			continue
+		}
+		checked++
+		if got := goFrameReason(t, data, err); got != entry.Reason {
+			t.Errorf("%s is refused by Go for %s, manifest says %s", entry.File, got, entry.Reason)
+		}
+	}
+	for file, present := range required {
+		if !present {
+			t.Errorf("the corpus manifest does not list %s", file)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("the corpus holds no refused frame")
+	}
 }
 
 // planRootKeys is the sealed plan's root schema, approval and results included

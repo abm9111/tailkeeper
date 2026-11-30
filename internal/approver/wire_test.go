@@ -172,6 +172,52 @@ func TestReadFrameRefusesOversizeBeforeReading(t *testing.T) {
 	}
 }
 
+// ReadFrame accepts exactly MaxFrame of payload and refuses MaxFrame+1: the
+// prefix is the payload count, the boundary is >, not >=, and the size error
+// names the announced count so it cannot be mistaken for a short read.
+func TestReadFrameBoundary(t *testing.T) {
+	const wrapper = 26 // {"body":"…","kind":"hello"}
+	body := strings.Repeat("a", approver.MaxFrame-wrapper)
+	frame, err := approver.Encode(approver.Frame{Kind: approver.KindHello, Body: json.RawMessage(`"` + body + `"`)})
+	if err != nil {
+		t.Fatalf("Encode of exactly MaxFrame = %v, want a frame", err)
+	}
+	got, err := approver.ReadFrame(bytes.NewReader(frame))
+	if err != nil {
+		t.Fatalf("ReadFrame of exactly MaxFrame = %v, want a frame", err)
+	}
+	if got.Kind != approver.KindHello {
+		t.Fatalf("ReadFrame kind = %q, want %q", got.Kind, approver.KindHello)
+	}
+	if want := `"` + body + `"`; string(got.Body) != want {
+		t.Fatalf("ReadFrame body is not the exactly-MaxFrame payload")
+	}
+
+	over := make([]byte, 4)
+	binary.BigEndian.PutUint32(over, approver.MaxFrame+1)
+	_, err = approver.ReadFrame(bytes.NewReader(over))
+	e := wantCode(t, err, tkerr.Internal)
+	if !strings.Contains(e.Message, "65537") {
+		t.Errorf("message %q does not name the announced %d bytes", e.Message, approver.MaxFrame+1)
+	}
+}
+
+// ReadFrame checks the announced length before it reads a body: a peer that
+// announces a huge frame and sends nothing gets the size error, not EOF, and
+// the error names the announced count.
+func TestReadFrameHugeLengthIsSizeErrorNotEOF(t *testing.T) {
+	prefix := make([]byte, 4)
+	binary.BigEndian.PutUint32(prefix, ^uint32(0))
+	_, err := approver.ReadFrame(bytes.NewReader(prefix))
+	e := wantCode(t, err, tkerr.Internal)
+	if !strings.Contains(e.Message, "4294967295") {
+		t.Errorf("message %q does not name the announced 4294967295 bytes", e.Message)
+	}
+	if strings.Contains(e.Message, "ended before its body") {
+		t.Errorf("message %q is the EOF error, so the body was read first", e.Message)
+	}
+}
+
 // Exactly MaxFrame of payload is one frame; one more byte is over the limit, and
 // the refusal is the wire's internal_error rather than a plan error.
 func TestExactlyMaxFrameAcceptedAndOneMoreRefused(t *testing.T) {
