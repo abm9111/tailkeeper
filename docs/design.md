@@ -9,6 +9,8 @@
 | Language | Go (standard library + Tailscale's API client + the official MCP Go SDK) |
 | Transports | CLI and stdio MCP in v1; Streamable HTTP (Aperture-ready) in v1.1 |
 
+**Touch ID approver: S1 core landed, S0/S2/S3 open.** The macOS helper's host-neutral core is in `macos/Approver` (strict plan parsing, the key-class decision, the popup limits, the ledger, the wire codec, the signed-message builder and the approval session, all over protocols with in-memory fakes), and the Go side is `internal/approver` (signature verification, the wire codec, the security epoch and the `touchid` gate kind). S0 (the macOS platform spike), S2 (the signed helper) and S3 (the Go↔helper session) are open, so nothing here ships yet.
+
 Doc references such as `docs: features/webhooks` name pages under `https://tailscale.com/docs/`. `OpenAPI: createKey` names an operation in `https://api.tailscale.com/api/v2?outputOpenapiSchema=true`, which Tailscale marks unstable.
 
 ## 1. Purpose
