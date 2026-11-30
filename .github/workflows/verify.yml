@@ -79,6 +79,15 @@ jobs:
           # internal/tools reached a 300 s package timeout there while a page was still decoding.
           timeout="$TEST_TIMEOUT"; if [ "$RUNNER_OS" = Windows ]; then timeout=900s; fi
           go test $race -count=1 -timeout "$timeout" -v ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Test the approver helper
+        if: runner.os == 'macOS'
+        shell: bash
+        # Pin the one variable the Makefile reads for this target to empty: CI
+        # must run `make swift-test` as written, and the workflows test refuses
+        # any value or any other variable here.
+        env:
+          SWIFT_TEST_FLAGS: ""
+        run: make swift-test
       # The Windows leg must skip exactly the tests docs/windows.md lists. The script fails
       # on a difference, on a missing log, on a log with no test result and on a list that
       # matched nothing, so none of them reads as "no skipped tests". always(): it also

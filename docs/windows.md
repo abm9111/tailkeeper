@@ -85,6 +85,7 @@ One subtest skips outside CI only, so it is in neither list: the `symlink` case 
 - `TestReadmeChecksumStepFailsWhenItChecksNothing` (`cmd/tailkeeper`): the step it runs is a shell script.
 - `TestOperationsMatchTheDocument` (`internal/api/openapi`): compares with a copy of Tailscale's live OpenAPI document; skipped on every platform unless `TAILKEEPER_OPENAPI_LIVE` names one.
 - `TestLiveDocumentMatchesThePin` (`internal/api/openapi`): compares with a copy of Tailscale's live OpenAPI document; skipped on every platform unless `TAILKEEPER_OPENAPI_LIVE` names one.
+- `TestCorpusHoldsTheHostileCharacters` (`internal/approver`): the plan store reads private files, which Windows does not support. `TestConformanceCorpus` still runs there and skips only its plan checks.
 - `TestUnsafeConfigurationRefusesEverything` (`internal/app`): Windows has no strict mode (`docs/design.md` §4).
 - `TestOpenTightensExistingModes` (`internal/audit`): Windows reports no POSIX modes: `os.Chmod` only sets the read-only attribute there.
 - `TestUnreadableKillSwitchStops` (`internal/gate`): Windows does not deny the owner access to a directory with mode 0000.

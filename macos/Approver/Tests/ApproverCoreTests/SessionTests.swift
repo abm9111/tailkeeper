@@ -1,0 +1,1225 @@
+import CryptoKit
+import Foundation
+import XCTest
+
+@testable import ApproverCore
+
+private let testPlanID = "0123456789ab"
+private let testDeviceID = "nAAAA11CNTRL"
+private let testTailnetID = "T1234CNTRL"
+private let fakeReadAccess = "EXAMPLE-not-a-real-read-access"
+private let fakeWriteAccess = "EXAMPLE-not-a-real-write-access"
+private let testClientID = "kTestClient01"
+private let testClientCredential = "EXAMPLE-not-a-real-credential"
+
+private let sessionCreated = "2026-11-30T00:00:00Z"
+private let sessionExpires = "2026-11-30T00:10:00Z"
+private let sessionNow = Date(timeIntervalSince1970: 1_795_996_805)
+private let sessionExpiry = Date(timeIntervalSince1970: 1_795_997_400)
+
+private func hexString(_ bytes: [UInt8]) -> String {
+    let digits = Array("0123456789abcdef".utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count * 2)
+    for byte in bytes {
+        out.append(digits[Int(byte >> 4)])
+        out.append(digits[Int(byte & 0x0F)])
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+
+private func sealedPlanBytes(
+    before: [String],
+    after: [String],
+    tier: String = "reversible",
+    created: String = sessionCreated,
+    expires: String = sessionExpires
+) -> [UInt8] {
+    func tagArray(_ tags: [String]) -> JSONValue {
+        .array(tags.map { .string($0) })
+    }
+
+    func plan(digest: String) -> JSONValue {
+        .object([
+            (key: "context", value: .string("test")),
+            (key: "created", value: .string(created)),
+            (key: "digest", value: .string(digest)),
+            (key: "effective_tier", value: .string(tier)),
+            (key: "expires", value: .string(expires)),
+            (key: "flags", value: .array([])),
+            (key: "id", value: .string(testPlanID)),
+            (key: "requester", value: .object([
+                (key: "client", value: .string("claude-desktop")),
+                (key: "kind", value: .string("mcp")),
+                (key: "session", value: .string("session-1")),
+                (key: "verified", value: .bool(true)),
+            ])),
+            (key: "requires_signature", value: .bool(true)),
+            (key: "steps", value: .array([
+                .object([
+                    (key: "args", value: .object([
+                        (key: "device", value: .string(testDeviceID)),
+                        (key: "tags", value: tagArray(after)),
+                    ])),
+                    (key: "credential", value: .string("helper")),
+                    (key: "effects", value: .array([])),
+                    (key: "operations", value: .array([
+                        .string("POST /api/v2/device/" + testDeviceID + "/tags"),
+                    ])),
+                    (key: "pre_image", value: tagArray(before)),
+                    (key: "precondition", value: .object([
+                        (key: "kind", value: .string("projection")),
+                        (key: "value", value: .string(PlanParser.projection(before))),
+                    ])),
+                    (key: "scopes", value: .array([.string("devices:core")])),
+                    (key: "summary", value: .string("Set tags on the build box")),
+                    (key: "tier", value: .string(tier)),
+                    (key: "tool", value: .string("device_set_tags")),
+                    (key: "undo", value: .string("restore_pre_image")),
+                ]),
+            ])),
+            (key: "tailnet_id", value: .string(testTailnetID)),
+            (key: "version", value: .number("2")),
+        ])
+    }
+
+    let body = StrictJSON.canonical(plan(digest: ""))
+    let digest = "sha256:" + hexString(Array(SHA256.hash(data: Data(body))))
+    return StrictJSON.canonical(plan(digest: digest))
+}
+
+private enum SessionTestError: Error {
+    case noResponse
+    case postFailed
+    case saveFailed
+}
+
+private func hexValue(_ byte: UInt8) -> UInt8? {
+    switch byte {
+    case 0x30...0x39:
+        return byte - 0x30
+    case 0x41...0x46:
+        return byte - 0x41 + 10
+    case 0x61...0x66:
+        return byte - 0x61 + 10
+    default:
+        return nil
+    }
+}
+
+private func formFields(_ body: [UInt8]) -> [String: String] {
+    func decode(_ bytes: ArraySlice<UInt8>) -> String {
+        var out: [UInt8] = []
+        var index = bytes.startIndex
+        while index < bytes.endIndex {
+            if bytes[index] == 0x2B {
+                out.append(0x20)
+                index += 1
+                continue
+            }
+            if bytes[index] == 0x25, index + 2 < bytes.endIndex,
+               let high = hexValue(bytes[index + 1]), let low = hexValue(bytes[index + 2]) {
+                out.append(high << 4 | low)
+                index += 3
+                continue
+            }
+            out.append(bytes[index])
+            index += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    var fields: [String: String] = [:]
+    for pair in body.split(separator: 0x26, omittingEmptySubsequences: true) {
+        guard let equals = pair.firstIndex(of: 0x3D) else { continue }
+        fields[decode(pair[..<equals])] = decode(pair[pair.index(after: equals)...])
+    }
+    return fields
+}
+
+private func tokenScope(_ request: HTTPRequest) -> String? {
+    formFields(request.body)["scope"]
+}
+
+private actor SessionEventLog {
+    private var events: [String] = []
+
+    func append(_ event: String) {
+        events.append(event)
+    }
+
+    func recorded() -> [String] {
+        events
+    }
+}
+
+private actor PromptGate {
+    private var prompted = false
+    private var released = false
+    private var promptWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func markPrompted() {
+        prompted = true
+        let waiters = promptWaiters
+        promptWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func waitUntilPrompted() async {
+        if prompted { return }
+        await withCheckedContinuation { promptWaiters.append($0) }
+    }
+
+    func waitUntilReleased() async {
+        if released { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+}
+
+private actor SessionTransport: Transport {
+    private var responses: [HTTPResponse]
+    private let thrownOnPost: Error?
+    private let log: SessionEventLog?
+    private var requests: [HTTPRequest] = []
+
+    init(_ responses: [HTTPResponse], thrownOnPost: Error? = nil, log: SessionEventLog? = nil) {
+        self.responses = responses
+        self.thrownOnPost = thrownOnPost
+        self.log = log
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        if let log {
+            if request.url.path == "/api/v2/oauth/token", let scope = tokenScope(request) {
+                await log.append("token:" + scope)
+            } else if request.method == "GET" {
+                await log.append("device")
+            } else if request.method == "POST", request.url.path.hasSuffix("/tags") {
+                await log.append("post")
+            }
+        }
+        if request.method == "POST", request.url.path.hasSuffix("/tags"), let thrownOnPost {
+            throw thrownOnPost
+        }
+        guard !responses.isEmpty else { throw SessionTestError.noResponse }
+        return responses.removeFirst()
+    }
+
+    func recorded() -> [HTTPRequest] {
+        requests
+    }
+}
+
+private actor SessionSigner: Signer {
+    private let signature: [UInt8]
+    private var messages: [[UInt8]] = []
+    private var classes: [KeyClass] = []
+
+    init(signature: [UInt8]) {
+        self.signature = signature
+    }
+
+    func sign(_ message: [UInt8], keyClass: KeyClass) async throws -> [UInt8] {
+        messages.append(message)
+        classes.append(keyClass)
+        return signature
+    }
+
+    func recordedMessages() -> [[UInt8]] {
+        messages
+    }
+
+    func recordedKeyClasses() -> [KeyClass] {
+        classes
+    }
+}
+
+private actor SessionAuthenticator: Authenticator {
+    nonisolated let touchIDAvailable: Bool
+
+    private let result: KeyClass
+    private let denies: Bool
+    private let log: SessionEventLog?
+    private let gate: PromptGate?
+    private var reasons: [String] = []
+    private var requirements: [Requirement] = []
+
+    init(
+        touchIDAvailable: Bool,
+        result: KeyClass = .biometric,
+        denies: Bool = false,
+        log: SessionEventLog? = nil,
+        gate: PromptGate? = nil
+    ) {
+        self.touchIDAvailable = touchIDAvailable
+        self.result = result
+        self.denies = denies
+        self.log = log
+        self.gate = gate
+    }
+
+    func approve(reason: String, requirement: Requirement) async throws -> KeyClass {
+        reasons.append(reason)
+        requirements.append(requirement)
+        if let log { await log.append("prompt") }
+        if let gate {
+            await gate.markPrompted()
+            await gate.waitUntilReleased()
+        }
+        if denies { throw Denied() }
+        return result
+    }
+
+    func promptCount() -> Int {
+        reasons.count
+    }
+
+    func recordedReasons() -> [String] {
+        reasons
+    }
+
+    func recordedRequirements() -> [Requirement] {
+        requirements
+    }
+}
+
+private actor SessionStateStore: StateStore {
+    private var stored: HelperState
+    private let failSaveAt: Int?
+    private var saves = 0
+    private var snapshots: [HelperState] = []
+
+    init(_ state: HelperState = HelperState(), failSaveAt: Int? = nil) {
+        stored = state
+        self.failSaveAt = failSaveAt
+    }
+
+    func load() async throws -> HelperState {
+        // The Keychain saves bytes, not a struct: a fresh session decodes what
+        // was actually persisted, so an in-memory-only field cannot survive a
+        // crash or a later launch.
+        let data = try JSONEncoder().encode(stored)
+        return try JSONDecoder().decode(HelperState.self, from: data)
+    }
+
+    func save(_ state: HelperState) async throws {
+        saves += 1
+        if let failSaveAt, saves == failSaveAt { throw SessionTestError.saveFailed }
+        stored = state
+        snapshots.append(state)
+    }
+
+    func snapshot() -> HelperState {
+        stored
+    }
+
+    func savedSnapshots() -> [HelperState] {
+        snapshots
+    }
+}
+
+private struct SessionSecrets: SecretStore {
+    let clientID: String
+    let clientCredential: String
+
+    func credentials(tailnetID: String) async throws -> (clientID: String, secret: String) {
+        (clientID: clientID, secret: clientCredential)
+    }
+}
+
+private struct SessionClock: ApproverCore.Clock {
+    let date: Date
+
+    func now() -> Date {
+        date
+    }
+}
+
+private final class SteppingClock: ApproverCore.Clock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var dates: [Date]
+    private var last: Date
+
+    init(_ dates: [Date]) {
+        self.dates = dates
+        self.last = dates.last ?? Date(timeIntervalSince1970: 0)
+    }
+
+    func now() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !dates.isEmpty else { return last }
+        last = dates.removeFirst()
+        return last
+    }
+}
+
+private func tokenResponse(_ access: String) -> HTTPResponse {
+    let body = "{\"access_token\":\"" + access + "\",\"expires_in\":3600,\"token_type\":\"bearer\"}"
+    return HTTPResponse(status: 200, headers: [:], body: Array(body.utf8))
+}
+
+private func deviceResponse(
+    tags: [String],
+    name: String = "build-box",
+    user: String = "tagged-devices",
+    nodeID: String = testDeviceID
+) -> HTTPResponse {
+    let list = tags.map { "\"" + $0 + "\"" }.joined(separator: ",")
+    let body = "{\"name\":\"" + name + "\",\"nodeId\":\"" + nodeID
+        + "\",\"tags\":[" + list + "],\"user\":\"" + user + "\"}"
+    return HTTPResponse(status: 200, headers: [:], body: Array(body.utf8))
+}
+
+private func writeResponse(_ status: Int) -> HTTPResponse {
+    HTTPResponse(status: status, headers: [:], body: [])
+}
+
+private func happyResponses() -> [HTTPResponse] {
+    [
+        tokenResponse(fakeReadAccess),
+        deviceResponse(tags: ["tag:ci"]),
+        deviceResponse(tags: ["tag:ci"]),
+        tokenResponse(fakeWriteAccess),
+        writeResponse(200),
+        deviceResponse(tags: []),
+    ]
+}
+
+private func makeSession(
+    transport: SessionTransport,
+    authenticator: SessionAuthenticator,
+    signer: SessionSigner,
+    stateStore: SessionStateStore,
+    clock: ApproverCore.Clock = SessionClock(date: sessionNow)
+) -> ApprovalSession {
+    ApprovalSession(
+        auth: authenticator,
+        signer: signer,
+        secrets: SessionSecrets(clientID: testClientID, clientCredential: testClientCredential),
+        state: stateStore,
+        tailscale: TailscaleClient(transport: transport),
+        clock: clock
+    )
+}
+
+private func tagWriteRequests(_ requests: [HTTPRequest]) -> [HTTPRequest] {
+    requests.filter { $0.method == "POST" && $0.url.path == "/api/v2/device/" + testDeviceID + "/tags" }
+}
+
+private func writeTokenRequests(_ requests: [HTTPRequest]) -> [HTTPRequest] {
+    requests.filter { $0.url.path == "/api/v2/oauth/token" && tokenScope($0) == "devices:core" }
+}
+
+final class SessionTests: XCTestCase {
+    func testHappyPathPostsOnceAndRecordsLedger() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30, 0x01, 0x02])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertEqual(result.keyClass, .passcode)
+        XCTAssertEqual(result.signature, [0x30, 0x01, 0x02])
+        let requests = await transport.recorded()
+        XCTAssertEqual(tagWriteRequests(requests).count, 1)
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 1)
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.count, 1, "the in-flight entry is settled, not duplicated")
+        XCTAssertEqual(ledger.first?.planID, testPlanID)
+        XCTAssertEqual(ledger.first?.outcome, "applied")
+        XCTAssertEqual(ledger.first?.keyClass, .passcode)
+        XCTAssertEqual(ledger.first?.sealedSHA256Hex, hexString(Array(SHA256.hash(data: Data(sealed)))))
+        let messages = await signer.recordedMessages()
+        let expected = SignedMessage.bytes(
+            id: testPlanID,
+            sealedSHA256: Array(SHA256.hash(data: Data(sealed)))
+        )
+        XCTAssertEqual(messages, [expected])
+        let classes = await signer.recordedKeyClasses()
+        XCTAssertEqual(classes, [.passcode])
+    }
+
+    func testDenyMakesNoPostAndSuppresses() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, denies: true)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .denied)
+        XCTAssertNil(result.keyClass)
+        XCTAssertNil(result.signature)
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "a deny requests no write token")
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.outcome), ["denied"])
+        let firstPromptCount = await authenticator.promptCount()
+        XCTAssertEqual(firstPromptCount, 1)
+
+        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(
+            second.outcome,
+            .refused(.suppressedAfterDeny(until: sessionNow.addingTimeInterval(Limits.suppression)))
+        )
+        let secondPromptCount = await authenticator.promptCount()
+        XCTAssertEqual(secondPromptCount, 1)
+        let requestsAfter = await transport.recorded()
+        XCTAssertEqual(requestsAfter.count, 2)
+    }
+
+    func testDriftAfterApprovalAbortsWithoutPost() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+            deviceResponse(tags: ["tag:ci", "tag:web"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .preconditionFailed)
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.outcome), ["precondition_failed"])
+    }
+
+    func testReadBackMismatchIsOutcomeUnknown() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+            deviceResponse(tags: ["tag:ci"]),
+            tokenResponse(fakeWriteAccess),
+            writeResponse(200),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .outcomeUnknown)
+        let requests = await transport.recorded()
+        XCTAssertEqual(tagWriteRequests(requests).count, 1)
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.outcome), ["outcome_unknown"])
+    }
+
+    func testUsedPlanRefusedWithoutPrompt() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        var state = HelperState()
+        try? state.record(LedgerEntry(
+            planID: testPlanID,
+            sealedSHA256Hex: String(repeating: "ab", count: 32),
+            at: sessionNow,
+            keyClass: .biometric,
+            outcome: "applied"
+        ))
+        let transport = SessionTransport([])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(state)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.alreadyUsed))
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0)
+        let requests = await transport.recorded()
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testKillSwitchRefusesWithoutPrompt() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        var state = HelperState()
+        state.killSwitch = true
+        let transport = SessionTransport([])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(state)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.killSwitchOn))
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0)
+        let requests = await transport.recorded()
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testWideningWithTouchIDDemandsBiometric() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: ["tag:ci", "tag:web"])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+            deviceResponse(tags: ["tag:ci"]),
+            tokenResponse(fakeWriteAccess),
+            writeResponse(200),
+            deviceResponse(tags: ["tag:ci", "tag:web"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .biometric)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertEqual(result.keyClass, .biometric)
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.biometricOnly])
+        let reasons = await authenticator.recordedReasons()
+        XCTAssertTrue(reasons.first?.contains("build-box") == true)
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.first?.keyClass, .biometric)
+    }
+
+    func testTokenNeverInResultOrState() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(result.outcome, .applied)
+
+        let snapshot = await stateStore.snapshot()
+        let encoded = try JSONEncoder().encode(snapshot)
+        let stateText = String(decoding: encoded, as: UTF8.self)
+        let resultText = String(describing: result)
+        let messages = await signer.recordedMessages()
+        let joined = messages.flatMap { $0 }
+        let messageText = String(decoding: joined, as: UTF8.self)
+        for access in [fakeReadAccess, fakeWriteAccess] {
+            XCTAssertFalse(stateText.contains(access), "the token reached the saved state")
+            XCTAssertFalse(resultText.contains(access), "the token reached the result")
+            XCTAssertFalse(messageText.contains(access), "the token reached the signed message")
+        }
+    }
+
+    func testOldPeerEpochRefused() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        var state = HelperState()
+        state.highestEpoch = 5
+        let transport = SessionTransport([])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(state)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 4)
+
+        XCTAssertEqual(result.outcome, .refused(.epochTooOld))
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0)
+        let requests = await transport.recorded()
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testPasscodeAnswerToBiometricRequirementIsRefused() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: ["tag:ci", "tag:web"])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.wrongKeyClass))
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "a refused key class requests no write token")
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty, "a refused key class signs nothing")
+    }
+
+    func testWriteTokenOnlyAfterApproval() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let log = SessionEventLog()
+        let transport = SessionTransport(happyResponses(), log: log)
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode, log: log)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(result.outcome, .applied)
+
+        let events = await log.recorded()
+        let readIndex = events.firstIndex(of: "token:devices:core:read")
+        let promptIndex = events.firstIndex(of: "prompt")
+        let writeIndex = events.lastIndex(of: "token:devices:core")
+        let postIndex = events.firstIndex(of: "post")
+        XCTAssertNotNil(readIndex)
+        XCTAssertNotNil(promptIndex)
+        XCTAssertNotNil(writeIndex)
+        XCTAssertNotNil(postIndex)
+        if let readIndex, let promptIndex, let writeIndex, let postIndex {
+            XCTAssertLessThan(readIndex, promptIndex, "the read token is fetched before the prompt")
+            XCTAssertLessThan(promptIndex, writeIndex, "the write token is fetched only after the approval")
+            XCTAssertLessThan(writeIndex, postIndex)
+        }
+    }
+
+    func testConcurrentRunsPostOnce() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let gate = PromptGate()
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: gate)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        async let first = session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        for _ in 0..<200 {
+            if await authenticator.promptCount() > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(second.outcome, .refused(.busy))
+        await gate.release()
+        let firstResult = await first
+
+        XCTAssertEqual(firstResult.outcome, .applied)
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 1)
+        let requests = await transport.recorded()
+        XCTAssertEqual(tagWriteRequests(requests).count, 1)
+    }
+
+    func testSaveFailureBeforePostMakesNoPost() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(failSaveAt: 2)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.stateUnsaved))
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+    }
+
+    func testSaveFailureAfterPostIsOutcomeUnknown() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(failSaveAt: 3)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .outcomeUnknown)
+        let requests = await transport.recorded()
+        XCTAssertEqual(tagWriteRequests(requests).count, 1)
+    }
+
+    func testInFlightEntryBlocksReplay() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(
+            [
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+                deviceResponse(tags: ["tag:ci"]),
+                tokenResponse(fakeWriteAccess),
+            ],
+            thrownOnPost: SessionTestError.postFailed
+        )
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let first = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(first.outcome, .outcomeUnknown)
+        let snapshots = await stateStore.savedSnapshots()
+        XCTAssertTrue(
+            snapshots.contains { snapshot in snapshot.ledger.contains { $0.outcome == "in_flight" } },
+            "the in-flight entry is written before the POST"
+        )
+
+        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(second.outcome, .refused(.alreadyUsed))
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 1, "the replay never reaches a prompt")
+        let requests = await transport.recorded()
+        XCTAssertEqual(tagWriteRequests(requests).count, 1)
+    }
+
+    func testPlanExpiringDuringPromptIsNotApplied() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let clock = SteppingClock([sessionNow, sessionExpiry])
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore,
+            clock: clock
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.expired))
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty, "a plan that expired during the prompt is not signed")
+    }
+
+    func testDenySuppressionCountsFromTheDeny() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, denies: true)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let deniedAt = sessionNow.addingTimeInterval(300)
+        let clock = SteppingClock([sessionNow, deniedAt, deniedAt.addingTimeInterval(1)])
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore,
+            clock: clock
+        )
+
+        let first = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(first.outcome, .denied)
+
+        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(
+            second.outcome,
+            .refused(.suppressedAfterDeny(until: deniedAt.addingTimeInterval(600))),
+            "the ten minutes start when the person denies, not when the popup opened"
+        )
+    }
+
+    func testTransportErrorOnPostIsOutcomeUnknown() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(
+            [
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+                deviceResponse(tags: ["tag:ci"]),
+                tokenResponse(fakeWriteAccess),
+            ],
+            thrownOnPost: SessionTestError.postFailed
+        )
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .outcomeUnknown)
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.outcome), ["outcome_unknown"])
+        let requests = await transport.recorded()
+        XCTAssertEqual(tagWriteRequests(requests).count, 1)
+    }
+
+    func testRefusalBeforePromptSpendsNoSlot() async throws {
+        let longLived = sealedPlanBytes(
+            before: ["tag:ci"],
+            after: [],
+            created: sessionCreated,
+            expires: "2026-12-01T01:00:00Z"
+        )
+        let valid = sealedPlanBytes(before: ["tag:ci"], after: [])
+        var responses: [HTTPResponse] = []
+        for _ in 0..<3 {
+            responses.append(tokenResponse(fakeReadAccess))
+            responses.append(deviceResponse(tags: ["tag:ci"]))
+        }
+        responses.append(contentsOf: happyResponses())
+        let transport = SessionTransport(responses)
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        for _ in 0..<3 {
+            let refused = await session.run(sealed: longLived, explainerModelled: true, peerEpoch: 1)
+            XCTAssertEqual(refused.outcome, .refused(.lifetimeTooLong))
+        }
+        let promptCountBefore = await authenticator.promptCount()
+        XCTAssertEqual(promptCountBefore, 0)
+
+        let applied = await session.run(sealed: valid, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(applied.outcome, .applied, "the refusals spent no popup slot")
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 1)
+    }
+
+    func testNotConfiguredRefusesWithoutPrompt() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        var state = HelperState()
+        state.tombstone()
+        let transport = SessionTransport([])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(state)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.notConfigured))
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0)
+        let requests = await transport.recorded()
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testFailedSaveDoesNotLockOut() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let firstResponses: [HTTPResponse] = [
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+            deviceResponse(tags: ["tag:ci"]),
+            tokenResponse(fakeWriteAccess),
+        ]
+        let transport = SessionTransport(firstResponses + happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(failSaveAt: 2)
+        let first = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let firstResult = await first.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(firstResult.outcome, .refused(.stateUnsaved))
+        let requestsAfterFirst = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requestsAfterFirst).isEmpty, "the failed save is before the write")
+
+        let fresh = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+        let secondResult = await fresh.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertNotEqual(
+            secondResult.outcome,
+            .refused(.busy),
+            "a failed save left the in-flight mark in the saved state"
+        )
+        XCTAssertEqual(secondResult.outcome, .applied)
+    }
+
+    func testSimultaneousRunsSecondRefusedBusy() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let gate = PromptGate()
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: gate)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        async let first = session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        async let second = session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        for _ in 0..<200 {
+            if await authenticator.promptCount() > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await gate.release()
+        let firstResult = await first
+        let secondResult = await second
+        let outcomes = [firstResult.outcome, secondResult.outcome]
+
+        XCTAssertEqual(
+            outcomes.filter { $0 == .refused(.busy) }.count,
+            1,
+            "one of two runs started together is refused as busy"
+        )
+        XCTAssertEqual(outcomes.filter { $0 == .applied }.count, 1)
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 1)
+        let requests = await transport.recorded()
+        XCTAssertEqual(tagWriteRequests(requests).count, 1)
+    }
+
+    func testFailedFirstSaveRefusesBeforePrompt() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(failSaveAt: 1)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.stateUnsaved))
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0, "the popup slot was saved before the prompt was shown")
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty)
+    }
+
+    func testNoChangePlanRefusedBeforePrompt() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: ["tag:ci"])
+        let transport = SessionTransport([])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.unsupportedTool))
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0)
+        let requests = await transport.recorded()
+        XCTAssertTrue(requests.isEmpty, "a no-change plan is refused before any token request")
+    }
+
+    func testWriteTokenFailureLeavesPlanReusable() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let firstResponses: [HTTPResponse] = [
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+            deviceResponse(tags: ["tag:ci"]),
+            writeResponse(500),
+        ]
+        let transport = SessionTransport(firstResponses + happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let first = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(first.outcome, .notRun, "the plan was approved but not run")
+        let afterFirst = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(afterFirst).isEmpty, "no write is sent when the write token fails")
+        let ledgerAfterFirst = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledgerAfterFirst.map(\.outcome), ["not_run"])
+
+        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(second.outcome, .applied, "a plan that did not run can be approved again")
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 2, "the retry opens a fresh popup")
+        let requests = await transport.recorded()
+        XCTAssertEqual(tagWriteRequests(requests).count, 1)
+    }
+
+    func testServerErrorOnPostIsOutcomeUnknown() async throws {
+        for status in [502, 503, 504] {
+            let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+            let transport = SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+                deviceResponse(tags: ["tag:ci"]),
+                tokenResponse(fakeWriteAccess),
+                writeResponse(status),
+            ])
+            let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+            let signer = SessionSigner(signature: [0x30])
+            let stateStore = SessionStateStore()
+            let session = makeSession(
+                transport: transport,
+                authenticator: authenticator,
+                signer: signer,
+                stateStore: stateStore
+            )
+
+            let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+
+            XCTAssertEqual(result.outcome, .outcomeUnknown, "HTTP \(status) on the write may have landed")
+            let ledger = await stateStore.snapshot().ledger
+            XCTAssertEqual(ledger.map(\.outcome), ["outcome_unknown"], "HTTP \(status)")
+            let requests = await transport.recorded()
+            XCTAssertEqual(tagWriteRequests(requests).count, 1)
+        }
+
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+            deviceResponse(tags: ["tag:ci"]),
+            tokenResponse(fakeWriteAccess),
+            writeResponse(403),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+        let refused = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        XCTAssertEqual(refused.outcome, .failed(403), "a refused write stays failed")
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.outcome), ["failed"])
+    }
+}

@@ -1,0 +1,298 @@
+// The write client's HTTP layer (ruling R12). Every request is built inside
+// this type, on the one pinned host; the transport is injected so tests never
+// touch a network, and a base URL is not a parameter, so no test can point the
+// client elsewhere. Redirects are refused rather than followed.
+
+import Foundation
+
+/// One HTTP request the client builds. Its description names only the method,
+/// the pinned host and the path: headers and body can carry a bearer token.
+public struct HTTPRequest: Equatable, Sendable {
+    public let method: String
+    public let url: URL
+    public let headers: [String: String]
+    public let body: [UInt8]
+
+    public init(method: String, url: URL, headers: [String: String], body: [UInt8]) {
+        self.method = method
+        self.url = url
+        self.headers = headers
+        self.body = body
+    }
+}
+
+extension HTTPRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "\(method) \(url.host ?? "")\(url.path)"
+    }
+
+    public var debugDescription: String {
+        description
+    }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: ["method": method, "host": url.host ?? "", "path": url.path],
+            displayStyle: .struct
+        )
+    }
+}
+
+/// One HTTP response a transport returns. Its description names only the
+/// status: headers and body can carry a token.
+public struct HTTPResponse: Sendable {
+    public let status: Int
+    public let headers: [String: String]
+    public let body: [UInt8]
+
+    public init(status: Int, headers: [String: String], body: [UInt8]) {
+        self.status = status
+        self.headers = headers
+        self.body = body
+    }
+}
+
+extension HTTPResponse: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "HTTP \(status)"
+    }
+
+    public var debugDescription: String {
+        description
+    }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: ["status": status], displayStyle: .struct)
+    }
+}
+
+/// Where requests go. S2 supplies URLSession with redirects refused; tests
+/// supply a recording fake.
+public protocol Transport: Sendable {
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse
+}
+
+/// Why the write client refused an answer. A request it will not build is
+/// refusedRequest, and nothing reaches the transport.
+public enum TailscaleError: Error, Equatable {
+    case refusedRequest(String)
+    case redirect
+    case status(Int)
+    case badBody
+}
+
+/// The pinned write client: the OAuth token request, one device read and one
+/// tag write, and nothing else (R12).
+public struct TailscaleClient: Sendable {
+    /// The only host any request may name (R12).
+    public static let host = "api.tailscale.com"
+    /// The scope of the token fetched before the prompt: reading the facts the
+    /// key-class decision needs, and nothing else.
+    public static let readScope = "devices:core:read"
+    /// The scope of the token fetched only after an approval: the one write.
+    public static let writeScope = "devices:core"
+
+    private static let maxBodyBytes = 1024 * 1024
+
+    private let transport: Transport
+
+    public init(transport: Transport) {
+        self.transport = transport
+    }
+
+    /// token asks for one OAuth token. scope is readScope, which takes no tags
+    /// and only reads, or writeScope, which carries the plan's tags. The body is
+    /// application/x-www-form-urlencoded: space is "+", and "&", "=", "+" and
+    /// "%" are escaped. A read scope with tags, or a scope this client does not
+    /// know, is refused before anything is sent.
+    public func token(clientID: String, secret: String, scope: String, tags: [String]) async throws -> String {
+        guard scope == Self.readScope || scope == Self.writeScope else {
+            throw TailscaleError.refusedRequest("the token scope is not one this client asks for")
+        }
+        guard scope != Self.readScope || tags.isEmpty else {
+            throw TailscaleError.refusedRequest("a read token takes no tags")
+        }
+        var fields = [
+            "grant_type=client_credentials",
+            "client_id=" + Self.formEncode(clientID),
+            "client_secret=" + Self.formEncode(secret),
+            "scope=" + Self.formEncode(scope),
+        ]
+        if !tags.isEmpty {
+            fields.append("tags=" + Self.formEncode(tags.joined(separator: " ")))
+        }
+        let request = HTTPRequest(
+            method: "POST",
+            url: try Self.url(path: "/api/v2/oauth/token"),
+            headers: [
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            ],
+            body: Array(fields.joined(separator: "&").utf8)
+        )
+        let response = try await transport.send(request)
+        try Self.check(response)
+        return try Self.accessToken(from: response.body)
+    }
+
+    /// device reads the facts the key-class decision uses (R8). The ID must be
+    /// a node ID before it may become part of a path, and the answer must name
+    /// that same node ID in nodeId and carry its user.
+    public func device(_ id: String, token: String) async throws -> Facts {
+        guard Self.isDeviceID(id) else {
+            throw TailscaleError.refusedRequest("the device ID is not a Tailscale node ID")
+        }
+        let request = HTTPRequest(
+            method: "GET",
+            url: try Self.url(path: "/api/v2/device/" + id, query: "fields=default"),
+            headers: [
+                "Accept": "application/json",
+                "Authorization": "Bearer " + token,
+            ],
+            body: []
+        )
+        let response = try await transport.send(request)
+        try Self.check(response)
+        return try Self.facts(from: response.body, requestedID: id)
+    }
+
+    /// setTags sends the one tag write and returns the status. The ID is
+    /// checked exactly as it is for a read.
+    public func setTags(_ id: String, tags: [String], token: String) async throws -> Int {
+        guard Self.isDeviceID(id) else {
+            throw TailscaleError.refusedRequest("the device ID is not a Tailscale node ID")
+        }
+        let body = StrictJSON.canonical(.object([
+            (key: "tags", value: .array(tags.map { .string($0) })),
+        ]))
+        let request = HTTPRequest(
+            method: "POST",
+            url: try Self.url(path: "/api/v2/device/" + id + "/tags"),
+            headers: [
+                "Accept": "application/json",
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+            ],
+            body: body
+        )
+        let response = try await transport.send(request)
+        try Self.check(response)
+        return response.status
+    }
+
+    private static func url(path: String, query: String? = nil) throws(TailscaleError) -> URL {
+        var text = "https://" + host + path
+        if let query {
+            text += "?" + query
+        }
+        guard let url = URL(string: text), url.scheme == "https", url.host == host else {
+            throw .refusedRequest("the client could not build a URL on its pinned host")
+        }
+        return url
+    }
+
+    private static func check(_ response: HTTPResponse) throws(TailscaleError) {
+        guard response.body.count <= maxBodyBytes else { throw .badBody }
+        if (300..<400).contains(response.status) {
+            throw .redirect
+        }
+        guard (200..<300).contains(response.status) else {
+            throw .status(response.status)
+        }
+    }
+
+    private static func accessToken(from body: [UInt8]) throws(TailscaleError) -> String {
+        let value: JSONValue
+        do {
+            value = try StrictJSON.parse(body)
+        } catch {
+            throw .badBody
+        }
+        guard case let .object(members) = value,
+              let tokenValue = members.first(where: { $0.key == "access_token" })?.value,
+              case let .string(token) = tokenValue,
+              !token.isEmpty else {
+            throw .badBody
+        }
+        return token
+    }
+
+    private static func facts(from body: [UInt8], requestedID: String) throws(TailscaleError) -> Facts {
+        let value: JSONValue
+        do {
+            value = try StrictJSON.parse(body)
+        } catch {
+            throw .badBody
+        }
+        guard case let .object(members) = value else { throw .badBody }
+        func member(_ name: String) -> JSONValue? {
+            members.first(where: { $0.key == name })?.value
+        }
+        // nodeId is the Tailscale node ID; the legacy id is a different number
+        // and matching it would accept an answer about another device.
+        guard let nodeValue = member("nodeId"), case let .string(nodeID) = nodeValue,
+              nodeID == requestedID else {
+            throw .badBody
+        }
+        guard let nameValue = member("name"), case let .string(name) = nameValue else {
+            throw .badBody
+        }
+        // A missing user is unknown ownership, which fails closed: the caller
+        // would otherwise treat the device as tagged and take the weaker key.
+        guard let userValue = member("user"), case let .string(user) = userValue else {
+            throw .badBody
+        }
+        var tags: [String] = []
+        if let tagsValue = member("tags") {
+            guard case let .array(items) = tagsValue else { throw .badBody }
+            for item in items {
+                guard case let .string(tag) = item else { throw .badBody }
+                tags.append(tag)
+            }
+        }
+        return Facts(
+            currentTags: tags,
+            userOwned: user != "tagged-devices",
+            deviceName: name,
+            deviceID: nodeID
+        )
+    }
+
+    /// Go's nodeIDRE, ^n[A-Za-z0-9]{3,}CNTRL$, as a byte check.
+    private static func isDeviceID(_ id: String) -> Bool {
+        let suffix = Array("CNTRL".utf8)
+        let bytes = Array(id.utf8)
+        guard bytes.count >= 1 + 3 + suffix.count, bytes[0] == 0x6E else { return false }
+        guard Array(bytes.suffix(suffix.count)) == suffix else { return false }
+        for byte in bytes[1..<(bytes.count - suffix.count)] {
+            let letter = (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+            let digit = byte >= 0x30 && byte <= 0x39
+            guard letter || digit else { return false }
+        }
+        return true
+    }
+
+    /// formEncode writes one application/x-www-form-urlencoded value.
+    private static func formEncode(_ text: String) -> String {
+        let digits = Array("0123456789ABCDEF".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(text.utf8.count)
+        for byte in text.utf8 {
+            let unreserved = (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || (byte >= 0x30 && byte <= 0x39)
+                || byte == 0x2D || byte == 0x2E || byte == 0x5F || byte == 0x7E
+            if unreserved {
+                out.append(byte)
+            } else if byte == 0x20 {
+                out.append(0x2B)
+            } else {
+                out.append(0x25)
+                out.append(digits[Int(byte >> 4)])
+                out.append(digits[Int(byte & 0x0F)])
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+}

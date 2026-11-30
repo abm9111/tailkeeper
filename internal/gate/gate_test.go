@@ -168,3 +168,61 @@ func TestUnreadableKillSwitchStops(t *testing.T) {
 		t.Errorf("KillSwitchOn = %v, %v, want on with an error", on, kerr)
 	}
 }
+
+func touchIDApproval() plan.Approval {
+	return plan.Approval{Approver: "touchid", Principal: "touchid:0123456789abcdef",
+		Assurance: "presence", At: now.Add(-time.Minute)}
+}
+
+// The Touch ID approver is the second kind the gate accepts: a presence
+// approval for an escalation plan passes exactly as a signature approval does.
+func TestTouchIDApproverPassesGate(t *testing.T) {
+	if err := gate.Check(approved(), touchIDApproval(), now, config.Gate{}, t.TempDir()); err != nil {
+		t.Fatalf("Check with a touchid approval = %v, want nil", err)
+	}
+}
+
+// A key-P approval is session assurance and stops at a presence minimum. The
+// refusal must be the assurance comparison, not the approver name.
+func TestTouchIDSessionBelowPresenceMinimumStops(t *testing.T) {
+	a := touchIDApproval()
+	a.Assurance = "session"
+	cfg := config.Gate{MinAssurance: map[string]string{"escalation": config.AssurancePresence}}
+	err := gate.Check(approved(), a, now, cfg, t.TempDir())
+	e := wantCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "below the minimum") {
+		t.Errorf("message %q does not say the touchid approval's assurance is below the minimum", e.Message)
+	}
+}
+
+// The touchid approver carries exactly two assurances: presence from key B and
+// session from key P. "identity" outranks session in the gate table, but no
+// Touch ID key can produce it, so a plan claiming it is refused rather than
+// trusted for its rank.
+func TestTouchIDIdentityAssuranceRefused(t *testing.T) {
+	a := touchIDApproval()
+	a.Assurance = "identity"
+	err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
+	e := wantCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "identity") {
+		t.Errorf("message %q does not name the refused assurance", e.Message)
+	}
+	if !strings.Contains(e.Message, "presence") || !strings.Contains(e.Message, "session") {
+		t.Errorf("message %q does not name the two assurances a Touch ID approval carries", e.Message)
+	}
+}
+
+// Approver names compare exactly: a lookalike is another approver, not this one.
+// The exact name with an assurance no Touch ID key produces is refused too.
+func TestLookalikeApproverNamesRefused(t *testing.T) {
+	for _, name := range []string{"touchidx", "Touchid", "touchid "} {
+		a := touchIDApproval()
+		a.Approver = name
+		err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
+		_ = wantCode(t, err, tkerr.ApprovalDenied)
+	}
+	a := touchIDApproval()
+	a.Assurance = "identity"
+	err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
+	_ = wantCode(t, err, tkerr.ApprovalDenied)
+}

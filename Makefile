@@ -10,7 +10,7 @@ GORELEASER  := github.com/goreleaser/goreleaser/v2@v2.18.2
 BINDIR      ?= $(HOME)/.local/bin
 TEST_TIMEOUT ?= 300s
 
-.PHONY: build install test cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
+.PHONY: build install test swift-test cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
 
 # Every go command a recipe runs refuses to change go.mod or go.sum, whatever GOFLAGS the
 # environment or the command line carries (a stray -mod=mod) and even if a vendor/
@@ -61,6 +61,18 @@ install:
 test:
 	env -u TAILKEEPER_LIVE $(GO) test -race -count=1 -timeout "$(TEST_TIMEOUT)" ./...
 
+# The Swift tests of the macOS approver helper. SWIFT_TEST_FLAGS adds flags to
+# swift test, for example --disable-sandbox on a host that forbids sandbox-exec;
+# it is empty by default, so SwiftPM keeps its build sandbox. Other hosts skip,
+# so `make verify` stays portable.
+SWIFT_TEST_FLAGS ?=
+swift-test:
+ifeq ($(shell uname -s),Darwin)
+	swift test --package-path macos/Approver $(SWIFT_TEST_FLAGS)
+else
+	@echo "swift-test: skipped (macOS only)"
+endif
+
 # Statement coverage of every package by every test, the end-to-end runs of the
 # built binary included (cmd/tailkeeper builds it with -cover when go test collects
 # coverage). Each code block counts once, however many binaries ran it; the floor
@@ -82,7 +94,7 @@ cover: cover-pkg
 # figure above would hide. Each package is measured on its own, with only its own tests.
 # Fails closed: a package with no statements in its profile, or whose tests fail, fails
 # the target.
-COVER_PKGS    ?= ./internal/acl ./internal/guard ./internal/securitypack ./internal/releasebundle ./internal/executor ./internal/signer ./internal/plan ./internal/gate
+COVER_PKGS    ?= ./internal/acl ./internal/guard ./internal/securitypack ./internal/releasebundle ./internal/executor ./internal/signer ./internal/plan ./internal/gate ./internal/approver
 COVER_PKG_MIN ?= 95
 
 cover-pkg:
@@ -108,14 +120,14 @@ bench:
 # input is written to testdata/fuzz/<target>/ and fails the run. Fails closed: each
 # package's listing is captured on its own, so a listing that fails (a compile error)
 # fails the run instead of reading as "no targets", and the run fails unless it ran at
-# least FUZZ_MIN targets (nineteen exist today). A package with no fuzz target is fine. Not
+# least FUZZ_MIN targets (twenty exist today). A package with no fuzz target is fine. Not
 # part of verify: it takes minutes and its inputs are random.
 #
 # FUZZ_PKG limits the run to some packages (go list patterns, such as ./internal/acl); the
 # nightly workflow runs one package for each of its jobs and sets FUZZ_MIN to the number
 # of targets that package holds.
 FUZZTIME ?= 20s
-FUZZ_MIN ?= 19
+FUZZ_MIN ?= 20
 FUZZ_PKG ?= ./...
 
 fuzz:

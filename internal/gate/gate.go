@@ -66,7 +66,7 @@ func MinAssurance(cfg config.Gate, tier string) string {
 // marker that cannot be read, and an assurance level the code does not know all
 // stop the write, and every refusal is a tkerr error whose code says why. The order
 // is the design's (§4 step 5): kill switch, expiry, approval present, the signature
-// approver, then the assurance against the tier's minimum.
+// or touchid approver, then the assurance against the tier's minimum.
 func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDir string) error {
 	on, err := KillSwitchOn(stateDir)
 	if err != nil {
@@ -85,10 +85,19 @@ func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDi
 		return tkerr.New(tkerr.SignatureRequired, "the plan has no verified approval",
 			"approve it with `tailkeeper plan sign "+p.ID+"`")
 	}
-	if a.Approver != "signature" {
+	if a.Approver != "signature" && a.Approver != "touchid" {
 		return tkerr.New(tkerr.ApprovalDenied, "the plan was approved by "+a.Approver+
-			", and this slice accepts only the signature approver",
-			"approve the plan with `tailkeeper plan sign "+p.ID+"`")
+			", and this slice accepts only the signature and touchid approvers",
+			"approve the plan with `tailkeeper plan sign "+p.ID+"` or the Touch ID helper")
+	}
+	// The Touch ID approver carries exactly the two assurances its two keys
+	// produce (R7). The rank table accepts others, such as identity, that no key
+	// in this approver can carry, so the set is checked explicitly rather than
+	// ranked.
+	if a.Approver == "touchid" && a.Assurance != "presence" && a.Assurance != "session" {
+		return tkerr.New(tkerr.ApprovalDenied, "the touchid approval carries the assurance "+a.Assurance+
+			", and a Touch ID approval carries presence or session",
+			"approve the plan with key B (presence) or key P (session)")
 	}
 	min := MinAssurance(cfg, p.EffectiveTier)
 	minRank, ok := rank[min]
@@ -106,7 +115,8 @@ func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDi
 			", is below the minimum for "+p.EffectiveTier+": "+min,
 			"approve the plan with a key whose signature carries "+min+" assurance")
 	}
-	// Nothing further to check: this slice accepts only the signature approver, so a
-	// plan carrying the signature-required flag is honoured by the approval above.
+	// Nothing further to check: this slice accepts the signature and touchid
+	// approvers, so a plan carrying the signature-required flag is honoured by the
+	// approval above.
 	return nil
 }
