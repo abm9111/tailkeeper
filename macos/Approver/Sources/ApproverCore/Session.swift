@@ -59,11 +59,20 @@ public struct ApprovalResult: Equatable, Sendable {
     public let outcome: Outcome
     public let keyClass: KeyClass?
     public let signature: [UInt8]?
+    /// True only when the owner's opt-in let a Mac password satisfy a presence
+    /// tier (ruling S4): the same value the signed message and the ledger carry.
+    public let passwordAsPresence: Bool
 
-    public init(outcome: Outcome, keyClass: KeyClass?, signature: [UInt8]?) {
+    public init(
+        outcome: Outcome,
+        keyClass: KeyClass?,
+        signature: [UInt8]?,
+        passwordAsPresence: Bool = false
+    ) {
         self.outcome = outcome
         self.keyClass = keyClass
         self.signature = signature
+        self.passwordAsPresence = passwordAsPresence
     }
 }
 
@@ -100,7 +109,12 @@ public actor ApprovalSession {
     /// records "denied" and starts the ten-minute silence; a write is preceded
     /// by an in-flight ledger entry, and a save that fails after the write makes
     /// the outcome unknown.
-    public func run(sealed: [UInt8], explainerModelled: Bool, peerEpoch: Int) async -> ApprovalResult {
+    public func run(
+        sealed: [UInt8],
+        explainerModelled: Bool,
+        minAssurance: Assurance,
+        peerEpoch: Int
+    ) async -> ApprovalResult {
         guard !inProgress else { return Self.refusedResult(.busy) }
         inProgress = true
         defer { inProgress = false }
@@ -180,8 +194,8 @@ public actor ApprovalSession {
                 facts: facts,
                 explainerModelled: explainerModelled,
                 touchIDAvailable: auth.touchIDAvailable,
-                minAssurance: .session,
-                passwordAsPresence: false,
+                minAssurance: minAssurance,
+                passwordAsPresence: helper.passwordAsPresence,
                 now: now
             )
         } catch {
@@ -189,6 +203,7 @@ public actor ApprovalSession {
             return Self.refusedResult(error)
         }
         let requirement = decision.requirement
+        let passwordAsPresence = decision.passwordAsPresence
 
         let change = Display.tagChange(before: facts.currentTags, after: plan.step.tags)
         guard let reason = Display.reason(
@@ -223,11 +238,17 @@ public actor ApprovalSession {
                 plan: plan,
                 at: at,
                 keyClass: Self.requiredKeyClass(requirement),
-                outcome: "denied"
+                outcome: "denied",
+                passwordAsPresence: passwordAsPresence
             ))
             helper.limits.end(approved: false, now: at)
             try? await state.save(helper)
-            return ApprovalResult(outcome: .denied, keyClass: nil, signature: nil)
+            return ApprovalResult(
+                outcome: .denied,
+                keyClass: nil,
+                signature: nil,
+                passwordAsPresence: passwordAsPresence
+            )
         }
 
         // The sheet is the trust anchor, but the class it answered is checked
@@ -236,7 +257,12 @@ public actor ApprovalSession {
         guard Self.satisfies(keyClass, requirement) else {
             helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return ApprovalResult(outcome: .refused(.wrongKeyClass), keyClass: keyClass, signature: nil)
+            return ApprovalResult(
+                outcome: .refused(.wrongKeyClass),
+                keyClass: keyClass,
+                signature: nil,
+                passwordAsPresence: passwordAsPresence
+            )
         }
         guard Policy.nanos(at) < plan.expiresNanos else {
             helper.limits.end(approved: true, now: at)
@@ -244,36 +270,68 @@ public actor ApprovalSession {
             return Self.refusedResult(.expired)
         }
 
-        let message = SignedMessage.bytes(id: plan.id, sealedSHA256: plan.sealedSHA256)
+        let message = SignedMessage.bytes(
+            id: plan.id,
+            sealedSHA256: plan.sealedSHA256,
+            passwordAsPresence: passwordAsPresence
+        )
         let signature: [UInt8]
         do {
             signature = try await signer.sign(message, keyClass: keyClass)
         } catch {
-            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "not_run"))
+            try? helper.record(Self.ledgerEntry(
+                plan: plan,
+                at: at,
+                keyClass: keyClass,
+                outcome: "not_run",
+                passwordAsPresence: passwordAsPresence
+            ))
             helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return ApprovalResult(outcome: .notRun, keyClass: keyClass, signature: nil)
+            return ApprovalResult(
+                outcome: .notRun,
+                keyClass: keyClass,
+                signature: nil,
+                passwordAsPresence: passwordAsPresence
+            )
         }
 
         let current: Facts
         do {
             current = try await tailscale.device(plan.step.device, token: readToken)
         } catch {
-            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "not_run"))
+            try? helper.record(Self.ledgerEntry(
+                plan: plan,
+                at: at,
+                keyClass: keyClass,
+                outcome: "not_run",
+                passwordAsPresence: passwordAsPresence
+            ))
             helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return ApprovalResult(outcome: .notRun, keyClass: keyClass, signature: signature)
+            return ApprovalResult(
+                outcome: .notRun,
+                keyClass: keyClass,
+                signature: signature,
+                passwordAsPresence: passwordAsPresence
+            )
         }
         guard PlanParser.projection(current.currentTags) == plan.step.precondition else {
             try? helper.record(Self.ledgerEntry(
                 plan: plan,
                 at: at,
                 keyClass: keyClass,
-                outcome: "precondition_failed"
+                outcome: "precondition_failed",
+                passwordAsPresence: passwordAsPresence
             ))
             helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return ApprovalResult(outcome: .preconditionFailed, keyClass: keyClass, signature: signature)
+            return ApprovalResult(
+                outcome: .preconditionFailed,
+                keyClass: keyClass,
+                signature: signature,
+                passwordAsPresence: passwordAsPresence
+            )
         }
 
         let writeToken: String
@@ -285,16 +343,38 @@ public actor ApprovalSession {
                 tags: plan.step.tags
             )
         } catch {
-            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "not_run"))
+            try? helper.record(Self.ledgerEntry(
+                plan: plan,
+                at: at,
+                keyClass: keyClass,
+                outcome: "not_run",
+                passwordAsPresence: passwordAsPresence
+            ))
             helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return ApprovalResult(outcome: .notRun, keyClass: keyClass, signature: signature)
+            return ApprovalResult(
+                outcome: .notRun,
+                keyClass: keyClass,
+                signature: signature,
+                passwordAsPresence: passwordAsPresence
+            )
         }
 
-        try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "in_flight"))
+        try? helper.record(Self.ledgerEntry(
+            plan: plan,
+            at: at,
+            keyClass: keyClass,
+            outcome: "in_flight",
+            passwordAsPresence: passwordAsPresence
+        ))
         guard await save(helper) else {
             helper.limits.end(approved: true, now: at)
-            return ApprovalResult(outcome: .refused(.stateUnsaved), keyClass: keyClass, signature: signature)
+            return ApprovalResult(
+                outcome: .refused(.stateUnsaved),
+                keyClass: keyClass,
+                signature: signature,
+                passwordAsPresence: passwordAsPresence
+            )
         }
 
         do {
@@ -305,6 +385,7 @@ public actor ApprovalSession {
                 plan: plan,
                 keyClass: keyClass,
                 signature: signature,
+                passwordAsPresence: passwordAsPresence,
                 outcome: Self.postFailure(error),
                 ledger: Self.postFailureLedger(error),
                 at: clock.now()
@@ -320,6 +401,7 @@ public actor ApprovalSession {
                 plan: plan,
                 keyClass: keyClass,
                 signature: signature,
+                passwordAsPresence: passwordAsPresence,
                 outcome: .outcomeUnknown,
                 ledger: "outcome_unknown",
                 at: clock.now()
@@ -332,6 +414,7 @@ public actor ApprovalSession {
             plan: plan,
             keyClass: keyClass,
             signature: signature,
+            passwordAsPresence: passwordAsPresence,
             outcome: applied ? .applied : .outcomeUnknown,
             ledger: applied ? "applied" : "outcome_unknown",
             at: clock.now()
@@ -346,6 +429,7 @@ public actor ApprovalSession {
         plan: SealedPlan,
         keyClass: KeyClass,
         signature: [UInt8],
+        passwordAsPresence: Bool,
         outcome: Outcome,
         ledger outcomeText: String,
         at: Date
@@ -356,16 +440,33 @@ public actor ApprovalSession {
                 sealedSHA256Hex: helper.ledger[index].sealedSHA256Hex,
                 at: at,
                 keyClass: keyClass,
-                outcome: outcomeText
+                outcome: outcomeText,
+                passwordAsPresence: passwordAsPresence
             )
         } else {
-            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: outcomeText))
+            try? helper.record(Self.ledgerEntry(
+                plan: plan,
+                at: at,
+                keyClass: keyClass,
+                outcome: outcomeText,
+                passwordAsPresence: passwordAsPresence
+            ))
         }
         helper.limits.end(approved: true, now: at)
         guard await save(helper) else {
-            return ApprovalResult(outcome: .outcomeUnknown, keyClass: keyClass, signature: signature)
+            return ApprovalResult(
+                outcome: .outcomeUnknown,
+                keyClass: keyClass,
+                signature: signature,
+                passwordAsPresence: passwordAsPresence
+            )
         }
-        return ApprovalResult(outcome: outcome, keyClass: keyClass, signature: signature)
+        return ApprovalResult(
+            outcome: outcome,
+            keyClass: keyClass,
+            signature: signature,
+            passwordAsPresence: passwordAsPresence
+        )
     }
 
     private func save(_ helper: HelperState) async -> Bool {
@@ -381,14 +482,16 @@ public actor ApprovalSession {
         plan: SealedPlan,
         at: Date,
         keyClass: KeyClass,
-        outcome: String
+        outcome: String,
+        passwordAsPresence: Bool
     ) -> LedgerEntry {
         LedgerEntry(
             planID: plan.id,
             sealedSHA256Hex: hex(plan.sealedSHA256),
             at: at,
             keyClass: keyClass,
-            outcome: outcome
+            outcome: outcome,
+            passwordAsPresence: passwordAsPresence
         )
     }
 

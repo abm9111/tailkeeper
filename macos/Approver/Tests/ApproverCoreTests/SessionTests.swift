@@ -434,7 +434,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .applied)
         XCTAssertEqual(result.keyClass, .passcode)
@@ -452,7 +452,8 @@ final class SessionTests: XCTestCase {
         let messages = await signer.recordedMessages()
         let expected = SignedMessage.bytes(
             id: testPlanID,
-            sealedSHA256: Array(SHA256.hash(data: Data(sealed)))
+            sealedSHA256: Array(SHA256.hash(data: Data(sealed))),
+            passwordAsPresence: false
         )
         XCTAssertEqual(messages, [expected])
         let classes = await signer.recordedKeyClasses()
@@ -475,7 +476,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .denied)
         XCTAssertNil(result.keyClass)
@@ -489,7 +490,7 @@ final class SessionTests: XCTestCase {
         let firstPromptCount = await authenticator.promptCount()
         XCTAssertEqual(firstPromptCount, 1)
 
-        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let second = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(
             second.outcome,
@@ -518,7 +519,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .preconditionFailed)
         let requests = await transport.recorded()
@@ -548,7 +549,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .outcomeUnknown)
         let requests = await transport.recorded()
@@ -578,7 +579,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .refused(.alreadyUsed))
         let promptCount = await authenticator.promptCount()
@@ -602,7 +603,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .refused(.killSwitchOn))
         let promptCount = await authenticator.promptCount()
@@ -631,7 +632,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .applied)
         XCTAssertEqual(result.keyClass, .biometric)
@@ -656,7 +657,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(result.outcome, .applied)
 
         let snapshot = await stateStore.snapshot()
@@ -688,7 +689,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 4)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 4)
 
         XCTAssertEqual(result.outcome, .refused(.epochTooOld))
         let promptCount = await authenticator.promptCount()
@@ -713,7 +714,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .refused(.wrongKeyClass))
         let requests = await transport.recorded()
@@ -737,7 +738,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(result.outcome, .applied)
 
         let events = await log.recorded()
@@ -770,12 +771,12 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        async let first = session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        async let first = session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         for _ in 0..<200 {
             if await authenticator.promptCount() > 0 { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let second = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(second.outcome, .refused(.busy))
         await gate.release()
         let firstResult = await first
@@ -800,7 +801,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .refused(.stateUnsaved))
         let requests = await transport.recorded()
@@ -820,7 +821,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .outcomeUnknown)
         let requests = await transport.recorded()
@@ -848,7 +849,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let first = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let first = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(first.outcome, .outcomeUnknown)
         let snapshots = await stateStore.savedSnapshots()
         XCTAssertTrue(
@@ -856,7 +857,7 @@ final class SessionTests: XCTestCase {
             "the in-flight entry is written before the POST"
         )
 
-        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let second = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(second.outcome, .refused(.alreadyUsed))
         let promptCount = await authenticator.promptCount()
         XCTAssertEqual(promptCount, 1, "the replay never reaches a prompt")
@@ -882,7 +883,7 @@ final class SessionTests: XCTestCase {
             clock: clock
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .refused(.expired))
         let requests = await transport.recorded()
@@ -910,10 +911,10 @@ final class SessionTests: XCTestCase {
             clock: clock
         )
 
-        let first = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let first = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(first.outcome, .denied)
 
-        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let second = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(
             second.outcome,
             .refused(.suppressedAfterDeny(until: deniedAt.addingTimeInterval(600))),
@@ -942,7 +943,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .outcomeUnknown)
         let ledger = await stateStore.snapshot().ledger
@@ -977,13 +978,13 @@ final class SessionTests: XCTestCase {
         )
 
         for _ in 0..<3 {
-            let refused = await session.run(sealed: longLived, explainerModelled: true, peerEpoch: 1)
+            let refused = await session.run(sealed: longLived, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
             XCTAssertEqual(refused.outcome, .refused(.lifetimeTooLong))
         }
         let promptCountBefore = await authenticator.promptCount()
         XCTAssertEqual(promptCountBefore, 0)
 
-        let applied = await session.run(sealed: valid, explainerModelled: true, peerEpoch: 1)
+        let applied = await session.run(sealed: valid, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(applied.outcome, .applied, "the refusals spent no popup slot")
         let promptCount = await authenticator.promptCount()
         XCTAssertEqual(promptCount, 1)
@@ -1004,7 +1005,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .refused(.notConfigured))
         let promptCount = await authenticator.promptCount()
@@ -1032,7 +1033,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let firstResult = await first.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let firstResult = await first.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(firstResult.outcome, .refused(.stateUnsaved))
         let requestsAfterFirst = await transport.recorded()
         XCTAssertTrue(tagWriteRequests(requestsAfterFirst).isEmpty, "the failed save is before the write")
@@ -1043,7 +1044,7 @@ final class SessionTests: XCTestCase {
             signer: signer,
             stateStore: stateStore
         )
-        let secondResult = await fresh.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let secondResult = await fresh.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertNotEqual(
             secondResult.outcome,
             .refused(.busy),
@@ -1066,8 +1067,8 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        async let first = session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
-        async let second = session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        async let first = session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        async let second = session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         for _ in 0..<200 {
             if await authenticator.promptCount() > 0 { break }
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -1105,7 +1106,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .refused(.stateUnsaved))
         let promptCount = await authenticator.promptCount()
@@ -1128,7 +1129,7 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
         XCTAssertEqual(result.outcome, .refused(.unsupportedTool))
         let promptCount = await authenticator.promptCount()
@@ -1156,14 +1157,14 @@ final class SessionTests: XCTestCase {
             stateStore: stateStore
         )
 
-        let first = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let first = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(first.outcome, .notRun, "the plan was approved but not run")
         let afterFirst = await transport.recorded()
         XCTAssertTrue(tagWriteRequests(afterFirst).isEmpty, "no write is sent when the write token fails")
         let ledgerAfterFirst = await stateStore.snapshot().ledger
         XCTAssertEqual(ledgerAfterFirst.map(\.outcome), ["not_run"])
 
-        let second = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let second = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(second.outcome, .applied, "a plan that did not run can be approved again")
         let promptCount = await authenticator.promptCount()
         XCTAssertEqual(promptCount, 2, "the retry opens a fresh popup")
@@ -1191,7 +1192,7 @@ final class SessionTests: XCTestCase {
                 stateStore: stateStore
             )
 
-            let result = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+            let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
             XCTAssertEqual(result.outcome, .outcomeUnknown, "HTTP \(status) on the write may have landed")
             let ledger = await stateStore.snapshot().ledger
@@ -1217,9 +1218,155 @@ final class SessionTests: XCTestCase {
             signer: signer,
             stateStore: stateStore
         )
-        let refused = await session.run(sealed: sealed, explainerModelled: true, peerEpoch: 1)
+        let refused = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
         XCTAssertEqual(refused.outcome, .failed(403), "a refused write stays failed")
         let ledger = await stateStore.snapshot().ledger
         XCTAssertEqual(ledger.map(\.outcome), ["failed"])
+    }
+
+    func testPresenceTierWithoutBiometryRefusedBeforePrompt() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: false)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .refused(.presenceUnavailable))
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0)
+        let requests = await transport.recorded()
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "the refusal comes before any write token")
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "a refusal before the prompt records nothing")
+        var limits = snapshot.limits
+        XCTAssertNoThrow(try limits.check(now: sessionNow), "no popup slot was spent")
+    }
+
+    func testPresenceTierWithOptInSignsFlaggedMessage() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        var state = HelperState()
+        state.passwordAsPresence = true
+        let stateStore = SessionStateStore(state)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertEqual(result.keyClass, .passcode)
+        XCTAssertTrue(result.passwordAsPresence)
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.passcodeOnly])
+        let messages = await signer.recordedMessages()
+        let expected = SignedMessage.bytes(
+            id: testPlanID,
+            sealedSHA256: Array(SHA256.hash(data: Data(sealed))),
+            passwordAsPresence: true
+        )
+        XCTAssertEqual(messages, [expected])
+        XCTAssertTrue(
+            String(decoding: messages.first ?? [], as: UTF8.self).hasSuffix("\npassword-as-presence")
+        )
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.passwordAsPresence), [true])
+    }
+
+    func testPasscodeAnswerToPresenceTierWithTouchIDIsWrongKeyClass() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .refused(.wrongKeyClass))
+        XCTAssertEqual(result.keyClass, .passcode)
+        XCTAssertFalse(result.passwordAsPresence)
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.biometricOnly])
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty, "a refused key class signs nothing")
+        let requests = await transport.recorded()
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty)
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+    }
+
+    func testSessionTierUnflaggedEvenWithOptIn() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        var state = HelperState()
+        state.passwordAsPresence = true
+        let stateStore = SessionStateStore(state)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertFalse(result.passwordAsPresence)
+        let messages = await signer.recordedMessages()
+        let expected = SignedMessage.bytes(
+            id: testPlanID,
+            sealedSHA256: Array(SHA256.hash(data: Data(sealed))),
+            passwordAsPresence: false
+        )
+        XCTAssertEqual(messages, [expected])
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.passwordAsPresence), [false])
     }
 }

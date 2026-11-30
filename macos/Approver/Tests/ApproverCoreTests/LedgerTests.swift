@@ -137,4 +137,58 @@ final class LedgerTests: XCTestCase {
         XCTAssertTrue(state.used(planID: "0123456789ab"))
         XCTAssertEqual(state.ledger.map(\.outcome), ["not_run", "applied"])
     }
+
+    // S4: a Keychain blob written by slice 1 has no passwordAsPresence key and
+    // must keep loading, with the flag false, for both the state and an entry.
+    func testOldBlobDecodesWithoutFlag() throws {
+        let entryJSON = #"""
+        {"at":0,"keyClass":"biometric","outcome":"applied","planID":"0123456789ab","sealedSHA256Hex":"abababababababababababababababababababababababababababababababab"}
+        """#
+        let entry = try JSONDecoder().decode(LedgerEntry.self, from: Data(entryJSON.utf8))
+        XCTAssertEqual(entry.planID, "0123456789ab")
+        XCTAssertEqual(entry.keyClass, .biometric)
+        XCTAssertFalse(entry.passwordAsPresence)
+
+        let stateJSON = #"""
+        {"configured":true,"highestEpoch":0,"killSwitch":false,"ledger":[],"limits":{"popups":[]}}
+        """#
+        let state = try JSONDecoder().decode(HelperState.self, from: Data(stateJSON.utf8))
+        XCTAssertTrue(state.configured)
+        XCTAssertFalse(state.passwordAsPresence)
+    }
+
+    // S4: the flag is written even when false, and survives a round trip.
+    func testFlagRoundTrips() throws {
+        let entry = LedgerEntry(
+            planID: "0123456789ab",
+            sealedSHA256Hex: String(repeating: "ab", count: 32),
+            at: ledgerBase,
+            keyClass: .passcode,
+            outcome: "applied",
+            passwordAsPresence: true
+        )
+        let entryData = try JSONEncoder().encode(entry)
+        XCTAssertEqual(try JSONDecoder().decode(LedgerEntry.self, from: entryData), entry)
+        let entryText = String(decoding: entryData, as: UTF8.self)
+        XCTAssertTrue(entryText.contains("\"passwordAsPresence\":true"))
+
+        let unflagged = LedgerEntry(
+            planID: "0123456789ab",
+            sealedSHA256Hex: String(repeating: "ab", count: 32),
+            at: ledgerBase,
+            keyClass: .biometric,
+            outcome: "applied"
+        )
+        let unflaggedData = try JSONEncoder().encode(unflagged)
+        XCTAssertTrue(
+            String(decoding: unflaggedData, as: UTF8.self).contains("\"passwordAsPresence\":false"),
+            "the flag is always written, so an old reader sees an explicit value"
+        )
+
+        var state = HelperState()
+        state.passwordAsPresence = true
+        let stateData = try JSONEncoder().encode(state)
+        XCTAssertEqual(try JSONDecoder().decode(HelperState.self, from: stateData), state)
+        XCTAssertTrue(String(decoding: stateData, as: UTF8.self).contains("\"passwordAsPresence\":true"))
+    }
 }
