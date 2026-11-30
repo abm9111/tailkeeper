@@ -23,20 +23,28 @@ public struct Limits: Codable, Equatable, Sendable {
         busy = false
     }
 
-    /// begin records the popup now and marks one in flight. It refuses while one
-    /// is in flight, during the silence after a deny, when the window is full and
-    /// when the rolling day is full; a refused call records nothing.
-    public mutating func begin(now: Date) throws(Refusal) {
+    /// check refuses when a popup may not be shown now: one is already in
+    /// flight, a deny is still suppressing popups, the ten-minute window is
+    /// full, or the rolling day is full. It records nothing, so a refusal found
+    /// before the prompt spends no slot. Entries older than a day are pruned on
+    /// every call.
+    public mutating func check(now: Date) throws(Refusal) {
+        popups.removeAll { $0 <= now.addingTimeInterval(-Self.dailyWindow) }
         guard !busy else { throw .busy }
         if let until = suppressedUntil, now < until {
             throw .suppressedAfterDeny(until: until)
         }
-        popups.removeAll { $0 <= now.addingTimeInterval(-Self.dailyWindow) }
         let inWindow = popups.filter { $0 > now.addingTimeInterval(-Self.window) }
         if inWindow.count >= Self.perWindow {
             throw .rateLimited(until: inWindow[0].addingTimeInterval(Self.window))
         }
         guard popups.count < Self.dailyCap else { throw .dailyCap }
+    }
+
+    /// begin admits the popup now, records it and marks one in flight: check
+    /// first, then spend the slot. It is called immediately before the prompt.
+    public mutating func begin(now: Date) throws(Refusal) {
+        try check(now: now)
         popups.append(now)
         busy = true
     }

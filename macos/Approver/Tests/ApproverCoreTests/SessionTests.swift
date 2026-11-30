@@ -384,7 +384,7 @@ final class SessionTests: XCTestCase {
     func testUsedPlanRefusedWithoutPrompt() async throws {
         let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
         var state = HelperState()
-        state.record(LedgerEntry(
+        try? state.record(LedgerEntry(
             planID: testPlanID,
             sealedSHA256Hex: String(repeating: "ab", count: 32),
             at: sessionNow,

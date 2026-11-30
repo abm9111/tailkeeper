@@ -71,4 +71,74 @@ final class JSONTests: XCTestCase {
         ])
         XCTAssertEqual(String(decoding: StrictJSON.canonical(value), as: UTF8.self), #"{"B":3,"a":4,"z":1,"é":2}"#)
     }
+
+    func testKeepsLeadingBOMInKeysAndStrings() throws {
+        let input: [UInt8] = [
+            0x7B, 0x22, 0xEF, 0xBB, 0xBF, 0x69, 0x64, 0x22, 0x3A,
+            0x22, 0xEF, 0xBB, 0xBF, 0x61, 0x22, 0x7D,
+        ]
+        let value = try StrictJSON.parse(input)
+        guard case let .object(members) = value else { return XCTFail("not an object") }
+        XCTAssertEqual(members.count, 1)
+        XCTAssertEqual(members[0].key, "\u{FEFF}id")
+        guard case let .string(text) = members[0].value else { return XCTFail("not a string") }
+        XCTAssertEqual(text, "\u{FEFF}a")
+        XCTAssertEqual(StrictJSON.canonical(value), input)
+    }
+
+    func testDuplicateCheckIsByBytes() throws {
+        let input = bytes("{\"é\":1,\"e\u{0301}\":2}")
+        let value = try StrictJSON.parse(input)
+        guard case let .object(members) = value else { return XCTFail("not an object") }
+        XCTAssertEqual(members.count, 2, "keys that differ in UTF-8 bytes are different keys")
+        XCTAssertEqual(parseError(bytes(#"{"a":1,"a":2}"#)), .duplicateKey("a"))
+    }
+
+    func testExactly64KiBAcceptedAndOneMoreRefused() throws {
+        let padding = String(repeating: "a", count: StrictJSON.maxBytes - 5)
+        let accepted = Array("\"\u{FEFF}".utf8) + Array(padding.utf8) + [0x22]
+        XCTAssertEqual(accepted.count, StrictJSON.maxBytes)
+        let value = try StrictJSON.parse(accepted)
+        guard case let .string(text) = value else { return XCTFail("not a string") }
+        XCTAssertEqual(text, "\u{FEFF}" + padding)
+        XCTAssertEqual(StrictJSON.canonical(value), accepted)
+
+        let tooLong = Array("\"\u{FEFF}".utf8) + Array(padding.utf8) + [0x61, 0x22]
+        XCTAssertEqual(tooLong.count, StrictJSON.maxBytes + 1)
+        XCTAssertEqual(parseError(tooLong), .tooLarge)
+    }
+
+    func testRefusesRawControlCharactersInStrings() throws {
+        for control: UInt8 in [0x00, 0x01, 0x09, 0x0A, 0x0D, 0x1F] {
+            let input: [UInt8] = [0x22, 0x61, control, 0x62, 0x22]
+            XCTAssertEqual(parseError(input), .syntax(offset: 2), "raw 0x\(String(control, radix: 16))")
+        }
+        XCTAssertNotNil(parseError([0x7B, 0x22, 0x01, 0x22, 0x3A, 0x31, 0x7D]))
+
+        let kept: [UInt8] = [0x22, 0xEF, 0xBB, 0xBF, 0x61, 0x22]
+        XCTAssertEqual(try StrictJSON.parse(kept), .string("\u{FEFF}a"), "a raw BOM is data, not a control")
+    }
+
+    func testSurrogateEscapes() throws {
+        XCTAssertEqual(try StrictJSON.parse(bytes("\"\\uD83D\\uDE00\"")), .string("😀"))
+        XCTAssertNotNil(parseError(bytes("\"\\uD800\"")))
+        XCTAssertNotNil(parseError(bytes("\"\\uD800\\u0041\"")))
+        XCTAssertNotNil(parseError(bytes("\"\\uDC00\"")))
+        let raw: [UInt8] = [0x22, 0xEF, 0xBB, 0xBF] + Array("😀".utf8) + [0x22]
+        XCTAssertEqual(try StrictJSON.parse(raw), .string("\u{FEFF}😀"))
+    }
+
+    func testCanonicalSortsKeysByUTF8NotUTF16() throws {
+        let halfWidth = "\u{FF61}"
+        let emoji = "\u{1F600}"
+        let value = JSONValue.object([(emoji, .number("2")), (halfWidth, .number("1"))])
+        XCTAssertEqual(
+            String(decoding: StrictJSON.canonical(value), as: UTF8.self),
+            "{\"\u{FF61}\":1,\"\u{1F600}\":2}",
+            "UTF-8 puts U+FF61 before U+1F600; UTF-16 would put the surrogate pair first"
+        )
+        let input = bytes("{\"\u{FEFF}\":0,\"\u{FF61}\":1,\"\u{1F600}\":2}")
+        let parsed = try StrictJSON.parse(input)
+        XCTAssertEqual(StrictJSON.canonical(parsed), input)
+    }
 }

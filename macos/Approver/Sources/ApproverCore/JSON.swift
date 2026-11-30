@@ -195,6 +195,7 @@ private struct Reader {
     mutating func object(depth: Int) throws(JSONError) -> JSONValue {
         index += 1
         var members: [(key: String, value: JSONValue)] = []
+        var seen: Set<[UInt8]> = []
         skipWhitespace()
         if index < bytes.count, bytes[index] == 0x7D {
             index += 1
@@ -204,7 +205,12 @@ private struct Reader {
             skipWhitespace()
             guard index < bytes.count, bytes[index] == 0x22 else { throw .syntax(offset: index) }
             let key = try string()
-            if members.contains(where: { $0.key == key }) { throw .duplicateKey(key) }
+            // Go compares map keys by their bytes: "é" and "e" followed by a
+            // combining acute are different keys even though Swift's String
+            // equality calls them equal.
+            let keyBytes = Array(key.utf8)
+            if seen.contains(keyBytes) { throw .duplicateKey(key) }
+            seen.insert(keyBytes)
             skipWhitespace()
             guard index < bytes.count, bytes[index] == 0x3A else { throw .syntax(offset: index) }
             index += 1
@@ -256,8 +262,12 @@ private struct Reader {
             switch byte {
             case 0x22:
                 index += 1
-                guard let text = String(bytes: out, encoding: .utf8) else { throw .invalidUTF8 }
-                return text
+                // Validate the bytes, then decode them without validating again:
+                // String(decoding:) keeps a leading U+FEFF, which is the byte
+                // sequence Go reads and writes, while String(validating:as:)
+                // (which would also keep it) needs macOS 15.
+                guard String(bytes: out, encoding: .utf8) != nil else { throw .invalidUTF8 }
+                return String(decoding: out, as: UTF8.self)
             case 0x5C:
                 index += 1
                 guard index < bytes.count else { throw .syntax(offset: index) }

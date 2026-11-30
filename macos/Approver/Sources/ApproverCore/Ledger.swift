@@ -49,11 +49,25 @@ public struct HelperState: Codable, Equatable, Sendable {
     }
 
     /// record appends an entry. A second non-denied entry for a plan that already
-    /// has one is refused (that is the alreadyUsed refusal the session raises);
-    /// denials are always recorded.
-    public mutating func record(_ entry: LedgerEntry) {
-        guard entry.outcome == "denied" || !used(planID: entry.planID) else { return }
+    /// has one is refused with alreadyUsed; denials are always recorded.
+    public mutating func record(_ entry: LedgerEntry) throws(Refusal) {
+        guard entry.outcome == "denied" || !used(planID: entry.planID) else {
+            throw .alreadyUsed
+        }
         ledger.append(entry)
+    }
+
+    /// admit is the gate every approval session passes first: no kill switch, a
+    /// configured helper, and a peer epoch at least the receiver's minimum and
+    /// the highest this helper has recorded. The recorded epoch then moves to
+    /// the peer's, capped at this helper's own epoch, so a peer can never
+    /// ratchet the helper past the version it is.
+    public mutating func admit(peerEpoch: Int, minimum: Int) throws(Refusal) {
+        guard !killSwitch else { throw .killSwitchOn }
+        guard configured else { throw .notConfigured }
+        let floor = max(minimum, highestEpoch)
+        guard peerEpoch >= floor else { throw .epochTooOld }
+        highestEpoch = max(highestEpoch, min(peerEpoch, securityEpoch))
     }
 
     /// tombstone is Remove: the helper forgets its configuration but remembers

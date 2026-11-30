@@ -7,20 +7,25 @@ public enum Display {
     public static let maxNameLength = 64
     public static let maxReasonLength = 240
 
-    /// sanitise makes text safe to show: backslash becomes "\\", every scalar
-    /// outside 0x20...0x7E becomes "\\u" and its upper-case hexadecimal value
-    /// with no padding, and the result is cut to limit characters with "...".
-    /// The output is printable ASCII only.
+    /// sanitise makes text safe to show: quote becomes "\\\"", backslash
+    /// becomes "\\\\", every scalar outside 0x20...0x7E becomes "\\u{HEX}" in
+    /// upper-case hexadecimal with no padding, and the result is cut to limit
+    /// characters with "...". The braces make an escape unambiguous: U+0001
+    /// followed by "2" is "\\u{1}2", never the escape for U+0012. The output is
+    /// printable ASCII only, and a cut never leaves half an escape.
     public static func sanitise(_ text: String, limit: Int = maxNameLength) -> String {
         var out = ""
         out.reserveCapacity(text.unicodeScalars.count)
         for scalar in text.unicodeScalars {
-            if scalar.value == 0x5C {
+            switch scalar.value {
+            case 0x22:
+                out += "\\\""
+            case 0x5C:
                 out += "\\\\"
-            } else if scalar.value >= 0x20 && scalar.value <= 0x7E {
+            case 0x20...0x7E:
                 out.append(Character(scalar))
-            } else {
-                out += "\\u" + String(scalar.value, radix: 16, uppercase: true)
+            default:
+                out += "\\u{" + String(scalar.value, radix: 16, uppercase: true) + "}"
             }
         }
         return cut(out, limit: limit)
@@ -37,9 +42,12 @@ public enum Display {
     }
 
     /// reason is the system sheet's one line: what changes, and on which device.
-    /// Every part is sanitised; the whole line is at most maxReasonLength
-    /// characters, with tags past the limit elided as "and N more".
-    public static func reason(deviceName: String, deviceID: String, added: [String], removed: [String]) -> String {
+    /// The name, the ID and every tag are sanitised; the whole line is at most
+    /// maxReasonLength characters, with tags past the limit elided as "and N
+    /// more". A plan that adds and removes nothing has no line to show, so the
+    /// caller must refuse it rather than show an empty change.
+    public static func reason(deviceName: String, deviceID: String, added: [String], removed: [String]) -> String? {
+        guard !added.isEmpty || !removed.isEmpty else { return nil }
         let name = sanitise(deviceName)
         let id = sanitise(deviceID)
         let addedTags = added.map { sanitise($0) }
@@ -77,9 +85,40 @@ public enum Display {
         return head + " and \(hidden) more"
     }
 
+    /// cut never splits an escape: it keeps the longest prefix of whole units
+    /// (one printable character, "\\\"", "\\\\" or "\\u{HEX}") that fits in
+    /// limit - 3, then appends "...". Every string here is sanitised ASCII, so a
+    /// character is a byte.
     private static func cut(_ text: String, limit: Int) -> String {
         guard text.utf8.count > limit else { return text }
         guard limit > 3 else { return String(repeating: ".", count: max(0, limit)) }
-        return String(text.prefix(limit - 3)) + "..."
+        let target = limit - 3
+        var kept = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let end = unitEnd(text, from: index)
+            let width = text.distance(from: index, to: end)
+            if kept.utf8.count + width > target { break }
+            kept += text[index..<end]
+            index = end
+        }
+        return kept + "..."
+    }
+
+    /// unitEnd is the end of the one display unit that starts at start.
+    private static func unitEnd(_ text: String, from start: String.Index) -> String.Index {
+        var index = text.index(after: start)
+        guard text[start] == "\\", index < text.endIndex else { return index }
+        if text[index] == "u" {
+            index = text.index(after: index)
+            guard index < text.endIndex, text[index] == "{" else { return index }
+            while index < text.endIndex {
+                let next = text.index(after: index)
+                if text[index] == "}" { return next }
+                index = next
+            }
+            return index
+        }
+        return text.index(after: index)
     }
 }

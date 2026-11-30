@@ -20,28 +20,52 @@ private func ledgerEntry(
 }
 
 final class LedgerTests: XCTestCase {
-    func testUsedPlanRefused() {
+    func testUsedPlanRefused() throws {
         var state = HelperState()
-        state.record(ledgerEntry(outcome: "applied"))
+        try state.record(ledgerEntry(outcome: "applied"))
         XCTAssertTrue(state.used(planID: "0123456789ab"))
-        state.record(ledgerEntry(outcome: "failed"))
+        XCTAssertThrowsError(try state.record(ledgerEntry(outcome: "failed"))) { error in
+            XCTAssertEqual(error as? Refusal, .alreadyUsed)
+        }
         XCTAssertEqual(state.ledger.count, 1)
         XCTAssertEqual(state.ledger[0].outcome, "applied")
-        state.record(ledgerEntry(outcome: "denied"))
+        try state.record(ledgerEntry(outcome: "denied"))
         XCTAssertEqual(state.ledger.count, 2)
         XCTAssertTrue(state.used(planID: "0123456789ab"))
 
         var fresh = HelperState()
-        fresh.record(ledgerEntry(outcome: "denied"))
+        try fresh.record(ledgerEntry(outcome: "denied"))
         XCTAssertFalse(fresh.used(planID: "0123456789ab"))
-        fresh.record(ledgerEntry(outcome: "applied"))
+        try fresh.record(ledgerEntry(outcome: "applied"))
         XCTAssertTrue(fresh.used(planID: "0123456789ab"))
         XCTAssertEqual(fresh.ledger.count, 2)
     }
 
+    func testRecordRefusesSecondUse() throws {
+        var state = HelperState()
+        try state.record(ledgerEntry(outcome: "applied"))
+        XCTAssertThrowsError(try state.record(ledgerEntry(outcome: "outcome_unknown"))) { error in
+            XCTAssertEqual(error as? Refusal, .alreadyUsed)
+        }
+        XCTAssertEqual(state.ledger.map(\.outcome), ["applied"])
+    }
+
+    func testUsedIsPerPlanAndIgnoresDenied() throws {
+        var state = HelperState()
+        try state.record(ledgerEntry(planID: "0123456789ab", outcome: "denied"))
+        XCTAssertFalse(state.used(planID: "0123456789ab"))
+        XCTAssertFalse(state.used(planID: "abcdefabcdef"))
+        try state.record(ledgerEntry(planID: "abcdefabcdef", outcome: "in_flight"))
+        XCTAssertTrue(state.used(planID: "abcdefabcdef"))
+        XCTAssertFalse(state.used(planID: "0123456789ab"))
+        XCTAssertThrowsError(try state.record(ledgerEntry(planID: "abcdefabcdef", outcome: "applied"))) { error in
+            XCTAssertEqual(error as? Refusal, .alreadyUsed)
+        }
+    }
+
     func testTombstoneKeepsLedgerEpochKillSwitchLimits() throws {
         var state = HelperState()
-        state.record(ledgerEntry())
+        try state.record(ledgerEntry())
         try state.accept(peerEpoch: 3, minimum: 1)
         state.killSwitch = true
         try state.limits.begin(now: ledgerBase)
@@ -52,6 +76,39 @@ final class LedgerTests: XCTestCase {
         XCTAssertEqual(state.limits, before.limits)
         XCTAssertEqual(state.highestEpoch, 3)
         XCTAssertTrue(state.killSwitch)
+    }
+
+    func testNotConfiguredRefused() throws {
+        var state = HelperState()
+        state.tombstone()
+        XCTAssertThrowsError(try state.admit(peerEpoch: 1, minimum: 1)) { error in
+            XCTAssertEqual(error as? Refusal, .notConfigured)
+        }
+
+        var killed = HelperState()
+        killed.tombstone()
+        killed.killSwitch = true
+        XCTAssertThrowsError(try killed.admit(peerEpoch: 1, minimum: 1)) { error in
+            XCTAssertEqual(error as? Refusal, .killSwitchOn, "the kill switch is checked before configuration")
+        }
+    }
+
+    func testPeerCannotRatchetBeyondOwnEpoch() throws {
+        XCTAssertEqual(securityEpoch, 1)
+        var state = HelperState()
+        try state.admit(peerEpoch: 5, minimum: 1)
+        XCTAssertEqual(state.highestEpoch, securityEpoch, "a peer cannot raise the helper's own epoch")
+        try state.admit(peerEpoch: 1, minimum: 1)
+        XCTAssertThrowsError(try state.admit(peerEpoch: 0, minimum: 1)) { error in
+            XCTAssertEqual(error as? Refusal, .epochTooOld)
+        }
+
+        var minimum = HelperState()
+        try minimum.admit(peerEpoch: 2, minimum: 2)
+        XCTAssertEqual(minimum.highestEpoch, securityEpoch)
+        XCTAssertThrowsError(try minimum.admit(peerEpoch: 1, minimum: 2)) { error in
+            XCTAssertEqual(error as? Refusal, .epochTooOld)
+        }
     }
 
     func testEpochNeverGoesBack() throws {

@@ -71,6 +71,10 @@ public struct SealedPlan: Equatable, Sendable {
     public let requester: Requester
     public let created: Date
     public let expires: Date
+    /// created and expires as exact integer nanoseconds since the epoch: the
+    /// lifetime and expiry decisions read these, never the Date values.
+    public let createdNanos: Int64
+    public let expiresNanos: Int64
     public let effectiveTier: String
     public let flags: [String]
     public let requiresSignature: Bool
@@ -85,6 +89,8 @@ public struct SealedPlan: Equatable, Sendable {
         requester: Requester,
         created: Date,
         expires: Date,
+        createdNanos: Int64,
+        expiresNanos: Int64,
         effectiveTier: String,
         flags: [String],
         requiresSignature: Bool,
@@ -98,6 +104,8 @@ public struct SealedPlan: Equatable, Sendable {
         self.requester = requester
         self.created = created
         self.expires = expires
+        self.createdNanos = createdNanos
+        self.expiresNanos = expiresNanos
         self.effectiveTier = effectiveTier
         self.flags = flags
         self.requiresSignature = requiresSignature
@@ -195,12 +203,12 @@ public enum PlanParser {
         guard isPlanID(id) else { throw .badField("id") }
         let context = try string(root["context"], "context")
         let tailnetID = try string(root["tailnet_id"], "tailnet_id")
-        let created = try timestamp(root["created"], "created")
-        let expires = try timestamp(root["expires"], "expires")
+        let (created, createdNanos) = try timestamp(root["created"], "created")
+        let (expires, expiresNanos) = try timestamp(root["expires"], "expires")
         let effectiveTier = try string(root["effective_tier"], "effective_tier")
-        guard ["reversible", "escalation", "irreversible"].contains(effectiveTier) else {
-            throw .badField("effective_tier")
-        }
+        guard isTier(effectiveTier) else { throw .badField("effective_tier") }
+        let stepTier = try string(stepFields["tier"], "tier")
+        guard isTier(stepTier) else { throw .badField("tier") }
         let flags = try strings(root["flags"], "flags")
         let requiresSignature = try bool(root["requires_signature"], "requires_signature")
         let digest = try string(root["digest"], "digest")
@@ -210,7 +218,7 @@ public enum PlanParser {
             device: device,
             tags: tags,
             effects: try strings(stepFields["effects"], "effects"),
-            tier: try string(stepFields["tier"], "tier"),
+            tier: stepTier,
             credential: try string(stepFields["credential"], "credential"),
             scopes: try strings(stepFields["scopes"], "scopes"),
             precondition: preconditionValue,
@@ -237,6 +245,8 @@ public enum PlanParser {
             requester: requester,
             created: created,
             expires: expires,
+            createdNanos: createdNanos,
+            expiresNanos: expiresNanos,
             effectiveTier: effectiveTier,
             flags: flags,
             requiresSignature: requiresSignature,
@@ -304,27 +314,36 @@ public enum PlanParser {
         return tags
     }
 
-    private static func timestamp(_ value: JSONValue?, _ field: String) throws(PlanError) -> Date {
+    private static func timestamp(_ value: JSONValue?, _ field: String) throws(PlanError) -> (Date, Int64) {
         let text = try string(value, field)
-        guard let date = parseTimestamp(text) else { throw .badField(field) }
-        return date
+        guard let nanos = parseTimestampNanos(text) else { throw .badField(field) }
+        return (dateFromNanos(nanos), nanos)
     }
 
     private static func isPlanID(_ text: String) -> Bool {
         let bytes = Array(text.utf8)
         guard bytes.count == 12 else { return false }
-        return bytes.allSatisfy { isLowerHex($0) || ($0 >= 0x30 && $0 <= 0x39) }
+        return bytes.allSatisfy(isLowerHex)
     }
 
+    /// Go's nodeIDRE, ^n[A-Za-z0-9]{3,}CNTRL$, as a byte check.
     private static func isDeviceID(_ text: String) -> Bool {
+        let suffix = Array("CNTRL".utf8)
         let bytes = Array(text.utf8)
-        guard bytes.count >= 2, bytes[0] == 0x6E else { return false }
-        for byte in bytes.dropFirst() {
-            let letter = (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
-            let digit = byte >= 0x30 && byte <= 0x39
-            guard letter || digit else { return false }
+        guard bytes.count >= 1 + 3 + suffix.count, bytes[0] == 0x6E else { return false }
+        guard Array(bytes.suffix(suffix.count)) == suffix else { return false }
+        for byte in bytes[1..<(bytes.count - suffix.count)] where !isAlnum(byte) {
+            return false
         }
         return true
+    }
+
+    private static func isAlnum(_ byte: UInt8) -> Bool {
+        (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39)
+    }
+
+    private static func isTier(_ text: String) -> Bool {
+        text == "reversible" || text == "escalation" || text == "irreversible"
     }
 
     private static func isTag(_ text: String) -> Bool {
@@ -363,7 +382,10 @@ public enum PlanParser {
         return String(decoding: out, as: UTF8.self)
     }
 
-    private static func parseTimestamp(_ text: String) -> Date? {
+    /// parseTimestampNanos reads an RFC 3339 timestamp into exact integer
+    /// nanoseconds since the epoch: the offset is applied, and digits past the
+    /// ninth fraction are consumed but do not count, as Go's time.Parse does.
+    private static func parseTimestampNanos(_ text: String) -> Int64? {
         let b = Array(text.utf8)
         guard b.count >= 20 else { return nil }
         func digits(_ start: Int, _ count: Int) -> Int? {
@@ -385,18 +407,22 @@ public enum PlanParser {
         guard month >= 1, month <= 12, day >= 1, day <= daysInMonth(year: year, month: month),
               hour <= 23, minute <= 59, second <= 59 else { return nil }
         var index = 19
-        var fraction = 0.0
+        var fraction: Int64 = 0
         if index < b.count, b[index] == 0x2E {
             index += 1
-            var scale = 0.1
-            var sawDigit = false
+            var kept = 0
             while index < b.count, b[index] >= 0x30, b[index] <= 0x39 {
-                fraction += Double(b[index] - 0x30) * scale
-                scale /= 10
+                if kept < 9 {
+                    fraction = fraction * 10 + Int64(b[index] - 0x30)
+                    kept += 1
+                }
                 index += 1
-                sawDigit = true
             }
-            guard sawDigit else { return nil }
+            guard kept > 0 else { return nil }
+            while kept < 9 {
+                fraction *= 10
+                kept += 1
+            }
         }
         var offset = 0
         if index < b.count, b[index] == 0x5A {
@@ -412,9 +438,15 @@ public enum PlanParser {
             return nil
         }
         guard index == b.count else { return nil }
-        let dayNumber = daysFromCivil(year: year, month: month, day: day)
-        let seconds = Double(dayNumber * 86400 + hour * 3600 + minute * 60 + second - offset) + fraction
-        return Date(timeIntervalSince1970: seconds)
+        let dayNumber = Int64(daysFromCivil(year: year, month: month, day: day))
+        let seconds = dayNumber * 86_400 + Int64(hour * 3600 + minute * 60 + second - offset)
+        return seconds * 1_000_000_000 + fraction
+    }
+
+    private static func dateFromNanos(_ nanos: Int64) -> Date {
+        let seconds = nanos / 1_000_000_000
+        let remainder = nanos % 1_000_000_000
+        return Date(timeIntervalSince1970: Double(seconds) + Double(remainder) / 1_000_000_000)
     }
 
     private static func daysInMonth(year: Int, month: Int) -> Int {

@@ -174,18 +174,24 @@ public struct ApprovalSession: Sendable {
         }
 
         let change = Display.tagChange(before: facts.currentTags, after: plan.step.tags)
-        let reason = Display.reason(
+        // Task 9 makes reason optional: a plan that changes no tag has nothing to
+        // show, so it is refused rather than approved with an empty line.
+        guard let reason = Display.reason(
             deviceName: facts.deviceName,
             deviceID: facts.deviceID,
             added: change.added,
             removed: change.removed
-        )
+        ) else {
+            helper.limits.end(approved: true, now: now)
+            try? await state.save(helper)
+            return Self.refusedResult(.unsupportedTool)
+        }
 
         let keyClass: KeyClass
         do {
             keyClass = try await auth.approve(reason: reason, requirement: requirement)
         } catch {
-            helper.record(LedgerEntry(
+            try? helper.record(LedgerEntry(
                 planID: plan.id,
                 sealedSHA256Hex: Self.hex(plan.sealedSHA256),
                 at: now,
@@ -309,7 +315,7 @@ public struct ApprovalSession: Sendable {
         helper: inout HelperState
     ) -> ApprovalResult {
         if let outcomeText {
-            helper.record(LedgerEntry(
+            try? helper.record(LedgerEntry(
                 planID: plan.id,
                 sealedSHA256Hex: hex(plan.sealedSHA256),
                 at: now,

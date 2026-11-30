@@ -23,48 +23,67 @@ private func stepValue(
     device: String = "nAAAA11CNTRL",
     tags: [String] = ["tag:a", "tag:b"],
     preImage: [String] = ["tag:a"],
-    projectionTags: [String]? = nil
+    projectionTags: [String]? = nil,
+    tier: String = "escalation",
+    preconditionKind: String = "projection",
+    extraArgs: [(key: String, value: JSONValue)] = [],
+    extraStep: [(key: String, value: JSONValue)] = [],
+    extraPrecondition: [(key: String, value: JSONValue)] = []
 ) -> JSONValue {
     let projected = projectionTags ?? preImage
-    return JSONValue.object([
+    var args: [(key: String, value: JSONValue)] = [
+        ("device", .string(device)),
+        ("tags", .array(tags.map { .string($0) })),
+    ]
+    args.append(contentsOf: extraArgs)
+    var precondition: [(key: String, value: JSONValue)] = [
+        ("kind", .string(preconditionKind)),
+        ("value", .string(PlanParser.projection(projected))),
+    ]
+    precondition.append(contentsOf: extraPrecondition)
+    var step: [(key: String, value: JSONValue)] = [
         ("tool", .string(tool)),
         ("effects", .array([.string("access_grant")])),
-        ("tier", .string("escalation")),
+        ("tier", .string(tier)),
         ("credential", .string("write")),
         ("scopes", .array([.string("devices:core")])),
-        ("args", .object([
-            ("device", .string(device)),
-            ("tags", .array(tags.map { .string($0) })),
-        ])),
-        ("precondition", .object([
-            ("kind", .string("projection")),
-            ("value", .string(PlanParser.projection(projected))),
-        ])),
+        ("args", .object(args)),
+        ("precondition", .object(precondition)),
         ("pre_image", .array(preImage.map { .string($0) })),
         ("undo", .string("restore_pre_image")),
         ("summary", .string("Set tags")),
         ("operations", .array([.string("POST /api/v2/device/" + device + "/tags")])),
-    ])
+    ]
+    step.append(contentsOf: extraStep)
+    return .object(step)
 }
 
 private func planMembers(
     steps: [JSONValue],
-    extra: [(key: String, value: JSONValue)] = []
+    extra: [(key: String, value: JSONValue)] = [],
+    version: String = "2",
+    id: String = "0123456789ab",
+    effectiveTier: String = "escalation",
+    created: String = "2026-11-29T00:00:00Z",
+    expires: String = "2026-11-30T00:00:00Z",
+    extraRequester: [(key: String, value: JSONValue)] = []
 ) -> [(key: String, value: JSONValue)] {
+    var requester: [(key: String, value: JSONValue)] = [
+        ("kind", .string("cli")),
+        ("client", .string("tailkeeper")),
+        ("session", .string("session-1")),
+        ("verified", .bool(false)),
+    ]
+    requester.append(contentsOf: extraRequester)
     var members: [(key: String, value: JSONValue)] = [
-        ("version", .number("2")),
-        ("id", .string("0123456789ab")),
+        ("version", .number(version)),
+        ("id", .string(id)),
         ("context", .string("prod")),
         ("tailnet_id", .string("T1234CNTRL")),
-        ("requester", .object([
-            ("kind", .string("cli")),
-            ("client", .string("tailkeeper")),
-            ("session", .string("session-1")),
-            ("verified", .bool(false)),
-        ])),
-        ("created", .string("2026-11-29T00:00:00Z")),
-        ("expires", .string("2026-11-30T00:00:00Z")),
-        ("effective_tier", .string("escalation")),
+        ("requester", .object(requester)),
+        ("created", .string(created)),
+        ("expires", .string(expires)),
+        ("effective_tier", .string(effectiveTier)),
         ("flags", .array([])),
         ("requires_signature", .bool(false)),
         ("steps", .array(steps)),
@@ -100,11 +119,12 @@ private func sealed(_ members: [(key: String, value: JSONValue)], digest: String
 private func assertPlanError(
     _ input: [UInt8],
     _ expected: PlanError,
+    _ message: String? = nil,
     file: StaticString = #filePath,
     line: UInt = #line
 ) {
-    XCTAssertThrowsError(try PlanParser.parse(input), file: file, line: line) { error in
-        XCTAssertEqual(error as? PlanError, expected, file: file, line: line)
+    XCTAssertThrowsError(try PlanParser.parse(input), message ?? "", file: file, line: line) { error in
+        XCTAssertEqual(error as? PlanError, expected, message ?? "", file: file, line: line)
     }
 }
 
@@ -182,6 +202,105 @@ final class PlanTests: XCTestCase {
         XCTAssertEqual(plan.sealedSHA256, Array(SHA256.hash(data: Data(input))))
         let body = StrictJSON.canonical(.object(planMembers(steps: [stepValue()])))
         XCTAssertNotEqual(plan.sealedSHA256, Array(SHA256.hash(data: Data(body))))
+    }
+
+    func testRefusesVersionOtherThan2() {
+        assertPlanError(sealed(planMembers(steps: [stepValue()], version: "3")), .unsupportedVersion(3))
+        assertPlanError(sealed(planMembers(steps: [stepValue()], version: "1")), .unsupportedVersion(1))
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue(device: "nAAAA11")])),
+            .badField("device"),
+            "a device ID without the CNTRL suffix is not Go's node ID"
+        )
+    }
+
+    func testRefusesPreconditionKindOtherThanProjection() {
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue(preconditionKind: "etag")])),
+            .badField("precondition")
+        )
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue(device: "nAAAA11")])),
+            .badField("device")
+        )
+    }
+
+    func testRefusesBadPlanID() {
+        for bad in ["0123456789AB", "0123456789a", "0123456789abc", "", "0123456789ag", "1123456789a-"] {
+            assertPlanError(sealed(planMembers(steps: [stepValue()], id: bad)), .badField("id"))
+        }
+        assertPlanError(sealed(planMembers(steps: [stepValue(device: "nAAAA11")])), .badField("device"))
+    }
+
+    func testRefusesUnknownEffectiveTier() {
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue()], effectiveTier: "elevated")),
+            .badField("effective_tier")
+        )
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue(tier: "elevated")])),
+            .badField("tier")
+        )
+        assertPlanError(sealed(planMembers(steps: [stepValue(device: "nAAAA11")])), .badField("device"))
+    }
+
+    func testRefusesNestedUnknownKeys() {
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue()], extraRequester: [("surprise", .bool(true))])),
+            .unknownKey("surprise")
+        )
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue(extraStep: [("surprise", .bool(true))])])),
+            .unknownKey("surprise")
+        )
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue(extraPrecondition: [("surprise", .bool(true))])])),
+            .unknownKey("surprise")
+        )
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue(extraArgs: [("surprise", .bool(true))])])),
+            .unknownKey("surprise")
+        )
+        assertPlanError(sealed(planMembers(steps: [stepValue(device: "nAAAA11")])), .badField("device"))
+    }
+
+    func testParsesFractionalSecondsAndOffsets() throws {
+        let plan = try PlanParser.parse(sealed(planMembers(
+            steps: [stepValue()],
+            created: "2026-11-30T10:00:00.123456789+04:00",
+            expires: "2026-11-30T10:00:01.5+04:00"
+        )))
+        XCTAssertEqual(plan.createdNanos, 1_796_018_400_123_456_789)
+        XCTAssertEqual(plan.expiresNanos, 1_796_018_401_500_000_000)
+        XCTAssertEqual(plan.created.timeIntervalSince1970, 1_796_018_400.123456789, accuracy: 0.000_001)
+        XCTAssertEqual(plan.expires.timeIntervalSince1970, 1_796_018_401.5, accuracy: 0.000_001)
+
+        let utc = try PlanParser.parse(sealed(planMembers(
+            steps: [stepValue()],
+            created: "2026-11-30T06:00:00.123456789Z",
+            expires: "2026-11-30T06:00:01.5Z"
+        )))
+        XCTAssertEqual(utc.createdNanos, plan.createdNanos)
+        XCTAssertEqual(utc.expiresNanos, plan.expiresNanos)
+    }
+
+    func testNodeIDMatchesGoPattern() {
+        for good in ["nAAAACNTRL", "n123CNTRL", "nAAAA11CNTRL", "nAbC123CNTRL"] {
+            XCTAssertNoThrow(
+                try PlanParser.parse(sealed(planMembers(steps: [stepValue(device: good)]))),
+                good
+            )
+        }
+        for bad in [
+            "nAACNTRL", "nAAAA11", "nAAAA11CNTRLx", "AAAA11CNTRL", "nAAAA-11CNTRL",
+            "nAAAA11cntrl", "nAAAA11CNTRL\n", "n CNTRL", "nAAACNTRL/../x",
+        ] {
+            assertPlanError(
+                sealed(planMembers(steps: [stepValue(device: bad)])),
+                .badField("device"),
+                bad
+            )
+        }
     }
 
     func testProjectionMatchesGoFormat() {
