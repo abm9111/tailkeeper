@@ -173,19 +173,22 @@ public actor ApprovalSession {
             return Self.failedResult(Self.status(of: error))
         }
 
-        let requirement: Requirement
+        let decision: Decision
         do {
-            requirement = try Policy.requirement(
+            decision = try Policy.decide(
                 plan: plan,
                 facts: facts,
                 explainerModelled: explainerModelled,
                 touchIDAvailable: auth.touchIDAvailable,
+                minAssurance: .session,
+                passwordAsPresence: false,
                 now: now
             )
         } catch {
             try? await state.save(helper)
             return Self.refusedResult(error)
         }
+        let requirement = decision.requirement
 
         let change = Display.tagChange(before: facts.currentTags, after: plan.step.tags)
         guard let reason = Display.reason(

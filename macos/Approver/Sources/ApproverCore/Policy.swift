@@ -22,6 +22,26 @@ public enum Requirement: Equatable, Sendable {
     case passcodeOnly
 }
 
+/// The minimum assurance the plan's tier requires (SEC-001, ruling S2). Go
+/// computes it with gate.MinAssurance and sends it in the approve body.
+public enum Assurance: String, Sendable, Codable {
+    case presence
+    case session
+}
+
+/// What the helper will ask for, and what an approval will mean (S2): the
+/// passwordAsPresence flag is true only when the owner's opt-in let a Mac
+/// password satisfy a presence tier on this Mac.
+public struct Decision: Equatable, Sendable {
+    public let requirement: Requirement
+    public let passwordAsPresence: Bool
+
+    public init(requirement: Requirement, passwordAsPresence: Bool) {
+        self.requirement = requirement
+        self.passwordAsPresence = passwordAsPresence
+    }
+}
+
 /// What the helper fetched about the device, never what the plan says about it.
 public struct Facts: Equatable, Sendable {
     public let currentTags: [String]
@@ -53,26 +73,30 @@ public enum Refusal: Error, Equatable {
     case notConfigured
     case wrongKeyClass
     case stateUnsaved
+    case presenceUnavailable
 }
 
 /// The decision and its outright refusals.
 public enum Policy {
     public static let maxLifetimeNanos: Int64 = 24 * 3600 * 1_000_000_000
 
-    /// requirement applies ruling R8 in the order the refusal list gives: a
+    /// decide applies ruling S2 and R8 in the order the refusal list gives: a
     /// lifetime over a day, an expired plan and a precondition that no longer
-    /// matches are refused before Touch ID is considered; then no Touch ID means
-    /// passcode only; then an added tag, a user-owned device, an unmodelled
-    /// change or a plan whose stricter tier is escalation or irreversible needs
-    /// the biometric key; only a narrowing of a modelled reversible plan on a
-    /// tagged device accepts either.
-    public static func requirement(
+    /// matches are refused before biometry is considered. With usable biometry
+    /// a presence tier forces the biometric key and the opt-in is ignored; the
+    /// session tier keeps S1's rules. Without usable biometry a presence tier
+    /// refuses unless the owner's opt-in lets the Mac password count, in which
+    /// case the decision carries passwordAsPresence = true; the session tier is
+    /// passcode only and never flagged.
+    public static func decide(
         plan: SealedPlan,
         facts: Facts,
         explainerModelled: Bool,
         touchIDAvailable: Bool,
+        minAssurance: Assurance,
+        passwordAsPresence: Bool,
         now: Date
-    ) throws(Refusal) -> Requirement {
+    ) throws(Refusal) -> Decision {
         // Checked: both timestamps parse within Int64 nanoseconds, but their
         // difference need not; an overflow is a lifetime too long, not a trap.
         let (lifetime, overflow) = plan.expiresNanos.subtractingReportingOverflow(plan.createdNanos)
@@ -81,13 +105,30 @@ public enum Policy {
         guard PlanParser.projection(facts.currentTags) == plan.step.precondition else {
             throw .preconditionDrift
         }
-        guard touchIDAvailable else { return .passcodeOnly }
+        guard touchIDAvailable else {
+            guard minAssurance == .session else {
+                guard passwordAsPresence else { throw .presenceUnavailable }
+                return Decision(requirement: .passcodeOnly, passwordAsPresence: true)
+            }
+            return Decision(requirement: .passcodeOnly, passwordAsPresence: false)
+        }
+        guard minAssurance == .session else {
+            return Decision(requirement: .biometricOnly, passwordAsPresence: false)
+        }
         let added = Set(plan.step.tags).subtracting(Set(facts.currentTags))
-        if !added.isEmpty { return .biometricOnly }
-        if facts.userOwned { return .biometricOnly }
-        if !explainerModelled { return .biometricOnly }
-        if stricterTier(plan) >= tierRank("escalation") { return .biometricOnly }
-        return .either
+        if !added.isEmpty {
+            return Decision(requirement: .biometricOnly, passwordAsPresence: false)
+        }
+        if facts.userOwned {
+            return Decision(requirement: .biometricOnly, passwordAsPresence: false)
+        }
+        if !explainerModelled {
+            return Decision(requirement: .biometricOnly, passwordAsPresence: false)
+        }
+        if stricterTier(plan) >= tierRank("escalation") {
+            return Decision(requirement: .biometricOnly, passwordAsPresence: false)
+        }
+        return Decision(requirement: .either, passwordAsPresence: false)
     }
 
     /// The plan's tier and the step's tier, whichever is stricter. The parser
