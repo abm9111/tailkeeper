@@ -34,6 +34,9 @@ public enum WireError: Error, Equatable {
     case trailing
     case unknownKind(String)
     case json(JSONError)
+    /// The frame is well formed and its body is not: one of the typed-body
+    /// decoders in Messages.swift refused it (S6).
+    case message(MessageError)
 }
 
 /// The frame codec both sides speak (R11).

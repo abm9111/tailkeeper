@@ -12,15 +12,55 @@ private let corpusRoot = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("../internal/approver/testdata/conformance")
     .standardizedFileURL
 
-/// The manifest format this test reads; the Go generator writes version 2.
-private let manifestVersion = 2
+/// The manifest format this test reads; the Go generator writes version 3,
+/// whose second edition adds the typed bodies and the signed messages.
+private let manifestVersion = 3
 
 /// The corpus is only a conformance corpus if it is this large.
-private let minimumEntries = 40
+private let minimumEntries = 80
 
 /// Every file the manifest must list, by name: a case that quietly disappears
 /// would otherwise let both sides agree on less.
 private let requiredCaseNames: [String] = [
+    "bodies/approve-empty-sealed.bin",
+    "bodies/approve-missing-member.bin",
+    "bodies/approve-non-canonical-base64.bin",
+    "bodies/approve-unknown-assurance.bin",
+    "bodies/approve-unknown-member.bin",
+    "bodies/approve-valid.bin",
+    "bodies/approve-wrong-kind.bin",
+    "bodies/approve-zero-epoch.bin",
+    "bodies/hello-case-variant.bin",
+    "bodies/hello-negative-epoch.bin",
+    "bodies/hello-not-object.bin",
+    "bodies/hello-unknown-member.bin",
+    "bodies/hello-valid.bin",
+    "bodies/hello-wrong-kind.bin",
+    "bodies/hello-zero-epoch.bin",
+    "bodies/public-keys-duplicate-point.bin",
+    "bodies/public-keys-empty.bin",
+    "bodies/public-keys-non-canonical-base64.bin",
+    "bodies/public-keys-not-a-point.bin",
+    "bodies/public-keys-not-array.bin",
+    "bodies/public-keys-short-point.bin",
+    "bodies/public-keys-unknown-class.bin",
+    "bodies/public-keys-unknown-member.bin",
+    "bodies/public-keys-valid.bin",
+    "bodies/public-keys-wrong-kind.bin",
+    "bodies/public-keys-wrong-prefix.bin",
+    "bodies/result-missing-member.bin",
+    "bodies/result-negative-retry.bin",
+    "bodies/result-negative-status.bin",
+    "bodies/result-non-canonical-base64.bin",
+    "bodies/result-refused-without-refusal.bin",
+    "bodies/result-refusal-on-applied.bin",
+    "bodies/result-unknown-key-class.bin",
+    "bodies/result-unknown-member.bin",
+    "bodies/result-unknown-outcome.bin",
+    "bodies/result-unknown-refusal.bin",
+    "bodies/result-valid-refused.bin",
+    "bodies/result-valid.bin",
+    "bodies/result-wrong-kind.bin",
     "frames/approve.bin",
     "frames/audit-query.bin",
     "frames/audit-reply.bin",
@@ -46,6 +86,8 @@ private let requiredCaseNames: [String] = [
     "frames/unknown-kind.bin",
     "frames/unknown-member.bin",
     "frames/whitespace.bin",
+    "messages/flagged.txt",
+    "messages/plain.txt",
     "plans/tampered-approval.json",
     "plans/tampered-bad-field.json",
     "plans/tampered-digest.json",
@@ -216,6 +258,64 @@ private func wireReason(_ error: WireError) -> String {
         return "unknown_kind"
     case .json(let json):
         return jsonReason(json)
+    case .message(let message):
+        return messageReason(message)
+    }
+}
+
+/// messageReason maps a typed-body refusal onto the manifest's vocabulary: a
+/// frame read by the wrong decoder, bytes that are not the canonical encoding
+/// of the body they claim, and a decoded body whose value breaks a closed set
+/// or a range.
+private func messageReason(_ error: MessageError) -> String {
+    switch error {
+    case .wrongKind(_, _):
+        return "wrong_kind"
+    case .notCanonical:
+        return "not_canonical"
+    case .badField(_):
+        return "bad_field"
+    }
+}
+
+/// expectedBodyKind names the decoder a bodies/ file is for, from the first
+/// token of its file name.
+private func expectedBodyKind(_ file: String) -> Kind? {
+    let name = file.hasPrefix("bodies/") ? String(file.dropFirst("bodies/".count)) : file
+    if name.hasPrefix("hello-") {
+        return .hello
+    }
+    if name.hasPrefix("approve-") {
+        return .approve
+    }
+    if name.hasPrefix("result-") {
+        return .result
+    }
+    if name.hasPrefix("public-keys-") {
+        return .publicKeys
+    }
+    return nil
+}
+
+/// bodyCase decodes one body file with the decoder its name selects and reports
+/// the manifest reason its refusal carries.
+private func bodyCase(_ kind: Kind, _ frame: Frame) -> (accept: Bool, reason: String) {
+    do {
+        switch kind {
+        case .hello:
+            _ = try Messages.decodeHello(frame)
+        case .approve:
+            _ = try Messages.decodeApprove(frame)
+        case .result:
+            _ = try Messages.decodeResult(frame)
+        case .publicKeys:
+            _ = try Messages.decodePublicKeys(frame)
+        default:
+            return (false, "wrong_kind")
+        }
+        return (true, "")
+    } catch {
+        return (false, wireReason(error))
     }
 }
 
@@ -245,7 +345,7 @@ final class ConformanceTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "\(entry.file) is listed but absent")
             XCTAssertTrue(listed.insert(entry.file).inserted, "\(entry.file) is listed twice")
         }
-        for directory in ["plans", "frames"] {
+        for directory in ["plans", "frames", "bodies", "messages"] {
             let url = corpusRoot.appendingPathComponent(directory)
             let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
             for name in names {
@@ -286,6 +386,24 @@ final class ConformanceTests: XCTestCase {
                 }
                 XCTAssertEqual(entry.digest, "", "\(entry.file) is a frame but carries a digest")
                 XCTAssertEqual(entry.projection, "", "\(entry.file) is a frame but carries a projection")
+            } else if entry.file.hasPrefix("bodies/") {
+                let frame = try Wire.decode(bytes)
+                guard let kind = expectedBodyKind(entry.file) else {
+                    XCTFail("\(entry.file) names no body kind")
+                    continue
+                }
+                let outcome = bodyCase(kind, frame)
+                XCTAssertEqual(outcome.accept, entry.accept, "\(entry.file) acceptance")
+                if !entry.accept {
+                    XCTAssertEqual(outcome.reason, entry.reason, "\(entry.file) refusal reason")
+                }
+                XCTAssertEqual(entry.digest, "", "\(entry.file) is a body but carries a digest")
+                XCTAssertEqual(entry.projection, "", "\(entry.file) is a body but carries a projection")
+            } else if entry.file.hasPrefix("messages/") {
+                XCTAssertTrue(entry.accept, "\(entry.file) is a signed message and is accepted")
+                XCTAssertEqual(entry.reason, "", "\(entry.file) is a signed message and carries no reason")
+                XCTAssertEqual(entry.digest, "", "\(entry.file) is a message but carries a digest")
+                XCTAssertEqual(entry.projection, "", "\(entry.file) is a message but carries a projection")
             } else {
                 XCTFail("\(entry.file) is in no corpus directory")
             }
@@ -322,11 +440,60 @@ final class ConformanceTests: XCTestCase {
                     continue
                 }
                 XCTAssertEqual(wireReason(error), entry.reason, "\(entry.file) refusal reason")
+            } else if entry.file.hasPrefix("bodies/") {
+                // testBodies maps every body refusal; the plan and frame arms
+                // above stay exactly as they were.
+            } else if entry.file.hasPrefix("messages/") {
+                XCTFail("\(entry.file) is a signed message and is accepted")
             } else {
                 XCTFail("\(entry.file) is in no corpus directory")
             }
             checked += 1
         }
         XCTAssertGreaterThan(checked, 0, "the corpus holds no refused file")
+    }
+
+    // Every typed body is decoded by both languages: accepted when the manifest
+    // accepts it, refused for the manifest's reason when it does not.
+    func testBodies() throws {
+        var checked = 0
+        for entry in try manifestEntries() where entry.file.hasPrefix("bodies/") {
+            let frame = try Wire.decode(try corpusBytes(entry.file))
+            guard let kind = expectedBodyKind(entry.file) else {
+                XCTFail("\(entry.file) names no body kind")
+                continue
+            }
+            let outcome = bodyCase(kind, frame)
+            XCTAssertEqual(outcome.accept, entry.accept, "\(entry.file) acceptance")
+            if !entry.accept {
+                XCTAssertEqual(outcome.reason, entry.reason, "\(entry.file) refusal reason")
+            }
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 0, "the corpus holds no typed body")
+    }
+
+    // Swift produces the signed-message bytes Go writes, flag off and on, for
+    // the one plan the messages cover (plans/valid-widening.json).
+    func testSignedMessages() throws {
+        let plan = try PlanParser.parse(try corpusBytes("plans/valid-widening.json"))
+        let plain = SignedMessage.bytes(
+            id: plan.id,
+            sealedSHA256: plan.sealedSHA256,
+            passwordAsPresence: false
+        )
+        let flagged = SignedMessage.bytes(
+            id: plan.id,
+            sealedSHA256: plan.sealedSHA256,
+            passwordAsPresence: true
+        )
+        XCTAssertEqual(try corpusBytes("messages/plain.txt"), plain, "the plain message differs from Go's")
+        XCTAssertEqual(try corpusBytes("messages/flagged.txt"), flagged, "the flagged message differs from Go's")
+        XCTAssertEqual(Array(flagged.prefix(plain.count)), plain, "the flag changes the plain message")
+        XCTAssertEqual(
+            String(decoding: flagged.dropFirst(plain.count), as: UTF8.self),
+            "\npassword-as-presence",
+            "the flag adds no line or the wrong one"
+        )
     }
 }
