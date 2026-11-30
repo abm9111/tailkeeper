@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -602,6 +603,11 @@ func TestConformanceCorpus(t *testing.T) {
 		}
 		switch {
 		case strings.HasPrefix(entry.File, "plans/"):
+			if runtime.GOOS == "windows" {
+				// The plan store reads private files, which Windows does not
+				// support; the plan checks run on macOS and Linux.
+				continue
+			}
 			p, err := loadSealedPlan(t, data)
 			if entry.Accept {
 				if err != nil {
@@ -668,6 +674,9 @@ func TestCorpusIsDeterministic(t *testing.T) {
 // every character the canonical writer must survive: the escaping rules are only
 // tested by bytes that need them.
 func TestCorpusHoldsTheHostileCharacters(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the plan store's private files are unsupported on Windows")
+	}
 	p, err := loadSealedPlan(t, readCorpusFile(t, hostileCaseName))
 	if err != nil {
 		t.Fatalf("%s is refused by Go: %v", hostileCaseName, err)
