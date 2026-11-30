@@ -793,7 +793,7 @@ final class SessionTests: XCTestCase {
         let transport = SessionTransport(happyResponses())
         let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
         let signer = SessionSigner(signature: [0x30])
-        let stateStore = SessionStateStore(failSaveAt: 2)
+        let stateStore = SessionStateStore(failSaveAt: 3)
         let session = makeSession(
             transport: transport,
             authenticator: authenticator,
@@ -813,7 +813,7 @@ final class SessionTests: XCTestCase {
         let transport = SessionTransport(happyResponses())
         let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
         let signer = SessionSigner(signature: [0x30])
-        let stateStore = SessionStateStore(failSaveAt: 3)
+        let stateStore = SessionStateStore(failSaveAt: 4)
         let session = makeSession(
             transport: transport,
             authenticator: authenticator,
@@ -1025,7 +1025,7 @@ final class SessionTests: XCTestCase {
         let transport = SessionTransport(firstResponses + happyResponses())
         let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
         let signer = SessionSigner(signature: [0x30])
-        let stateStore = SessionStateStore(failSaveAt: 2)
+        let stateStore = SessionStateStore(failSaveAt: 3)
         let first = makeSession(
             transport: transport,
             authenticator: authenticator,
@@ -1368,5 +1368,230 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(messages, [expected])
         let ledger = await stateStore.snapshot().ledger
         XCTAssertEqual(ledger.map(\.passwordAsPresence), [false])
+    }
+
+    // Review 1, I-1 / PROBE1: the owner presses "Turn off changes" while the
+    // popup is open. The run must stop before the write token, and the kill
+    // switch must still be on afterwards.
+    func testKillSwitchDuringPromptStopsTheWrite() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let gate = PromptGate()
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: gate)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        async let running = session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        await gate.waitUntilPrompted()
+        _ = try await stateStore.update { fresh in
+            fresh.killSwitch = true
+        }
+        await gate.release()
+        let result = await running
+
+        XCTAssertEqual(result.outcome, .refused(.killSwitchOn))
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.killSwitch, "the approval released the owner's kill switch")
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "the kill switch is checked before the write token")
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 1)
+    }
+
+    // Review 1, I-1 / PROBE2: the owner turns the opt-in off while the popup is
+    // open. The approval must not put it back.
+    func testOptInOffDuringPromptStaysOff() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let gate = PromptGate()
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode, gate: gate)
+        let signer = SessionSigner(signature: [0x30])
+        var initial = HelperState()
+        initial.passwordAsPresence = true
+        let stateStore = SessionStateStore(initial)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        async let running = session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+        await gate.waitUntilPrompted()
+        _ = try await stateStore.update { fresh in
+            fresh.passwordAsPresence = false
+        }
+        await gate.release()
+        let result = await running
+
+        XCTAssertEqual(result.outcome, .applied)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertFalse(snapshot.passwordAsPresence, "the approval wrote back the old opt-in")
+    }
+
+    // Review 1, I-1 / PROBE3: a settings save while the popup is open must not
+    // drop the ledger entry the approval writes, and the approval must not drop
+    // the settings change.
+    func testSettingsWriteDuringPromptKeepsBothChanges() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let gate = PromptGate()
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: gate)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        async let running = session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        await gate.waitUntilPrompted()
+        _ = try await stateStore.update { fresh in
+            try? fresh.record(LedgerEntry(
+                planID: "fedcba987654",
+                sealedSHA256Hex: String(repeating: "cd", count: 32),
+                at: sessionNow,
+                keyClass: .biometric,
+                outcome: "applied"
+            ))
+            fresh.passwordAsPresence = true
+        }
+        await gate.release()
+        let result = await running
+
+        XCTAssertEqual(result.outcome, .applied)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.passwordAsPresence, "the approval overwrote the settings change")
+        XCTAssertEqual(snapshot.highestEpoch, 1, "the approval overwrote the recorded epoch")
+        XCTAssertTrue(
+            snapshot.ledger.contains { $0.planID == "fedcba987654" },
+            "the approval overwrote a ledger entry written while the popup was open"
+        )
+        XCTAssertTrue(snapshot.ledger.contains { $0.planID == testPlanID && $0.outcome == "applied" })
+    }
+
+    // Review 1, I-7 / plant E6: the in-flight entry is what survives a crash
+    // after the POST, so it must carry the weaker-approval flag.
+    func testInFlightEntryCarriesTheFlag() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        var initial = HelperState()
+        initial.passwordAsPresence = true
+        let stateStore = SessionStateStore(initial)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+        XCTAssertEqual(result.outcome, .applied)
+
+        let snapshots = await stateStore.savedSnapshots()
+        let inFlight = snapshots.flatMap(\.ledger).filter { $0.outcome == "in_flight" }
+        XCTAssertFalse(inFlight.isEmpty, "no snapshot carried the in-flight entry")
+        for entry in inFlight {
+            XCTAssertTrue(entry.passwordAsPresence, "the in-flight entry lost the password-as-presence flag")
+        }
+    }
+
+    // Review 1, I-7 / plant E7: a denied prompt on the opt-in path is a weaker
+    // attempt too, and the ledger must say so.
+    func testDeniedEntryCarriesTheFlag() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, denies: true)
+        let signer = SessionSigner(signature: [0x30])
+        var initial = HelperState()
+        initial.passwordAsPresence = true
+        let stateStore = SessionStateStore(initial)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+        XCTAssertEqual(result.outcome, .denied)
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.outcome), ["denied"])
+        XCTAssertEqual(ledger.map(\.passwordAsPresence), [true], "the denied entry lost the flag")
+    }
+
+    // Review 1, I-7 / plant E5: a biometric answer to a passcode-only
+    // requirement is not the approval that was asked for.
+    func testBiometricAnswerToPasscodeOnlyIsWrongKeyClass() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .biometric)
+        let signer = SessionSigner(signature: [0x30])
+        var initial = HelperState()
+        initial.passwordAsPresence = true
+        let stateStore = SessionStateStore(initial)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .refused(.wrongKeyClass))
+        XCTAssertEqual(result.keyClass, .biometric)
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty, "a wrong key class signs nothing")
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty)
     }
 }

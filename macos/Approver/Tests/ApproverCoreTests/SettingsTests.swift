@@ -27,6 +27,29 @@ private actor FakeOwner: OwnerAuthenticator {
     }
 }
 
+/// RacingOwner writes a ledger entry while the owner's sheet is up: the moment
+/// a settings change must not overwrite.
+private actor RacingOwner: OwnerAuthenticator {
+    private let state: FakeSettingsState
+
+    init(state: FakeSettingsState) {
+        self.state = state
+    }
+
+    func authenticateOwner(reason: String) async throws {
+        _ = try await state.update { fresh in
+            try? fresh.record(LedgerEntry(
+                planID: "fedcba987654",
+                sealedSHA256Hex: String(repeating: "cd", count: 32),
+                at: Date(timeIntervalSince1970: 2_000),
+                keyClass: .biometric,
+                outcome: "applied"
+            ))
+            fresh.highestEpoch = 1
+        }
+    }
+}
+
 private actor FakeSettingsState: StateStore {
     private var stored: HelperState
     private let loadFailure: Error?
@@ -180,6 +203,48 @@ final class SettingsTests: XCTestCase {
         } catch {
             XCTAssertEqual(error, .stateUnsaved)
         }
+    }
+
+    // Review 1, I-4 / plant T5: turning changes back on is a weakening, so a
+    // failed or cancelled sheet must not release the kill switch.
+    func testReenablingChangesRefusedWithoutAuthentication() async throws {
+        var initial = HelperState()
+        initial.killSwitch = true
+        let owner = FakeOwner(failure: SettingsTestError.authenticationFailed)
+        let state = FakeSettingsState(initial)
+        let settings = SettingsSession(owner: owner, state: state)
+
+        do {
+            try await settings.setChangesEnabled(true)
+            XCTFail("a failed authentication must not turn changes back on")
+        } catch {
+            XCTAssertEqual(error, .notAuthenticated)
+        }
+
+        let saved = await state.snapshot()
+        XCTAssertTrue(saved.killSwitch, "the kill switch is still on")
+        let saves = await state.saveCount()
+        XCTAssertEqual(saves, 0, "a refused authentication saves nothing")
+    }
+
+    // Review 1, I-1 / PROBE3: the settings sheet takes seconds, and an approval
+    // can write its ledger in that time. The settings save must be an update
+    // that keeps the concurrent entry, not a stale copy loaded before the sheet.
+    func testOptInChangeDuringAuthenticationKeepsConcurrentLedger() async throws {
+        let state = FakeSettingsState()
+        let owner = RacingOwner(state: state)
+        let settings = SettingsSession(owner: owner, state: state)
+
+        try await settings.setPasswordAsPresence(true)
+
+        let saved = await state.snapshot()
+        XCTAssertTrue(saved.passwordAsPresence)
+        XCTAssertEqual(
+            saved.ledger.map(\.planID),
+            ["fedcba987654"],
+            "the settings save wrote back a copy loaded before the sheet"
+        )
+        XCTAssertEqual(saved.highestEpoch, 1, "the settings save rolled the epoch back")
     }
 
     // A weaker helper must always authenticate, even when the read says the

@@ -154,8 +154,11 @@ public enum Messages {
         )
     }
 
-    /// result builds the result frame from an approval result.
-    public static func result(_ r: ApprovalResult) -> Frame {
+    /// result builds the result frame from an approval result. now is the
+    /// instant the frame is written: a rate limit or a deny suppression carries
+    /// the date it ends, and retry_after_seconds is the whole seconds left,
+    /// rounded up and never negative (review 1, M-5).
+    public static func result(_ r: ApprovalResult, now: Date) -> Frame {
         var refusalText = ""
         if case let .refused(refusal) = r.outcome {
             refusalText = refusalName(refusal)
@@ -170,10 +173,28 @@ public enum Messages {
             ("outcome", .string(outcomeName(r.outcome))),
             ("password_as_presence", .bool(r.passwordAsPresence)),
             ("refusal", .string(refusalText)),
-            ("retry_after_seconds", .number("0")),
+            ("retry_after_seconds", .number(String(retryAfterSeconds(r.outcome, now: now)))),
             ("signature", signature),
             ("status", .number(String(status))),
         ]))
+    }
+
+    /// retryAfterSeconds is how long the caller must wait before asking again.
+    /// Only the two time-carrying refusals have one; every other outcome is 0.
+    private static func retryAfterSeconds(_ outcome: Outcome, now: Date) -> Int {
+        let until: Date?
+        switch outcome {
+        case let .refused(.rateLimited(date)), let .refused(.suppressedAfterDeny(date)):
+            until = date
+        default:
+            until = nil
+        }
+        guard let until else { return 0 }
+        let seconds = until.timeIntervalSince(now)
+        guard seconds > 0 else { return 0 }
+        let rounded = seconds.rounded(.up)
+        guard rounded < Double(Int32.max) else { return Int(Int32.max) }
+        return Int(rounded)
     }
 
     /// decodeResult reads the result body: an outcome and, when it is refused,
@@ -366,14 +387,23 @@ public enum Messages {
     }
 
     /// objectMembers returns the members of a body object with only the keys the
-    /// body defines; an extra key, a duplicate or a non-object is not canonical.
+    /// body defines, in strictly ascending UTF-8 key order: an extra key, a
+    /// duplicate, an unsorted member or a non-object is not canonical. Wire.decode
+    /// has already refused these bytes, but Frame.init is public and a typed
+    /// decoder can be handed an in-process frame (review 1, M-6).
     private static func objectMembers(
         _ value: JSONValue,
         allowed: Set<String>
     ) -> [(key: String, value: JSONValue)]? {
         guard case let .object(members) = value else { return nil }
-        for member in members where !allowed.contains(member.key) {
-            return nil
+        var previous: [UInt8]?
+        for member in members {
+            guard allowed.contains(member.key) else { return nil }
+            let bytes = Array(member.key.utf8)
+            if let previous, !previous.lexicographicallyPrecedes(bytes) {
+                return nil
+            }
+            previous = bytes
         }
         return members
     }

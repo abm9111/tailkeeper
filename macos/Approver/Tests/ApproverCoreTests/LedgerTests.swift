@@ -68,6 +68,7 @@ final class LedgerTests: XCTestCase {
         try state.record(ledgerEntry())
         try state.admit(peerEpoch: 3, minimum: 1)
         state.killSwitch = true
+        state.passwordAsPresence = true
         try state.limits.begin(now: ledgerBase)
         let before = state
         state.tombstone()
@@ -76,6 +77,41 @@ final class LedgerTests: XCTestCase {
         XCTAssertEqual(state.limits, before.limits)
         XCTAssertEqual(state.highestEpoch, securityEpoch)
         XCTAssertTrue(state.killSwitch)
+        XCTAssertFalse(
+            state.passwordAsPresence,
+            "Remove resets the opt-in, so a new setup does not inherit a weakened helper"
+        )
+    }
+
+    // Review 1, M-8: the flag fails closed. A string, a number or an array in
+    // its place throws; a JSON null is the absent key of an old blob and loads
+    // as false.
+    func testFlagDecodingRefusesWrongTypes() throws {
+        let entryTemplate = #"{"at":0,"keyClass":"biometric","outcome":"applied","passwordAsPresence":X,"planID":"0123456789ab","sealedSHA256Hex":"ab"}"#
+        for wrong in [#""true""#, "1", #""0""#, "[]", "{}"] {
+            let json = entryTemplate.replacingOccurrences(of: "X", with: wrong)
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(LedgerEntry.self, from: Data(json.utf8)),
+                "the entry flag accepted \(wrong)"
+            )
+        }
+        let nullEntry = entryTemplate.replacingOccurrences(of: "X", with: "null")
+        XCTAssertFalse(
+            try JSONDecoder().decode(LedgerEntry.self, from: Data(nullEntry.utf8)).passwordAsPresence
+        )
+
+        let stateTemplate = #"{"configured":true,"highestEpoch":0,"killSwitch":false,"ledger":[],"limits":{"popups":[]},"passwordAsPresence":X}"#
+        for wrong in [#""true""#, "1", #""0""#, "[]", "{}"] {
+            let json = stateTemplate.replacingOccurrences(of: "X", with: wrong)
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(HelperState.self, from: Data(json.utf8)),
+                "the state flag accepted \(wrong)"
+            )
+        }
+        let nullState = stateTemplate.replacingOccurrences(of: "X", with: "null")
+        XCTAssertFalse(
+            try JSONDecoder().decode(HelperState.self, from: Data(nullState.utf8)).passwordAsPresence
+        )
     }
 
     func testNotConfiguredRefused() throws {

@@ -29,10 +29,12 @@ public enum Settings {
 }
 
 /// One settings change over the helper's saved state. It is an actor so two
-/// changes cannot interleave. A weakening change loads, asks the owner, then
-/// saves; it never looks at the loaded value to decide whether to ask, so a
-/// race on the read cannot skip the sheet. A strengthening change loads and
-/// saves without asking.
+/// changes cannot interleave. A weakening change asks the owner first and only
+/// then applies one update; it never loads before the sheet, so a read cannot
+/// decide to skip it. A strengthening change applies one update without asking.
+/// The update mutates only the field this change owns, so a concurrent approval
+/// session's ledger entry or epoch is never overwritten with a stale copy
+/// (review 1, I-1).
 public actor SettingsSession {
     private let owner: OwnerAuthenticator
     private let state: StateStore
@@ -43,23 +45,23 @@ public actor SettingsSession {
     }
 
     public func setPasswordAsPresence(_ on: Bool) async throws(SettingsError) {
-        var helper = try await load()
         if on {
             try await authenticate(Settings.enablePasswordAsPresenceReason)
         }
-        helper.passwordAsPresence = on
-        try await save(helper)
+        try await change { helper in
+            helper.passwordAsPresence = on
+        }
     }
 
     /// setChangesEnabled takes the positive flag: true turns changes back on
     /// (kill switch off) and is the weakening change; false turns them off.
     public func setChangesEnabled(_ on: Bool) async throws(SettingsError) {
-        var helper = try await load()
         if on {
             try await authenticate(Settings.enableChangesReason)
         }
-        helper.killSwitch = !on
-        try await save(helper)
+        try await change { helper in
+            helper.killSwitch = !on
+        }
     }
 
     public func current() async throws(SettingsError) -> (passwordAsPresence: Bool, changesEnabled: Bool) {
@@ -75,19 +77,30 @@ public actor SettingsSession {
         }
     }
 
+    /// change applies one field through the store's atomic update. A store that
+    /// cannot be read is unavailable; one that reads but cannot be saved is
+    /// unsaved. Telling them apart costs one read only on the error path, after
+    /// any authentication.
+    private func change(_ transform: @escaping @Sendable (inout HelperState) -> Void) async throws(SettingsError) {
+        do {
+            try await state.update { helper in
+                transform(&helper)
+            }
+        } catch {
+            do {
+                _ = try await state.load()
+            } catch {
+                throw .stateUnavailable
+            }
+            throw .stateUnsaved
+        }
+    }
+
     private func load() async throws(SettingsError) -> HelperState {
         do {
             return try await state.load()
         } catch {
             throw .stateUnavailable
-        }
-    }
-
-    private func save(_ helper: HelperState) async throws(SettingsError) {
-        do {
-            try await state.save(helper)
-        } catch {
-            throw .stateUnsaved
         }
     }
 }

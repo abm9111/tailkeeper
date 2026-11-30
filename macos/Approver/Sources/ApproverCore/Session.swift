@@ -7,6 +7,14 @@
 // in-flight ledger entry, write once, read back, settle and save. The token is a
 // local value: it is never stored, logged or returned. The session is an actor,
 // so two runs cannot interleave and a second run is refused as busy.
+//
+// Every write to the store goes through StateStore.update and mutates only the
+// fields this session owns: ledger entries, limits and highestEpoch. The state
+// loaded at the start is only read; it is never written back, so a settings
+// change that lands while the popup is open is not undone by the approval and a
+// ledger entry written meanwhile is not dropped (review 1, I-1). After the
+// prompt the kill switch and the configuration are read fresh through update,
+// before the write token is requested.
 
 import Foundation
 
@@ -22,10 +30,24 @@ public protocol SecretStore: Sendable {
     func credentials(tailnetID: String) async throws -> (clientID: String, secret: String)
 }
 
-/// The helper's saved state (S2 supplies the Keychain).
+/// The helper's saved state (S2 supplies the Keychain). update is the one write
+/// path that is safe against a second writer: it loads, applies the transform
+/// and saves without writing back any field the caller did not name. The
+/// default below is exactly that; a store that can compare and swap a version
+/// in the Keychain item overrides it (review 1, I-1).
 public protocol StateStore: Sendable {
     func load() async throws -> HelperState
     func save(_ state: HelperState) async throws
+    func update<T: Sendable>(_ transform: @Sendable (inout HelperState) throws -> T) async throws -> T
+}
+
+public extension StateStore {
+    func update<T: Sendable>(_ transform: @Sendable (inout HelperState) throws -> T) async throws -> T {
+        var helper = try await load()
+        let value = try transform(&helper)
+        try await save(helper)
+        return value
+    }
 }
 
 /// The clock every limit and ledger time comes from (ruling R9).
@@ -126,6 +148,8 @@ public actor ApprovalSession {
             return Self.failedResult(0)
         }
 
+        // The start-of-run copy is read only. Every save below is an update, so
+        // nothing loaded here is ever written back over a later change.
         var helper: HelperState
         do {
             helper = try await state.load()
@@ -136,17 +160,18 @@ public actor ApprovalSession {
         do {
             try helper.admit(peerEpoch: peerEpoch, minimum: securityEpoch)
         } catch {
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.refusedResult(error)
         }
         guard !helper.used(planID: plan.id) else {
-            try? await state.save(helper)
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.refusedResult(.alreadyUsed)
         }
         // A plan whose tags are its own pre-image changes nothing: there is no
         // line the sheet could show, so it is refused here, before a token is
         // fetched or a popup slot is spent.
         guard plan.step.tags != plan.step.preImage else {
-            try? await state.save(helper)
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.refusedResult(.unsupportedTool)
         }
 
@@ -154,7 +179,7 @@ public actor ApprovalSession {
         do {
             try helper.limits.check(now: now)
         } catch {
-            try? await state.save(helper)
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.refusedResult(error)
         }
 
@@ -162,7 +187,7 @@ public actor ApprovalSession {
         do {
             credentials = try await secrets.credentials(tailnetID: plan.tailnetID)
         } catch {
-            try? await state.save(helper)
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.failedResult(0)
         }
 
@@ -175,7 +200,7 @@ public actor ApprovalSession {
                 tags: []
             )
         } catch {
-            try? await state.save(helper)
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.failedResult(Self.status(of: error))
         }
 
@@ -183,7 +208,7 @@ public actor ApprovalSession {
         do {
             facts = try await tailscale.device(plan.step.device, token: readToken)
         } catch {
-            try? await state.save(helper)
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.failedResult(Self.status(of: error))
         }
 
@@ -199,7 +224,7 @@ public actor ApprovalSession {
                 now: now
             )
         } catch {
-            try? await state.save(helper)
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.refusedResult(error)
         }
         let requirement = decision.requirement
@@ -212,20 +237,23 @@ public actor ApprovalSession {
             added: change.added,
             removed: change.removed
         ) else {
-            try? await state.save(helper)
+            await persistAdmission(peerEpoch: peerEpoch)
             return Self.refusedResult(.unsupportedTool)
         }
 
         // The popup slot is taken immediately before the prompt, after every
-        // refusal above has been decided, so a refusal spends no slot.
+        // refusal above has been decided, so a refusal spends no slot. The
+        // update re-admits on fresh state: a kill switch turned on since the
+        // start refuses here and wins over the slot.
         do {
-            try helper.limits.begin(now: now)
+            try await state.update { fresh in
+                try fresh.admit(peerEpoch: peerEpoch, minimum: securityEpoch)
+                guard !fresh.used(planID: plan.id) else { throw Refusal.alreadyUsed }
+                try fresh.limits.begin(now: now)
+            }
+        } catch let refusal as Refusal {
+            return Self.refusedResult(refusal)
         } catch {
-            try? await state.save(helper)
-            return Self.refusedResult(error)
-        }
-        guard await save(helper) else {
-            helper.limits.end(approved: true, now: now)
             return Self.refusedResult(.stateUnsaved)
         }
 
@@ -234,15 +262,16 @@ public actor ApprovalSession {
             keyClass = try await auth.approve(reason: reason, requirement: requirement)
         } catch {
             let at = clock.now()
-            try? helper.record(Self.ledgerEntry(
-                plan: plan,
-                at: at,
-                keyClass: Self.requiredKeyClass(requirement),
-                outcome: "denied",
-                passwordAsPresence: passwordAsPresence
-            ))
-            helper.limits.end(approved: false, now: at)
-            try? await state.save(helper)
+            _ = try? await state.update { fresh in
+                try? fresh.record(Self.ledgerEntry(
+                    plan: plan,
+                    at: at,
+                    keyClass: Self.requiredKeyClass(requirement),
+                    outcome: "denied",
+                    passwordAsPresence: passwordAsPresence
+                ))
+                fresh.limits.end(approved: false, now: at)
+            }
             return ApprovalResult(
                 outcome: .denied,
                 keyClass: nil,
@@ -252,11 +281,10 @@ public actor ApprovalSession {
         }
 
         // The sheet is the trust anchor, but the class it answered is checked
-        // here: a passcode answer to a biometric requirement is not an approval.
+        // here: a passcode answer to a biometric requirement, or a biometric
+        // answer to a passcode-only requirement, is not an approval.
         let at = clock.now()
         guard Self.satisfies(keyClass, requirement) else {
-            helper.limits.end(approved: true, now: at)
-            try? await state.save(helper)
             return ApprovalResult(
                 outcome: .refused(.wrongKeyClass),
                 keyClass: keyClass,
@@ -265,9 +293,21 @@ public actor ApprovalSession {
             )
         }
         guard Policy.nanos(at) < plan.expiresNanos else {
-            helper.limits.end(approved: true, now: at)
-            try? await state.save(helper)
             return Self.refusedResult(.expired)
+        }
+
+        // The kill switch and the configuration are read fresh here, after the
+        // prompt and before anything is signed or a write token is requested:
+        // the owner's brake works even while a popup is open (review 1, I-1).
+        do {
+            try await state.update { fresh in
+                guard !fresh.killSwitch else { throw Refusal.killSwitchOn }
+                guard fresh.configured else { throw Refusal.notConfigured }
+            }
+        } catch let refusal as Refusal {
+            return Self.refusedResult(refusal)
+        } catch {
+            return Self.refusedResult(.stateUnsaved)
         }
 
         let message = SignedMessage.bytes(
@@ -279,15 +319,15 @@ public actor ApprovalSession {
         do {
             signature = try await signer.sign(message, keyClass: keyClass)
         } catch {
-            try? helper.record(Self.ledgerEntry(
-                plan: plan,
-                at: at,
-                keyClass: keyClass,
-                outcome: "not_run",
-                passwordAsPresence: passwordAsPresence
-            ))
-            helper.limits.end(approved: true, now: at)
-            try? await state.save(helper)
+            _ = try? await state.update { fresh in
+                try? fresh.record(Self.ledgerEntry(
+                    plan: plan,
+                    at: at,
+                    keyClass: keyClass,
+                    outcome: "not_run",
+                    passwordAsPresence: passwordAsPresence
+                ))
+            }
             return ApprovalResult(
                 outcome: .notRun,
                 keyClass: keyClass,
@@ -300,15 +340,15 @@ public actor ApprovalSession {
         do {
             current = try await tailscale.device(plan.step.device, token: readToken)
         } catch {
-            try? helper.record(Self.ledgerEntry(
-                plan: plan,
-                at: at,
-                keyClass: keyClass,
-                outcome: "not_run",
-                passwordAsPresence: passwordAsPresence
-            ))
-            helper.limits.end(approved: true, now: at)
-            try? await state.save(helper)
+            _ = try? await state.update { fresh in
+                try? fresh.record(Self.ledgerEntry(
+                    plan: plan,
+                    at: at,
+                    keyClass: keyClass,
+                    outcome: "not_run",
+                    passwordAsPresence: passwordAsPresence
+                ))
+            }
             return ApprovalResult(
                 outcome: .notRun,
                 keyClass: keyClass,
@@ -317,15 +357,15 @@ public actor ApprovalSession {
             )
         }
         guard PlanParser.projection(current.currentTags) == plan.step.precondition else {
-            try? helper.record(Self.ledgerEntry(
-                plan: plan,
-                at: at,
-                keyClass: keyClass,
-                outcome: "precondition_failed",
-                passwordAsPresence: passwordAsPresence
-            ))
-            helper.limits.end(approved: true, now: at)
-            try? await state.save(helper)
+            _ = try? await state.update { fresh in
+                try? fresh.record(Self.ledgerEntry(
+                    plan: plan,
+                    at: at,
+                    keyClass: keyClass,
+                    outcome: "precondition_failed",
+                    passwordAsPresence: passwordAsPresence
+                ))
+            }
             return ApprovalResult(
                 outcome: .preconditionFailed,
                 keyClass: keyClass,
@@ -343,15 +383,15 @@ public actor ApprovalSession {
                 tags: plan.step.tags
             )
         } catch {
-            try? helper.record(Self.ledgerEntry(
-                plan: plan,
-                at: at,
-                keyClass: keyClass,
-                outcome: "not_run",
-                passwordAsPresence: passwordAsPresence
-            ))
-            helper.limits.end(approved: true, now: at)
-            try? await state.save(helper)
+            _ = try? await state.update { fresh in
+                try? fresh.record(Self.ledgerEntry(
+                    plan: plan,
+                    at: at,
+                    keyClass: keyClass,
+                    outcome: "not_run",
+                    passwordAsPresence: passwordAsPresence
+                ))
+            }
             return ApprovalResult(
                 outcome: .notRun,
                 keyClass: keyClass,
@@ -360,15 +400,21 @@ public actor ApprovalSession {
             )
         }
 
-        try? helper.record(Self.ledgerEntry(
-            plan: plan,
-            at: at,
-            keyClass: keyClass,
-            outcome: "in_flight",
-            passwordAsPresence: passwordAsPresence
-        ))
-        guard await save(helper) else {
-            helper.limits.end(approved: true, now: at)
+        var inFlightSaved = true
+        do {
+            try await state.update { fresh in
+                try fresh.record(Self.ledgerEntry(
+                    plan: plan,
+                    at: at,
+                    keyClass: keyClass,
+                    outcome: "in_flight",
+                    passwordAsPresence: passwordAsPresence
+                ))
+            }
+        } catch {
+            inFlightSaved = false
+        }
+        guard inFlightSaved else {
             return ApprovalResult(
                 outcome: .refused(.stateUnsaved),
                 keyClass: keyClass,
@@ -381,7 +427,6 @@ public actor ApprovalSession {
             _ = try await tailscale.setTags(plan.step.device, tags: plan.step.tags, token: writeToken)
         } catch {
             return await settle(
-                &helper,
                 plan: plan,
                 keyClass: keyClass,
                 signature: signature,
@@ -397,7 +442,6 @@ public actor ApprovalSession {
             readBack = try await tailscale.device(plan.step.device, token: writeToken)
         } catch {
             return await settle(
-                &helper,
                 plan: plan,
                 keyClass: keyClass,
                 signature: signature,
@@ -410,7 +454,6 @@ public actor ApprovalSession {
 
         let applied = readBack.currentTags.sorted() == plan.step.tags
         return await settle(
-            &helper,
             plan: plan,
             keyClass: keyClass,
             signature: signature,
@@ -421,11 +464,18 @@ public actor ApprovalSession {
         )
     }
 
-    /// settle replaces the in-flight entry with the outcome, releases the popup
-    /// slot and saves. A save that fails after the write makes the outcome
-    /// unknown whatever the read-back said.
+    /// persistAdmission raises the recorded epoch through one update and never
+    /// writes any other field. A refused admission saves nothing.
+    private func persistAdmission(peerEpoch: Int) async {
+        _ = try? await state.update { fresh in
+            try fresh.admit(peerEpoch: peerEpoch, minimum: securityEpoch)
+        }
+    }
+
+    /// settle replaces the in-flight entry with the outcome and releases the
+    /// popup slot, through one update. A save that fails after the write makes
+    /// the outcome unknown whatever the read-back said.
     private func settle(
-        _ helper: inout HelperState,
         plan: SealedPlan,
         keyClass: KeyClass,
         signature: [UInt8],
@@ -434,26 +484,35 @@ public actor ApprovalSession {
         ledger outcomeText: String,
         at: Date
     ) async -> ApprovalResult {
-        if let index = helper.ledger.lastIndex(where: { $0.planID == plan.id && $0.outcome == "in_flight" }) {
-            helper.ledger[index] = LedgerEntry(
-                planID: plan.id,
-                sealedSHA256Hex: helper.ledger[index].sealedSHA256Hex,
-                at: at,
-                keyClass: keyClass,
-                outcome: outcomeText,
-                passwordAsPresence: passwordAsPresence
-            )
-        } else {
-            try? helper.record(Self.ledgerEntry(
-                plan: plan,
-                at: at,
-                keyClass: keyClass,
-                outcome: outcomeText,
-                passwordAsPresence: passwordAsPresence
-            ))
+        var saved = true
+        do {
+            try await state.update { fresh in
+                if let index = fresh.ledger.lastIndex(where: {
+                    $0.planID == plan.id && $0.outcome == "in_flight"
+                }) {
+                    fresh.ledger[index] = LedgerEntry(
+                        planID: plan.id,
+                        sealedSHA256Hex: fresh.ledger[index].sealedSHA256Hex,
+                        at: at,
+                        keyClass: keyClass,
+                        outcome: outcomeText,
+                        passwordAsPresence: passwordAsPresence
+                    )
+                } else {
+                    try? fresh.record(Self.ledgerEntry(
+                        plan: plan,
+                        at: at,
+                        keyClass: keyClass,
+                        outcome: outcomeText,
+                        passwordAsPresence: passwordAsPresence
+                    ))
+                }
+                fresh.limits.end(approved: true, now: at)
+            }
+        } catch {
+            saved = false
         }
-        helper.limits.end(approved: true, now: at)
-        guard await save(helper) else {
+        guard saved else {
             return ApprovalResult(
                 outcome: .outcomeUnknown,
                 keyClass: keyClass,
@@ -467,15 +526,6 @@ public actor ApprovalSession {
             signature: signature,
             passwordAsPresence: passwordAsPresence
         )
-    }
-
-    private func save(_ helper: HelperState) async -> Bool {
-        do {
-            try await state.save(helper)
-            return true
-        } catch {
-            return false
-        }
     }
 
     private static func ledgerEntry(

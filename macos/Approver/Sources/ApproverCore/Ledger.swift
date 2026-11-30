@@ -152,8 +152,11 @@ public struct HelperState: Codable, Equatable, Sendable {
     }
 
     /// tombstone is Remove: the helper forgets its configuration but remembers
-    /// what it ran, its epoch and its limits.
+    /// what it ran, its epoch and its limits. The opt-in is a weakening the
+    /// owner chose for the removed helper, so it resets too (review 1, M-7):
+    /// a new setup starts with the password-as-presence opt-in off.
     public mutating func tombstone() {
         configured = false
+        passwordAsPresence = false
     }
 }

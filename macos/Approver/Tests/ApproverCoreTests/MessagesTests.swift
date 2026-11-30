@@ -35,6 +35,8 @@ private func refusalKind(_ error: WireError?) -> RefusalKind? {
     }
 }
 
+private let messageNow = Date(timeIntervalSince1970: 1_795_996_805)
+
 private func helloBody(_ epoch: String) -> JSONValue {
     .object([("epoch", .number(epoch))])
 }
@@ -169,7 +171,7 @@ final class MessagesTests: XCTestCase {
             signature: [1, 2, 3],
             passwordAsPresence: true
         )
-        let body = try Messages.decodeResult(Messages.result(applied))
+        let body = try Messages.decodeResult(Messages.result(applied, now: messageNow))
         XCTAssertEqual(body.keyClass, .biometric)
         XCTAssertEqual(body.outcome, "applied")
         XCTAssertTrue(body.passwordAsPresence)
@@ -179,7 +181,7 @@ final class MessagesTests: XCTestCase {
         XCTAssertEqual(body.status, 0)
 
         let failed = ApprovalResult(outcome: .failed(503), keyClass: nil, signature: nil)
-        let failedBody = try Messages.decodeResult(Messages.result(failed))
+        let failedBody = try Messages.decodeResult(Messages.result(failed, now: messageNow))
         XCTAssertEqual(failedBody.outcome, "failed")
         XCTAssertEqual(failedBody.status, 503)
         XCTAssertNil(failedBody.keyClass)
@@ -190,7 +192,7 @@ final class MessagesTests: XCTestCase {
             keyClass: .passcode,
             signature: nil
         )
-        let refusedBody = try Messages.decodeResult(Messages.result(refused))
+        let refusedBody = try Messages.decodeResult(Messages.result(refused, now: messageNow))
         XCTAssertEqual(refusedBody.outcome, "refused")
         XCTAssertEqual(refusedBody.refusal, "rate_limited")
         XCTAssertEqual(refusedBody.keyClass, .passcode)
@@ -302,5 +304,95 @@ final class MessagesTests: XCTestCase {
         XCTAssertEqual(Messages.outcomeName(.notRun), "not_run")
         XCTAssertEqual(Messages.outcomeName(.denied), "denied")
         XCTAssertEqual(Messages.outcomeName(.refused(.busy)), "refused")
+    }
+
+    // Review 1, I-8 / plant M20: every decoded approve field is compared, not
+    // only the verdict. A decoder that reads explainer_modelled as always true
+    // passes every corpus check that compares accept and refuse alone.
+    func testApproveDecoderReadsEveryField() throws {
+        for epoch in [1, 7] {
+            for modelled in [false, true] {
+                for assurance in [Assurance.presence, Assurance.session] {
+                    let sealed = Array("sealed-\(epoch)-\(modelled)-\(assurance.rawValue)".utf8)
+                    let body = ApproveBody(
+                        epoch: epoch,
+                        explainerModelled: modelled,
+                        minAssurance: assurance,
+                        sealed: sealed
+                    )
+                    let decoded = try Messages.decodeApprove(Messages.approve(body))
+                    XCTAssertEqual(decoded.epoch, epoch)
+                    XCTAssertEqual(decoded.explainerModelled, modelled)
+                    XCTAssertEqual(decoded.minAssurance, assurance)
+                    XCTAssertEqual(decoded.sealed, sealed)
+                }
+            }
+        }
+    }
+
+    // Review 1, M-6: Frame.init is public, so a typed decoder can be handed an
+    // in-process object Wire.decode would have refused. Duplicate and unsorted
+    // members are not canonical.
+    func testDecodersRefuseDuplicateAndUnsortedMembers() {
+        let duplicateHello = Frame(kind: .hello, body: .object([
+            ("epoch", .number("1")),
+            ("epoch", .number("2")),
+        ]))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeHello(duplicateHello) }), .notCanonical)
+        let unsortedApprove = Frame(kind: .approve, body: .object([
+            ("sealed", .string("c2VhbGVk")),
+            ("epoch", .number("1")),
+            ("explainer_modelled", .bool(false)),
+            ("min_assurance", .string("session")),
+        ]))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeApprove(unsortedApprove) }), .notCanonical)
+        let duplicateResult = Frame(kind: .result, body: .object([
+            ("key_class", .null),
+            ("key_class", .null),
+            ("outcome", .string("applied")),
+            ("password_as_presence", .bool(false)),
+            ("refusal", .string("")),
+            ("retry_after_seconds", .number("0")),
+            ("signature", .null),
+            ("status", .number("0")),
+        ]))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeResult(duplicateResult) }), .notCanonical)
+    }
+
+    // Review 1, M-5: a refusal that ends later carries the whole seconds left,
+    // rounded up; every other outcome carries zero.
+    func testResultRetryAfterSeconds() throws {
+        let rateLimited = ApprovalResult(
+            outcome: .refused(.rateLimited(until: messageNow.addingTimeInterval(600))),
+            keyClass: nil,
+            signature: nil
+        )
+        XCTAssertEqual(
+            try Messages.decodeResult(Messages.result(rateLimited, now: messageNow)).retryAfterSeconds,
+            600
+        )
+        let suppressed = ApprovalResult(
+            outcome: .refused(.suppressedAfterDeny(until: messageNow.addingTimeInterval(90.5))),
+            keyClass: nil,
+            signature: nil
+        )
+        XCTAssertEqual(
+            try Messages.decodeResult(Messages.result(suppressed, now: messageNow)).retryAfterSeconds,
+            91
+        )
+        let past = ApprovalResult(
+            outcome: .refused(.rateLimited(until: messageNow.addingTimeInterval(-10))),
+            keyClass: nil,
+            signature: nil
+        )
+        XCTAssertEqual(
+            try Messages.decodeResult(Messages.result(past, now: messageNow)).retryAfterSeconds,
+            0
+        )
+        let applied = ApprovalResult(outcome: .applied, keyClass: .biometric, signature: nil)
+        XCTAssertEqual(
+            try Messages.decodeResult(Messages.result(applied, now: messageNow)).retryAfterSeconds,
+            0
+        )
     }
 }
