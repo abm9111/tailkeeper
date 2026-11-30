@@ -21,11 +21,12 @@ private func policyPlan(
     created: Date = policyBase,
     lifetime: TimeInterval = 24 * 3600,
     createdNanos: Int64? = nil,
-    lifetimeNanos: Int64? = nil
+    lifetimeNanos: Int64? = nil,
+    expiresNanos: Int64? = nil
 ) -> SealedPlan {
     let createdNanoseconds = createdNanos ?? nanos(created)
-    let expiresNanoseconds = createdNanoseconds
-        + (lifetimeNanos ?? Int64((lifetime * 1_000_000_000).rounded()))
+    let expiresNanoseconds = expiresNanos ?? (createdNanoseconds
+        + (lifetimeNanos ?? Int64((lifetime * 1_000_000_000).rounded())))
     let step = TagStep(
         device: "nAAAA11CNTRL",
         tags: tags,
@@ -375,6 +376,28 @@ final class PolicyTests: XCTestCase {
             explainerModelled: true,
             touchIDAvailable: true,
             now: created.addingTimeInterval(60)
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
+        }
+    }
+
+    func testLifetimeOverflowRefusedNotTrapped() {
+        // A created just before the epoch (a +23:59 offset on 1970-01-01) and an
+        // expires near the end of the Int64 nanosecond range both parse, but
+        // expires - created does not fit in Int64: the helper must refuse the
+        // plan, not trap on the subtraction.
+        let overflowing = policyPlan(
+            tags: ["tag:a"],
+            preImage: ["tag:a"],
+            createdNanos: -86_340_000_000_000,
+            expiresNanos: Int64.max - 1
+        )
+        XCTAssertThrowsError(try Policy.requirement(
+            plan: overflowing,
+            facts: policyFacts(tags: ["tag:a"]),
+            explainerModelled: true,
+            touchIDAvailable: true,
+            now: policyBase
         )) { error in
             XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
         }

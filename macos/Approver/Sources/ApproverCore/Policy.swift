@@ -73,8 +73,10 @@ public enum Policy {
         touchIDAvailable: Bool,
         now: Date
     ) throws(Refusal) -> Requirement {
-        let lifetime = plan.expiresNanos - plan.createdNanos
-        guard lifetime <= maxLifetimeNanos else { throw .lifetimeTooLong }
+        // Checked: both timestamps parse within Int64 nanoseconds, but their
+        // difference need not; an overflow is a lifetime too long, not a trap.
+        let (lifetime, overflow) = plan.expiresNanos.subtractingReportingOverflow(plan.createdNanos)
+        guard !overflow, lifetime <= maxLifetimeNanos else { throw .lifetimeTooLong }
         guard nanos(now) < plan.expiresNanos else { throw .expired }
         guard PlanParser.projection(facts.currentTags) == plan.step.precondition else {
             throw .preconditionDrift

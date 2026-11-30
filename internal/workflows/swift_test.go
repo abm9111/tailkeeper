@@ -181,7 +181,10 @@ func TestSwiftStepHasNoEnv(t *testing.T) {
 	if s.Env == nil {
 		t.Fatal("the swift-test step has no env map: it must pin SWIFT_TEST_FLAGS to empty")
 	}
-	if value := s.Env["SWIFT_TEST_FLAGS"]; value != "" {
+	value, pinned := s.Env["SWIFT_TEST_FLAGS"]
+	if !pinned {
+		t.Errorf("the swift-test step's env %v does not pin SWIFT_TEST_FLAGS: it must be set to empty", s.Env)
+	} else if value != "" {
 		t.Errorf("the swift-test step sets SWIFT_TEST_FLAGS=%q: the step must run the Makefile target as written", value)
 	}
 	if len(s.Env) != 1 {
