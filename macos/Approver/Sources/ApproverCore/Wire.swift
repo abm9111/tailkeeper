@@ -81,6 +81,10 @@ public enum Wire {
         } catch {
             throw .json(error)
         }
+        // The frame is exactly the canonical encoding of the object it carries:
+        // a space, a second spelling of a number or a different escaping would
+        // let the helper and Go read different bytes for the same frame.
+        guard StrictJSON.canonical(value) == payload else { throw .json(.syntax(offset: 0)) }
         guard case let .object(members) = value else { throw .json(.syntax(offset: 0)) }
         var kindText: String?
         var body: JSONValue = .null

@@ -12,12 +12,64 @@ private let corpusRoot = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("../internal/approver/testdata/conformance")
     .standardizedFileURL
 
+/// The manifest format this test reads; the Go generator writes version 2.
+private let manifestVersion = 2
+
+/// The corpus is only a conformance corpus if it is this large.
+private let minimumEntries = 40
+
+/// Every file the manifest must list, by name: a case that quietly disappears
+/// would otherwise let both sides agree on less.
+private let requiredCaseNames: [String] = [
+    "frames/approve.bin",
+    "frames/audit-query.bin",
+    "frames/audit-reply.bin",
+    "frames/bom-key.bin",
+    "frames/cancel.bin",
+    "frames/case-variant.bin",
+    "frames/duplicate-kind.bin",
+    "frames/hello-empty-body.bin",
+    "frames/hello.bin",
+    "frames/invalid-utf8.bin",
+    "frames/max-payload.bin",
+    "frames/over-limit.bin",
+    "frames/public-keys-empty.bin",
+    "frames/public-keys.bin",
+    "frames/result-null.bin",
+    "frames/result.bin",
+    "frames/second-value.bin",
+    "frames/short.bin",
+    "frames/trailing.bin",
+    "frames/unknown-kind.bin",
+    "frames/unknown-member.bin",
+    "frames/whitespace.bin",
+    "plans/tampered-approval.json",
+    "plans/tampered-bad-field.json",
+    "plans/tampered-digest.json",
+    "plans/tampered-duplicate-key.json",
+    "plans/tampered-invalid-utf8.json",
+    "plans/tampered-results.json",
+    "plans/tampered-unknown-key.json",
+    "plans/tampered-whitespace.json",
+    "plans/valid-empty-tags.json",
+    "plans/valid-flags.json",
+    "plans/valid-hostile-controls.json",
+    "plans/valid-hostile-tags.json",
+    "plans/valid-html-summary.json",
+    "plans/valid-narrowing.json",
+    "plans/valid-u2028-summary.json",
+    "plans/valid-unicode.json",
+    "plans/valid-user-owned.json",
+    "plans/valid-widening.json",
+]
+
 private struct ManifestEntry {
     let file: String
     let accept: Bool
     let sha256: String
     let digest: String
     let projection: String
+    let reason: String
 }
 
 private enum ManifestError: Error {
@@ -67,6 +119,9 @@ private func manifestEntries() throws -> [ManifestEntry] {
     guard case let .object(root) = value else {
         throw ManifestError.shape("manifest.json is not an object")
     }
+    guard case let .number(versionText) = try member(root, "version"), versionText == "\(manifestVersion)" else {
+        throw ManifestError.shape("manifest.json is not version \(manifestVersion)")
+    }
     guard case let .array(files) = try member(root, "files") else {
         throw ManifestError.shape("manifest.json's files is not an array")
     }
@@ -80,10 +135,15 @@ private func manifestEntries() throws -> [ManifestEntry] {
             accept: try boolMember(members, "accept"),
             sha256: try stringMember(members, "sha256"),
             digest: try stringMember(members, "digest"),
-            projection: try stringMember(members, "projection")
+            projection: try stringMember(members, "projection"),
+            reason: try stringMember(members, "reason")
         ))
     }
     return entries
+}
+
+private func corpusBytes(_ file: String) throws -> [UInt8] {
+    Array(try Data(contentsOf: corpusRoot.appendingPathComponent(file)))
 }
 
 private func planError(_ bytes: [UInt8]) -> PlanError? {
@@ -104,7 +164,75 @@ private func frameError(_ bytes: [UInt8]) -> WireError? {
     }
 }
 
+/// jsonReason maps a strict-JSON refusal onto the vocabulary the manifest uses.
+private func jsonReason(_ error: JSONError) -> String {
+    switch error {
+    case .duplicateKey:
+        return "duplicate_key"
+    case .invalidUTF8:
+        return "invalid_utf8"
+    case .tooLarge:
+        return "too_large"
+    case .syntax(offset: _), .trailingData, .depth:
+        return "not_canonical"
+    }
+}
+
+/// planReason maps a plan refusal onto the manifest's vocabulary.
+private func planReason(_ error: PlanError) -> String {
+    switch error {
+    case .json(let json):
+        return jsonReason(json)
+    case .notCanonical:
+        return "not_canonical"
+    case .unknownKey(_):
+        return "unknown_key"
+    case .missingKey(_):
+        return "missing_key"
+    case .wrongType(_), .unsupportedVersion(_), .badField(_):
+        return "bad_field"
+    case .unsupportedTool(_):
+        return "unsupported_tool"
+    case .digestMismatch:
+        return "digest_mismatch"
+    case .hasApprovalOrResults:
+        return "has_approval"
+    }
+}
+
+/// wireReason maps a frame refusal onto the manifest's vocabulary.
+private func wireReason(_ error: WireError) -> String {
+    switch error {
+    case .tooLarge:
+        return "too_large"
+    case .short:
+        return "short"
+    case .trailing:
+        return "trailing"
+    case .unknownKind(_):
+        return "unknown_kind"
+    case .json(let json):
+        return jsonReason(json)
+    }
+}
+
 final class ConformanceTests: XCTestCase {
+    // The corpus is large enough to mean something, and every named case is there.
+    func testCorpusIsNotEmpty() throws {
+        let entries = try manifestEntries()
+        XCTAssertGreaterThanOrEqual(
+            entries.count, minimumEntries,
+            "the corpus manifest lists \(entries.count) files, want at least \(minimumEntries)"
+        )
+        var listed = Set<String>()
+        for entry in entries {
+            listed.insert(entry.file)
+        }
+        for name in requiredCaseNames {
+            XCTAssertTrue(listed.contains(name), "\(name) is in no manifest row")
+        }
+    }
+
     func testEveryManifestFileExists() throws {
         let entries = try manifestEntries()
         XCTAssertFalse(entries.isEmpty, "the corpus manifest lists no files")
@@ -127,10 +255,10 @@ final class ConformanceTests: XCTestCase {
         let entries = try manifestEntries()
         XCTAssertFalse(entries.isEmpty, "the corpus manifest lists no files")
         for entry in entries {
-            let url = corpusRoot.appendingPathComponent(entry.file)
-            let bytes = Array(try Data(contentsOf: url))
+            let bytes = try corpusBytes(entry.file)
             let sha = hexString(Array(SHA256.hash(data: Data(bytes))))
             XCTAssertEqual(sha, entry.sha256, "\(entry.file) does not hash to the manifest value")
+            XCTAssertEqual(entry.accept, entry.reason.isEmpty, "\(entry.file): accept is \(entry.accept) and reason is \(entry.reason)")
 
             if entry.file.hasPrefix("plans/") {
                 if entry.accept {
@@ -159,5 +287,43 @@ final class ConformanceTests: XCTestCase {
                 XCTFail("\(entry.file) is in no corpus directory")
             }
         }
+    }
+
+    // Go wrote every accepted frame; decoding and re-encoding it must give back
+    // the same bytes, so the two canonical writers agree.
+    func testSwiftReencodesGoFramesExactly() throws {
+        var checked = 0
+        for entry in try manifestEntries() where entry.file.hasPrefix("frames/") && entry.accept {
+            let bytes = try corpusBytes(entry.file)
+            let frame = try Wire.decode(bytes)
+            XCTAssertEqual(try Wire.encode(frame), bytes, "\(entry.file) does not re-encode to Go's bytes")
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 0, "the corpus holds no accepted frame")
+    }
+
+    // Every refused file's Swift error maps onto the reason the manifest names.
+    func testRefusalReasonsMatch() throws {
+        var checked = 0
+        for entry in try manifestEntries() where !entry.accept {
+            let bytes = try corpusBytes(entry.file)
+            if entry.file.hasPrefix("plans/") {
+                guard let error = planError(bytes) else {
+                    XCTFail("\(entry.file) is not refused by Swift")
+                    continue
+                }
+                XCTAssertEqual(planReason(error), entry.reason, "\(entry.file) refusal reason")
+            } else if entry.file.hasPrefix("frames/") {
+                guard let error = frameError(bytes) else {
+                    XCTFail("\(entry.file) is not refused by Swift")
+                    continue
+                }
+                XCTAssertEqual(wireReason(error), entry.reason, "\(entry.file) refusal reason")
+            } else {
+                XCTFail("\(entry.file) is in no corpus directory")
+            }
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 0, "the corpus holds no refused file")
     }
 }

@@ -1,10 +1,13 @@
 package approver_test
 
-// The conformance corpus (design §6): one set of sealed plans and wire frames
-// that Go and the Swift helper must accept or refuse identically and hash
-// identically. The plans are built by the production path -- plan.Seal and
-// executor.SealedBytes -- with fixed times and IDs, so regenerating the corpus
-// is byte-for-byte deterministic. Run with -update to rewrite it.
+// The conformance corpus, second edition (design §6): one set of sealed plans
+// and wire frames that Go and the Swift helper must accept or refuse identically,
+// for the same reason, and hash identically. The plans and the accepted frames
+// are built by the production path -- plan.Seal, executor.SealedBytes and
+// approver.Encode -- with fixed times and IDs, so regenerating the corpus is
+// byte-for-byte deterministic. Every refused file names why it is refused, in a
+// vocabulary both sides map, and the bytes must show that defect. Run with
+// -update to rewrite the corpus.
 
 import (
 	"bytes"
@@ -20,6 +23,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/abm9111/tailkeeper/internal/approver"
 	"github.com/abm9111/tailkeeper/internal/executor"
@@ -33,18 +37,42 @@ var updateCorpus = flag.Bool("update", false, "regenerate the Go-Swift conforman
 var corpusDir = filepath.Join("testdata", "conformance")
 
 const (
-	corpusDevice  = "nAAAA11CNTRL"
-	corpusTailnet = "T1234CNTRL"
+	corpusDevice    = "nAAAA11CNTRL"
+	corpusTailnet   = "T1234CNTRL"
+	corpusVersion   = 2
+	minCorpusFiles  = 40
+	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
+	hostileCaseName = "plans/valid-hostile-controls.json"
 )
 
 var corpusCreated = time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
 
+// corpusReasons is the fixed vocabulary: every refused file carries one of
+// these, and both sides map their own errors onto it.
+var corpusReasons = map[string]bool{
+	"not_canonical":    true,
+	"unknown_key":      true,
+	"missing_key":      true,
+	"has_approval":     true,
+	"digest_mismatch":  true,
+	"bad_field":        true,
+	"duplicate_key":    true,
+	"invalid_utf8":     true,
+	"too_large":        true,
+	"short":            true,
+	"trailing":         true,
+	"unknown_kind":     true,
+	"unsupported_tool": true,
+}
+
 // corpusCase is one file of the corpus and what both parsers must do with it.
+// reason is empty exactly when the file is accepted.
 type corpusCase struct {
 	accept     bool
 	data       []byte
 	digest     string
 	projection string
+	reason     string
 }
 
 // corpusManifestEntry is one row of manifest.json.
@@ -54,6 +82,7 @@ type corpusManifestEntry struct {
 	SHA256     string `json:"sha256"`
 	Digest     string `json:"digest"`
 	Projection string `json:"projection"`
+	Reason     string `json:"reason"`
 }
 
 // corpusManifest lists every corpus file so the Swift test can read the corpus
@@ -63,10 +92,33 @@ type corpusManifest struct {
 	Files   []corpusManifestEntry `json:"files"`
 }
 
+// hostileControls is the summary and undo of the case the hostile-character test
+// names: every character the canonical writer must carry through, in order.
+const hostileControls = "\n\r\t\b\f\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u000b\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f\u007f\u2028\u2029<&>\u202e\u200b\U0001F600"
+
+// hostileCharacters is every character the hostile case must hold.
+func hostileCharacters() []string {
+	out := []string{"\n", "\r", "\t", "\b", "\f", "<", ">", "&", "\u007f", "\u2028", "\u2029", "\u202e", "\u200b", "\U0001F600"}
+	for r := rune(0); r <= 0x1f; r++ {
+		out = append(out, string(r))
+	}
+	return out
+}
+
+// hostileTags is the largest tag set a plan may carry, named without a device
+// name: the corpus must exercise sorting and the size limit, not a device.
+func hostileTags() []string {
+	tags := make([]string, 0, 32)
+	for i := 0; i < 32; i++ {
+		tags = append(tags, fmt.Sprintf("tag:t%02d", i))
+	}
+	return tags
+}
+
 // corpusPlan builds and seals one device_set_tags plan through the production
 // path: plan.Seal computes the digest, and executor.SealedBytes writes the
 // bytes the executor saves and the helper parses.
-func corpusPlan(t *testing.T, id, context, summary, undo, tier string, effects, current, desired []string) plan.Plan {
+func corpusPlan(t *testing.T, id, context, summary, undo, tier string, effects, current, desired, flags []string) plan.Plan {
 	t.Helper()
 	args, err := plan.Canonical(struct {
 		Device string   `json:"device"`
@@ -79,6 +131,9 @@ func corpusPlan(t *testing.T, id, context, summary, undo, tier string, effects, 
 	if err != nil {
 		t.Fatalf("encode pre-image: %v", err)
 	}
+	if flags == nil {
+		flags = []string{}
+	}
 	p := plan.Plan{
 		Version:           plan.Version,
 		ID:                id,
@@ -88,7 +143,7 @@ func corpusPlan(t *testing.T, id, context, summary, undo, tier string, effects, 
 		Created:           corpusCreated,
 		Expires:           corpusCreated.Add(24 * time.Hour),
 		EffectiveTier:     tier,
-		Flags:             []string{},
+		Flags:             flags,
 		RequiresSignature: false,
 		Steps: []plan.Step{{
 			Tool:         "device_set_tags",
@@ -133,24 +188,21 @@ func sealed(t *testing.T, p plan.Plan) []byte {
 	return data
 }
 
-// hostileTags is the largest tag set a plan may carry, named without a device
-// name: the corpus must exercise sorting and the size limit, not a device.
-func hostileTags() []string {
-	tags := make([]string, 0, 32)
-	for i := 0; i < 32; i++ {
-		tags = append(tags, fmt.Sprintf("tag:t%02d", i))
-	}
-	return tags
+// rawFrame returns payload behind the 4-byte big-endian length prefix.
+func rawFrame(payload []byte) []byte {
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
+	return frame
 }
 
-// corpusCases builds every file except the manifest.
-func corpusCases(t *testing.T) map[string]corpusCase {
+// planCases builds the accepted plans.
+func planCases(t *testing.T) map[string]corpusCase {
 	t.Helper()
 	cases := make(map[string]corpusCase)
-
 	valid := []struct {
 		name, id, context, summary, undo, tier string
-		effects, current, desired              []string
+		effects, current, desired, flags       []string
 	}{
 		{
 			name: "valid-narrowing", id: "000000000001", context: "prod",
@@ -201,9 +253,31 @@ func corpusCases(t *testing.T) map[string]corpusCase {
 			effects: []string{"access_revoke"},
 			current: []string{"tag:a"}, desired: []string{"tag:a"},
 		},
+		{
+			name: "valid-hostile-controls", id: "000000000008", context: "prod",
+			summary: "Set tags " + hostileControls,
+			undo:    "restore " + hostileControls, tier: "escalation",
+			effects: []string{"access_grant"},
+			current: []string{"tag:a"}, desired: []string{"tag:a", "tag:b"},
+		},
+		{
+			name: "valid-flags", id: "00000000000a", context: "prod",
+			summary: "Set tags on device " + corpusDevice + " to tag:a",
+			undo:    "restore_pre_image", tier: "reversible",
+			effects: []string{"access_revoke"},
+			current: []string{"tag:a"}, desired: []string{"tag:a"},
+			flags: []string{"manual", "reviewed"},
+		},
+		{
+			name: "valid-empty-tags", id: "00000000000b", context: "prod",
+			summary: "Remove every tag from device " + corpusDevice,
+			undo:    "restore_pre_image", tier: "escalation",
+			effects: []string{"access_revoke"},
+			current: []string{"tag:a", "tag:b"}, desired: []string{},
+		},
 	}
 	for _, c := range valid {
-		p := corpusPlan(t, c.id, c.context, c.summary, c.undo, c.tier, c.effects, c.current, c.desired)
+		p := corpusPlan(t, c.id, c.context, c.summary, c.undo, c.tier, c.effects, c.current, c.desired, c.flags)
 		cases["plans/"+c.name+".json"] = corpusCase{
 			accept:     true,
 			data:       sealed(t, p),
@@ -211,103 +285,133 @@ func corpusCases(t *testing.T) map[string]corpusCase {
 			projection: p.Steps[0].Precondition.Value,
 		}
 	}
+	return cases
+}
 
-	base := corpusPlan(t, "000000000008", "prod",
+// tamperedPlans derives the refused plan files from one sealed widening plan.
+// Each copy changes the bytes without sealing them again, and the reason names
+// the one defect the bytes show: a canonical file with one member too many or
+// too few, a digest that no longer covers the plan, or bytes that are not the
+// canonical spelling at all.
+func tamperedPlans(t *testing.T, cases map[string]corpusCase) {
+	t.Helper()
+	base := corpusPlan(t, "000000000009", "prod",
 		"Set tags on device "+corpusDevice+" to tag:a, tag:b", "restore_pre_image", "escalation",
-		[]string{"access_grant"}, []string{"tag:a"}, []string{"tag:a", "tag:b"})
-	for name, data := range tampered(t, base) {
-		cases["plans/"+name+".json"] = corpusCase{data: data}
+		[]string{"access_grant"}, []string{"tag:a"}, []string{"tag:a", "tag:b"}, nil)
+	original := sealed(t, base)
+	zeros := "sha256:" + strings.Repeat("0", 64)
+
+	approval := append([]byte(`{"approval":{"approver":"touchid","assurance":"presence","at":"2026-11-29T00:00:00Z","principal":"touchid:0123456789abcdef"},`), original[1:]...)
+	result := bytes.Replace(original, []byte(`,"steps":[`),
+		[]byte(`,"results":[{"detail":"applied by hand","http_status":200,"status":"applied","step":0}],"steps":[`), 1)
+	unknownKey := bytes.Replace(original, []byte(`,"tailnet_id":`), []byte(`,"surprise":true,"tailnet_id":`), 1)
+	spaced := bytes.Replace(original, []byte(`"context":"prod"`), []byte(`"context": "prod"`), 1)
+	duplicated := append([]byte(`{"context":"prod",`), original[1:]...)
+	invalidUTF8 := bytes.Replace(original, []byte(`"summary":"S`), []byte("\"summary\":\"\xff"), 1)
+	digestChanged := bytes.Replace(original, []byte(base.Digest), []byte(zeros), 1)
+	missingKey := bytes.Replace(original, []byte(`"flags":[],`), nil, 1)
+	badField := bytes.Replace(original, []byte(`"version":2`), []byte(`"version":3`), 1)
+
+	for name, c := range map[string]corpusCase{
+		"tampered-approval":      {data: approval, reason: "has_approval"},
+		"tampered-results":       {data: result, reason: "has_approval"},
+		"tampered-unknown-key":   {data: unknownKey, reason: "unknown_key"},
+		"tampered-whitespace":    {data: spaced, reason: "not_canonical"},
+		"tampered-duplicate-key": {data: duplicated, reason: "duplicate_key"},
+		"tampered-invalid-utf8":  {data: invalidUTF8, reason: "invalid_utf8"},
+		"tampered-digest":        {data: digestChanged, reason: "digest_mismatch"},
+		"tampered-missing-key":   {data: missingKey, reason: "missing_key"},
+		"tampered-bad-field":     {data: badField, reason: "bad_field"},
+	} {
+		if !bytes.Equal(c.data, original) {
+			cases["plans/"+name+".json"] = c
+		}
+	}
+}
+
+// frameCases builds the wire frames: the accepted ones through approver.Encode,
+// so their bytes are exactly what the codec writes, and the refused ones by
+// hand, each showing the one defect its reason names.
+func frameCases(t *testing.T) map[string]corpusCase {
+	t.Helper()
+	cases := make(map[string]corpusCase)
+	accepted := []struct {
+		name string
+		kind approver.Kind
+		body string
+	}{
+		{"hello", approver.KindHello, `null`},
+		{"hello-empty-body", approver.KindHello, `{}`},
+		{"approve", approver.KindApprove, `{"device":"nAAAA11CNTRL","n":1.0,"nested":[[null,true],{"k":"v"}],"note":"\b\f\u2028\u2029<&>\u202e\u200b\u007f😀","tags":["tag:a"]}`},
+		{"result", approver.KindResult, `[1.0,-0,1e10,1E+2,123456789012345678901234567890]`},
+		{"result-null", approver.KindResult, `null`},
+		{"cancel", approver.KindCancel, `[]`},
+		{"public-keys", approver.KindPublicKeys, `[{"class":"biometric","x963":"BAAAA11CNTRL"}]`},
+		{"public-keys-empty", approver.KindPublicKeys, `[]`},
+		{"audit-query", approver.KindAuditQuery, `{"since":123}`},
+		{"audit-reply", approver.KindAuditReply, `[null,true,false,"x",[],{}]`},
+	}
+	for _, f := range accepted {
+		frame, err := approver.Encode(approver.Frame{Kind: f.kind, Body: json.RawMessage(f.body)})
+		if err != nil {
+			t.Fatalf("encode frame %s: %v", f.name, err)
+		}
+		cases["frames/"+f.name+".bin"] = corpusCase{accept: true, data: frame}
 	}
 
-	frames := map[string][]byte{}
-	var hello []byte
-	for _, kind := range []approver.Kind{
-		approver.KindHello,
-		approver.KindApprove,
-		approver.KindResult,
-		approver.KindCancel,
-		approver.KindPublicKeys,
-		approver.KindAuditQuery,
-		approver.KindAuditReply,
-	} {
-		frame, err := approver.Encode(approver.Frame{Kind: kind, Body: json.RawMessage(`{"seq":1}`)})
-		if err != nil {
-			t.Fatalf("encode frame %s: %v", kind, err)
-		}
-		if kind == approver.KindHello {
-			hello = frame
-		}
-		frames["frames/"+string(kind)+".json"] = frame
+	big, err := approver.Encode(approver.Frame{
+		Kind: approver.KindHello,
+		Body: json.RawMessage(`"` + strings.Repeat("a", approver.MaxFrame-frameWrapper) + `"`),
+	})
+	if err != nil {
+		t.Fatalf("encode the MaxFrame frame: %v", err)
 	}
-	over := make([]byte, 4)
-	binary.BigEndian.PutUint32(over, uint32(approver.MaxFrame+1))
-	frames["frames/oversize.json"] = over
-	frames["frames/short.json"] = hello[:len(hello)-1]
-	frames["frames/trailing.json"] = append(append([]byte{}, hello...), 'x')
-	payload := []byte(`{"body":{},"kind":"unknown"}`)
-	unknown := make([]byte, 4+len(payload))
-	binary.BigEndian.PutUint32(unknown, uint32(len(payload)))
-	copy(unknown[4:], payload)
-	frames["frames/unknown-kind.json"] = unknown
-	for name, data := range frames {
-		accept := strings.HasPrefix(name, "frames/hello.json") ||
-			strings.HasPrefix(name, "frames/approve.json") ||
-			strings.HasPrefix(name, "frames/result.json") ||
-			strings.HasPrefix(name, "frames/cancel.json") ||
-			strings.HasPrefix(name, "frames/public_keys.json") ||
-			strings.HasPrefix(name, "frames/audit_query.json") ||
-			strings.HasPrefix(name, "frames/audit_reply.json")
-		cases[name] = corpusCase{accept: accept, data: data}
+	if len(big) != 4+approver.MaxFrame {
+		t.Fatalf("the MaxFrame frame is %d bytes, want %d", len(big), 4+approver.MaxFrame)
+	}
+	cases["frames/max-payload.bin"] = corpusCase{accept: true, data: big}
+
+	hello, err := approver.Encode(approver.Frame{Kind: approver.KindHello, Body: json.RawMessage(`null`)})
+	if err != nil {
+		t.Fatalf("encode the hello frame: %v", err)
+	}
+	over := make([]byte, 4+approver.MaxFrame+1)
+	binary.BigEndian.PutUint32(over[:4], uint32(approver.MaxFrame+1))
+	for i := 4; i < len(over); i++ {
+		over[i] = 'a'
+	}
+	refused := []struct {
+		name   string
+		data   []byte
+		reason string
+	}{
+		{"over-limit", over, "too_large"},
+		{"short", hello[:len(hello)-1], "short"},
+		{"trailing", append(append([]byte{}, hello...), 'x'), "trailing"},
+		{"unknown-kind", rawFrame([]byte(`{"body":{},"kind":"unknown"}`)), "unknown_kind"},
+		{"duplicate-kind", rawFrame([]byte(`{"body":{},"kind":"hello","kind":"result"}`)), "duplicate_key"},
+		{"case-variant", rawFrame([]byte(`{"Body":{},"kind":"hello"}`)), "not_canonical"},
+		{"bom-key", rawFrame([]byte("{\"body\":{},\"\ufeffkind\":\"hello\"}")), "not_canonical"},
+		{"whitespace", rawFrame([]byte(`{"body":{}, "kind":"hello"}`)), "not_canonical"},
+		{"invalid-utf8", rawFrame([]byte("{\"body\":\"\xff\",\"kind\":\"hello\"}")), "invalid_utf8"},
+		{"unknown-member", rawFrame([]byte(`{"body":{},"extra":1,"kind":"hello"}`)), "not_canonical"},
+		{"second-value", rawFrame([]byte(`{"body":{},"kind":"hello"}{"body":{},"kind":"hello"}`)), "not_canonical"},
+	}
+	for _, f := range refused {
+		cases["frames/"+f.name+".bin"] = corpusCase{data: f.data, reason: f.reason}
 	}
 	return cases
 }
 
-// tampered derives the refused plan files from one sealed widening plan. Each
-// copy changes the bytes without sealing them again, except that a second step
-// is inserted and the stale digest no longer covers the plan.
-func tampered(t *testing.T, base plan.Plan) map[string][]byte {
+// corpusCases builds every file except the manifest.
+func corpusCases(t *testing.T) map[string]corpusCase {
 	t.Helper()
-	original := sealed(t, base)
-	zeros := "sha256:" + strings.Repeat("0", 64)
-
-	oneByte := bytes.Replace(original, []byte(`"prod"`), []byte(`"proe"`), 1)
-	digestChanged := bytes.Replace(original, []byte(base.Digest), []byte(zeros), 1)
-
-	reordered := bytes.Replace(original,
-		[]byte(`"context":"prod","created":"2026-11-29T00:00:00Z"`),
-		[]byte(`"created":"2026-11-29T00:00:00Z","context":"prod"`), 1)
-	spaced := make([]byte, 0, len(original)+1)
-	spaced = append(spaced, original[:2]...)
-	spaced = append(spaced, ' ')
-	spaced = append(spaced, original[2:]...)
-
-	duplicatedKey := append([]byte(`{"context":"prod",`), original[1:]...)
-	unknownKey := append([]byte(`{"surprise":true,`), original[1:]...)
-	approval := append([]byte(`{"approval":{"approver":"touchid","principal":"touchid:0123456789abcdef","assurance":"presence","at":"2026-11-29T00:00:00Z"},`), original[1:]...)
-
-	stepsStart := bytes.Index(original, []byte(`"steps":[`))
-	stepsEnd := bytes.Index(original[stepsStart:], []byte(`],"tailnet_id":`))
-	if stepsStart < 0 || stepsEnd < 0 {
-		t.Fatal("the base plan has no steps member to duplicate")
+	cases := planCases(t)
+	tamperedPlans(t, cases)
+	for name, c := range frameCases(t) {
+		cases[name] = c
 	}
-	stepsEnd += stepsStart
-	elem := original[stepsStart+len(`"steps":[`) : stepsEnd]
-	secondStep := make([]byte, 0, len(original)+len(elem)+1)
-	secondStep = append(secondStep, original[:stepsEnd]...)
-	secondStep = append(secondStep, ',')
-	secondStep = append(secondStep, elem...)
-	secondStep = append(secondStep, original[stepsEnd:]...)
-
-	return map[string][]byte{
-		"tampered-one-byte":      oneByte,
-		"tampered-digest":        digestChanged,
-		"tampered-key-reordered": reordered,
-		"tampered-space":         spaced,
-		"tampered-duplicate-key": duplicatedKey,
-		"tampered-unknown-key":   unknownKey,
-		"tampered-approval":      approval,
-		"tampered-second-step":   secondStep,
-	}
+	return cases
 }
 
 // corpusManifestBytes renders manifest.json from the cases, sorted by path, so
@@ -325,10 +429,10 @@ func corpusManifestBytes(t *testing.T, cases map[string]corpusCase) []byte {
 		sum := sha256.Sum256(c.data)
 		entries = append(entries, corpusManifestEntry{
 			File: path, Accept: c.accept, SHA256: hex.EncodeToString(sum[:]),
-			Digest: c.digest, Projection: c.projection,
+			Digest: c.digest, Projection: c.projection, Reason: c.reason,
 		})
 	}
-	data, err := plan.Canonical(corpusManifest{Version: 1, Files: entries})
+	data, err := plan.Canonical(corpusManifest{Version: corpusVersion, Files: entries})
 	if err != nil {
 		t.Fatalf("encode manifest: %v", err)
 	}
@@ -409,10 +513,20 @@ func readManifest(t *testing.T) corpusManifest {
 	if err := decoder.Decode(&manifest); err != nil {
 		t.Fatalf("decode manifest: %v", err)
 	}
-	if manifest.Version != 1 {
-		t.Fatalf("manifest version = %d, want 1", manifest.Version)
+	if manifest.Version != corpusVersion {
+		t.Fatalf("manifest version = %d, want %d", manifest.Version, corpusVersion)
 	}
 	return manifest
+}
+
+// readCorpusFile reads one manifest file.
+func readCorpusFile(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(corpusDir, filepath.FromSlash(name)))
+	if err != nil {
+		t.Fatalf("read %s: %v (run with -update)", name, err)
+	}
+	return data
 }
 
 // TestConformanceCorpus checks the committed corpus against the generator and
@@ -441,12 +555,7 @@ func TestConformanceCorpus(t *testing.T) {
 
 	// The committed bytes are what this build generates.
 	for _, path := range sortedCorpusPaths(generated) {
-		want := generated[path]
-		got, err := os.ReadFile(filepath.Join(corpusDir, filepath.FromSlash(path)))
-		if err != nil {
-			t.Fatalf("read %s: %v (run with -update)", path, err)
-		}
-		if !bytes.Equal(got, want) {
+		if got := readCorpusFile(t, path); !bytes.Equal(got, generated[path]) {
 			t.Errorf("%s is stale; run go test ./internal/approver -run TestConformanceCorpus -update", path)
 		}
 	}
@@ -464,6 +573,9 @@ func TestConformanceCorpus(t *testing.T) {
 	}
 
 	manifest := readManifest(t)
+	if len(manifest.Files) < minCorpusFiles {
+		t.Errorf("manifest lists %d files, want at least %d", len(manifest.Files), minCorpusFiles)
+	}
 	if len(manifest.Files) != len(generated)-1 {
 		t.Errorf("manifest lists %d files, want %d", len(manifest.Files), len(generated)-1)
 	}
@@ -473,14 +585,16 @@ func TestConformanceCorpus(t *testing.T) {
 			t.Errorf("manifest lists %s twice", entry.File)
 		}
 		seen[entry.File] = true
-		data, err := os.ReadFile(filepath.Join(corpusDir, filepath.FromSlash(entry.File)))
-		if err != nil {
-			t.Errorf("read %s: %v", entry.File, err)
-			continue
-		}
+		data := readCorpusFile(t, entry.File)
 		sum := sha256.Sum256(data)
 		if got := hex.EncodeToString(sum[:]); got != entry.SHA256 {
 			t.Errorf("%s sha256 = %s, manifest says %s", entry.File, got, entry.SHA256)
+		}
+		if entry.Accept != (entry.Reason == "") {
+			t.Errorf("%s: accept is %v and reason is %q", entry.File, entry.Accept, entry.Reason)
+		}
+		if !entry.Accept && !corpusReasons[entry.Reason] {
+			t.Errorf("%s is refused for %q, which is not in the vocabulary", entry.File, entry.Reason)
 		}
 		switch {
 		case strings.HasPrefix(entry.File, "plans/"):
@@ -540,13 +654,268 @@ func TestCorpusIsDeterministic(t *testing.T) {
 		if !bytes.Equal(a, b) {
 			t.Errorf("%s differs between two generations", path)
 		}
-		committed, err := os.ReadFile(filepath.Join(corpusDir, filepath.FromSlash(path)))
-		if err != nil {
-			t.Errorf("read committed %s: %v (run with -update)", path, err)
-			continue
-		}
-		if !bytes.Equal(a, committed) {
-			t.Errorf("committed %s differs from a fresh generation; run with -update", path)
+		if committed := readCorpusFile(t, path); !bytes.Equal(a, committed) {
+			t.Errorf("committed %s differs from a fresh generation; run -update", path)
 		}
 	}
+}
+
+// TestCorpusHoldsTheHostileCharacters proves the named accepted plan carries
+// every character the canonical writer must survive: the escaping rules are only
+// tested by bytes that need them.
+func TestCorpusHoldsTheHostileCharacters(t *testing.T) {
+	p, err := loadSealedPlan(t, readCorpusFile(t, hostileCaseName))
+	if err != nil {
+		t.Fatalf("%s is refused by Go: %v", hostileCaseName, err)
+	}
+	if len(p.Steps) != 1 {
+		t.Fatalf("%s has %d steps, want one", hostileCaseName, len(p.Steps))
+	}
+	for _, character := range hostileCharacters() {
+		if !strings.Contains(p.Steps[0].Summary, character) {
+			t.Errorf("the summary of %s does not hold U+%04X", hostileCaseName, []rune(character)[0])
+		}
+		if !strings.Contains(p.Steps[0].Undo, character) {
+			t.Errorf("the undo of %s does not hold U+%04X", hostileCaseName, []rune(character)[0])
+		}
+	}
+}
+
+// TestCorpusReasonsAreSpecific proves each refused file shows the defect its
+// reason names: a file refused as unknown_key is canonical and carries a key the
+// schema does not have, a duplicate_key file carries the same key twice, and so
+// on. A reason that any malformed file could earn would let the two parsers
+// disagree without the corpus noticing.
+func TestCorpusReasonsAreSpecific(t *testing.T) {
+	manifest := readManifest(t)
+	refused := 0
+	for _, entry := range manifest.Files {
+		if entry.Accept {
+			continue
+		}
+		refused++
+		data := readCorpusFile(t, entry.File)
+		if !reasonHolds(entry.File, data, entry.Reason) {
+			t.Errorf("%s is refused for %s, and its bytes do not show that defect", entry.File, entry.Reason)
+		}
+	}
+	if refused == 0 {
+		t.Fatal("the corpus holds no refused file")
+	}
+}
+
+// reasonHolds reports whether data shows the defect reason names.
+func reasonHolds(file string, data []byte, reason string) bool {
+	if strings.HasPrefix(file, "frames/") {
+		return frameReasonHolds(data, reason)
+	}
+	return planReasonHolds(data, reason)
+}
+
+// planReasonHolds reports whether a plan file shows the named defect.
+func planReasonHolds(data []byte, reason string) bool {
+	switch reason {
+	case "invalid_utf8":
+		return !utf8.Valid(data)
+	case "duplicate_key":
+		return hasDuplicateKey(data)
+	case "not_canonical":
+		canonical, err := canonicalSpelling(data)
+		return err != nil || !bytes.Equal(canonical, data)
+	case "unknown_key", "missing_key", "has_approval", "digest_mismatch", "bad_field":
+		canonical, err := canonicalSpelling(data)
+		if err != nil || !bytes.Equal(canonical, data) {
+			return false
+		}
+		keys, err := rootKeys(data)
+		if err != nil {
+			return false
+		}
+		switch reason {
+		case "unknown_key":
+			for key := range keys {
+				if !planRootKeys[key] {
+					return true
+				}
+			}
+			return false
+		case "missing_key":
+			for key := range requiredPlanKeys {
+				if !keys[key] {
+					return true
+				}
+			}
+			return false
+		case "has_approval":
+			return keys["approval"] || keys["results"]
+		case "digest_mismatch":
+			var p plan.Plan
+			if err := json.Unmarshal(data, &p); err != nil {
+				return false
+			}
+			want, err := plan.Digest(p)
+			return err == nil && p.Digest != want
+		case "bad_field":
+			var head struct {
+				Version int `json:"version"`
+			}
+			if err := json.Unmarshal(data, &head); err != nil {
+				return false
+			}
+			return head.Version != plan.Version
+		}
+	}
+	return false
+}
+
+// frameReasonHolds reports whether a frame shows the named defect.
+func frameReasonHolds(data []byte, reason string) bool {
+	if len(data) < 4 {
+		return reason == "short"
+	}
+	length := binary.BigEndian.Uint32(data[:4])
+	payload := data[4:]
+	switch reason {
+	case "too_large":
+		return length > approver.MaxFrame
+	case "short":
+		return length <= approver.MaxFrame && uint64(len(payload)) < uint64(length)
+	case "trailing":
+		return uint64(len(payload)) > uint64(length)
+	case "invalid_utf8":
+		return !utf8.Valid(payload)
+	case "duplicate_key":
+		return hasDuplicateKey(payload)
+	case "not_canonical":
+		canonical, err := canonicalSpelling(payload)
+		if err != nil || !bytes.Equal(canonical, payload) {
+			return true
+		}
+		// A member outside the frame's schema is canonical as generic JSON but
+		// not as a frame: both parsers refuse it, and it has no reason of its
+		// own in the vocabulary.
+		keys, err := rootKeys(payload)
+		if err != nil {
+			return false
+		}
+		for key := range keys {
+			if key != "body" && key != "kind" {
+				return true
+			}
+		}
+		return false
+	case "unknown_kind":
+		var wire struct {
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal(payload, &wire); err != nil {
+			return false
+		}
+		return !knownFrameKind(wire.Kind)
+	}
+	return false
+}
+
+// knownFrameKind reports whether kind is in the protocol's closed set.
+func knownFrameKind(kind string) bool {
+	switch approver.Kind(kind) {
+	case approver.KindHello, approver.KindApprove, approver.KindResult, approver.KindCancel,
+		approver.KindPublicKeys, approver.KindAuditQuery, approver.KindAuditReply:
+		return true
+	}
+	return false
+}
+
+// planRootKeys is the sealed plan's root schema, approval and results included
+// so that their presence reads as has_approval rather than unknown_key.
+var planRootKeys = map[string]bool{
+	"version": true, "id": true, "context": true, "tailnet_id": true,
+	"requester": true, "created": true, "expires": true, "effective_tier": true,
+	"flags": true, "requires_signature": true, "steps": true, "digest": true,
+	"approval": true, "results": true,
+}
+
+// requiredPlanKeys is the root schema a sealed plan must carry.
+var requiredPlanKeys = map[string]bool{
+	"version": true, "id": true, "context": true, "tailnet_id": true,
+	"requester": true, "created": true, "expires": true, "effective_tier": true,
+	"flags": true, "requires_signature": true, "steps": true, "digest": true,
+}
+
+// canonicalSpelling re-encodes one JSON value the way plan.Canonical writes it,
+// keeping number spellings, so a difference from the file is its non-canonical
+// spelling (whitespace, key order or escaping).
+func canonicalSpelling(data []byte) ([]byte, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return plan.Canonical(value)
+}
+
+// rootKeys reads a plan file's root member names.
+func rootKeys(data []byte) (map[string]bool, error) {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return nil, err
+	}
+	keys := make(map[string]bool, len(members))
+	for key := range members {
+		keys[key] = true
+	}
+	return keys, nil
+}
+
+// hasDuplicateKey reports whether one JSON value repeats an object key at any
+// depth, which encoding/json silently resolves to the last value.
+func hasDuplicateKey(data []byte) bool {
+	duplicate, err := scanForDuplicate(json.NewDecoder(bytes.NewReader(data)))
+	return err == nil && duplicate
+}
+
+func scanForDuplicate(decoder *json.Decoder) (bool, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return false, err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return false, nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return false, err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return false, fmt.Errorf("an object key is not a string")
+			}
+			if seen[key] {
+				return true, nil
+			}
+			seen[key] = true
+			duplicate, err := scanForDuplicate(decoder)
+			if err != nil || duplicate {
+				return duplicate, err
+			}
+		}
+		_, err := decoder.Token()
+		return false, err
+	case '[':
+		for decoder.More() {
+			duplicate, err := scanForDuplicate(decoder)
+			if err != nil || duplicate {
+				return duplicate, err
+			}
+		}
+		_, err := decoder.Token()
+		return false, err
+	}
+	return false, nil
 }
