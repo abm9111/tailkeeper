@@ -516,4 +516,11 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestChildSendsNothingWhenItsIntentLineIsWithheld` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestChildReportsAResultLineItCouldNotWrite` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestKillProcessGroupHandlesAnExitedChild` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestDarwinCdhashRequirementAccepts` (`internal/approver`): the helper check runs the macOS code-signing tool against a live process, which Windows does not have.
+- `TestDarwinProductionRequirementRefusesAdHoc` (`internal/approver`): the helper check runs the macOS code-signing tool against a live process, which Windows does not have.
+- `TestDarwinUnhardenedRefused` (`internal/approver`): the helper check runs the macOS code-signing tool against a live process, which Windows does not have.
+- `TestDarwinWrongIdentifierRefused` (`internal/approver`): the helper check runs the macOS code-signing tool against a live process, which Windows does not have.
+- `TestDarwinExitedPidRefused` (`internal/approver`): the helper check runs the macOS code-signing tool against a live process, which Windows does not have.
+- `TestExecRunnerRefusesRelativePath` (`internal/approver`): the test exercises the Darwin-only code-signing runner, which Windows does not have.
+- `TestExecRunnerReportsExitCode` (`internal/approver`): the test exercises the Darwin-only code-signing runner, which Windows does not have.
 <!-- windows-excluded:end -->
