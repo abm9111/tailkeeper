@@ -658,3 +658,20 @@ func TestReplacePrivateFallsBackWhenRenameIsRefused(t *testing.T) {
 		t.Error("replacePrivate reported success over a target it could not replace")
 	}
 }
+
+// R7: an approval that used the password-as-presence opt-in records it, and an
+// approval without it records nothing.
+func TestAuditFieldsRecordPasswordAsPresence(t *testing.T) {
+	requireCoverPkgGate(t)
+	p := testPlan(t)
+	on := AuditFields(p, Approval{Approver: "touchid", Principal: "touchid:0123456789abcdef",
+		Assurance: "presence", PasswordAsPresence: true})
+	if got, ok := on["passwordAsPresence"]; !ok || got != true {
+		t.Errorf("AuditFields[passwordAsPresence] = %v, present %v, want true", got, ok)
+	}
+	off := AuditFields(p, Approval{Approver: "touchid", Principal: "touchid:0123456789abcdef",
+		Assurance: "presence"})
+	if got, ok := off["passwordAsPresence"]; ok {
+		t.Errorf("AuditFields carries passwordAsPresence %v for an approval without it", got)
+	}
+}

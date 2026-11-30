@@ -226,3 +226,53 @@ func TestLookalikeApproverNamesRefused(t *testing.T) {
 	err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
 	_ = wantCode(t, err, tkerr.ApprovalDenied)
 }
+
+// R7: the password-as-presence flag is meaningful only on a touchid approval
+// at presence assurance. Any other approval that reports it is refused before
+// the assurance is compared.
+func TestGateRefusesMisplacedPasswordAsPresence(t *testing.T) {
+	for name, a := range map[string]plan.Approval{
+		"signature approver": {Approver: "signature", Principal: "owner@example.com",
+			Assurance: "presence", PasswordAsPresence: true},
+		"touchid session": {Approver: "touchid", Principal: "touchid:0123456789abcdef",
+			Assurance: "session", PasswordAsPresence: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := gate.Check(approved(), a, now, config.Gate{}, t.TempDir())
+			e := wantCode(t, err, tkerr.ApprovalDenied)
+			if !strings.Contains(e.Message, "password-as-presence") {
+				t.Errorf("message %q does not name password-as-presence", e.Message)
+			}
+		})
+	}
+}
+
+// A presence minimum refuses a key-P approval that carries session assurance.
+// The contrast, a flagged presence approval, is the one only the new code
+// accepts, so this test fails before the flag exists.
+func TestGateTouchIDSessionRefusedOnPresenceTier(t *testing.T) {
+	cfg := config.Gate{MinAssurance: map[string]string{"escalation": config.AssurancePresence}}
+	a := touchIDApproval()
+	a.Assurance = "session"
+	err := gate.Check(approved(), a, now, cfg, t.TempDir())
+	e := wantCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "below the minimum") {
+		t.Errorf("message %q does not say the approval's assurance is below the minimum", e.Message)
+	}
+	a.Assurance = "presence"
+	a.PasswordAsPresence = true
+	if err := gate.Check(approved(), a, now, cfg, t.TempDir()); err != nil {
+		t.Errorf("Check with password-as-presence = %v, want nil", err)
+	}
+}
+
+// R7: a key-P approval that the helper's opt-in let through arrives as presence
+// assurance with the flag, and it satisfies a presence tier.
+func TestGateTouchIDPasswordAsPresenceAcceptedOnPresenceTier(t *testing.T) {
+	a := touchIDApproval()
+	a.PasswordAsPresence = true
+	cfg := config.Gate{MinAssurance: map[string]string{"escalation": config.AssurancePresence}}
+	if err := gate.Check(approved(), a, now, cfg, t.TempDir()); err != nil {
+		t.Fatalf("Check = %v, want nil", err)
+	}
+}

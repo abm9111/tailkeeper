@@ -75,14 +75,17 @@ type Plan struct {
 }
 
 // Approval records who approved the plan and at what assurance (design §8.2).
-// It is written after the plan is sealed, so the digest does not cover it, and a
-// plan file that carries one is refused on disk: the approval is the signature
-// file beside the plan, checked again by every process that runs it.
+// PasswordAsPresence records that the helper's opt-in let a key-P approval
+// satisfy a presence tier (R7). It is written after the plan is sealed, so the
+// digest does not cover it, and a plan file that carries one is refused on
+// disk: the approval is the signature file beside the plan, checked again by
+// every process that runs it.
 type Approval struct {
-	Approver  string    `json:"approver"`
-	Principal string    `json:"principal"`
-	Assurance string    `json:"assurance"`
-	At        time.Time `json:"at"`
+	Approver           string    `json:"approver"`
+	Principal          string    `json:"principal"`
+	Assurance          string    `json:"assurance"`
+	At                 time.Time `json:"at"`
+	PasswordAsPresence bool      `json:"passwordAsPresence,omitempty"`
 }
 
 // Result records what one step did (design §9.5). It is written after the plan
@@ -463,6 +466,10 @@ func AuditFields(p Plan, a Approval) map[string]any {
 	}
 	if a.Approver != "" {
 		f["approver"], f["principal"], f["assurance"] = a.Approver, a.Principal, a.Assurance
+		// R7: the owner can find every weaker approval afterwards.
+		if a.PasswordAsPresence {
+			f["passwordAsPresence"] = true
+		}
 	}
 	return f
 }

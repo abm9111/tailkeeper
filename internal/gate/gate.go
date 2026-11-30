@@ -99,6 +99,9 @@ func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDi
 			", and a Touch ID approval carries presence or session",
 			"approve the plan with key B (presence) or key P (session)")
 	}
+	if err := checkPasswordAsPresence(a); err != nil {
+		return err
+	}
 	min := MinAssurance(cfg, p.EffectiveTier)
 	minRank, ok := rank[min]
 	if !ok {
@@ -119,4 +122,15 @@ func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDi
 	// approvers, so a plan carrying the signature-required flag is honoured by the
 	// approval above.
 	return nil
+}
+
+// checkPasswordAsPresence refuses the R7 flag anywhere but on a touchid
+// presence approval. A flag on any other approval would record a weaker
+// approval as a stronger one, so it is refused rather than ignored.
+func checkPasswordAsPresence(a plan.Approval) error {
+	if !a.PasswordAsPresence || (a.Approver == "touchid" && a.Assurance == "presence") {
+		return nil
+	}
+	return tkerr.New(tkerr.ApprovalDenied, "the approval reports password-as-presence, and only a touchid approval at presence assurance may",
+		"approve the plan with key P only when the helper's opt-in is on, or with key B")
 }
