@@ -15,12 +15,32 @@ public struct Limits: Codable, Equatable, Sendable {
 
     private var popups: [Date]
     private var suppressedUntil: Date?
+    /// busy is the in-flight mark of one process only: it is never saved, so a
+    /// crash or a failed save cannot lock the helper out of every later popup.
     private var busy: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case popups
+        case suppressedUntil
+    }
 
     public init() {
         popups = []
         suppressedUntil = nil
         busy = false
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        popups = try container.decode([Date].self, forKey: .popups)
+        suppressedUntil = try container.decodeIfPresent(Date.self, forKey: .suppressedUntil)
+        busy = false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(popups, forKey: .popups)
+        try container.encodeIfPresent(suppressedUntil, forKey: .suppressedUntil)
     }
 
     /// check refuses when a popup may not be shown now: one is already in

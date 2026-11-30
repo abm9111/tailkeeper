@@ -137,4 +137,14 @@ final class LimitsTests: XCTestCase {
         let decoded = try JSONDecoder().decode(Limits.self, from: data)
         XCTAssertEqual(decoded, limits)
     }
+
+    func testBusyIsNotPersisted() throws {
+        var limits = Limits()
+        try limits.begin(now: limitsBase)
+        let data = try JSONEncoder().encode(limits)
+        let encoded = String(decoding: data, as: UTF8.self)
+        XCTAssertFalse(encoded.contains("busy"), "the in-flight mark reached the saved state: \(encoded)")
+        var decoded = try JSONDecoder().decode(Limits.self, from: data)
+        try decoded.begin(now: limitsBase)
+    }
 }

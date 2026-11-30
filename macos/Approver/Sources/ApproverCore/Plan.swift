@@ -404,6 +404,10 @@ public enum PlanParser {
               let hour = digits(11, 2), b[13] == 0x3A,
               let minute = digits(14, 2), b[16] == 0x3A,
               let second = digits(17, 2) else { return nil }
+        // A year before the epoch or past four digits cannot be a plan time, and
+        // computing its nanosecond count would trap. Every product below reports
+        // overflow instead, so a far-future year is a bad field, never a crash.
+        guard year >= 1970, year <= 9999 else { return nil }
         guard month >= 1, month <= 12, day >= 1, day <= daysInMonth(year: year, month: month),
               hour <= 23, minute <= 59, second <= 59 else { return nil }
         var index = 19
@@ -439,8 +443,17 @@ public enum PlanParser {
         }
         guard index == b.count else { return nil }
         let dayNumber = Int64(daysFromCivil(year: year, month: month, day: day))
-        let seconds = dayNumber * 86_400 + Int64(hour * 3600 + minute * 60 + second - offset)
-        return seconds * 1_000_000_000 + fraction
+        let daySeconds = dayNumber.multipliedReportingOverflow(by: 86_400)
+        guard !daySeconds.overflow else { return nil }
+        let seconds = daySeconds.partialValue.addingReportingOverflow(
+            Int64(hour * 3600 + minute * 60 + second - offset)
+        )
+        guard !seconds.overflow else { return nil }
+        let nanos = seconds.partialValue.multipliedReportingOverflow(by: 1_000_000_000)
+        guard !nanos.overflow else { return nil }
+        let total = nanos.partialValue.addingReportingOverflow(fraction)
+        guard !total.overflow else { return nil }
+        return total.partialValue
     }
 
     private static func dateFromNanos(_ nanos: Int64) -> Date {

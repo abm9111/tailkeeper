@@ -66,7 +66,7 @@ final class LedgerTests: XCTestCase {
     func testTombstoneKeepsLedgerEpochKillSwitchLimits() throws {
         var state = HelperState()
         try state.record(ledgerEntry())
-        try state.accept(peerEpoch: 3, minimum: 1)
+        try state.admit(peerEpoch: 3, minimum: 1)
         state.killSwitch = true
         try state.limits.begin(now: ledgerBase)
         let before = state
@@ -74,7 +74,7 @@ final class LedgerTests: XCTestCase {
         XCTAssertFalse(state.configured)
         XCTAssertEqual(state.ledger, before.ledger)
         XCTAssertEqual(state.limits, before.limits)
-        XCTAssertEqual(state.highestEpoch, 3)
+        XCTAssertEqual(state.highestEpoch, securityEpoch)
         XCTAssertTrue(state.killSwitch)
     }
 
@@ -114,17 +114,27 @@ final class LedgerTests: XCTestCase {
     func testEpochNeverGoesBack() throws {
         XCTAssertEqual(securityEpoch, 1)
         var state = HelperState()
-        try state.accept(peerEpoch: 2, minimum: 1)
-        XCTAssertEqual(state.highestEpoch, 2)
-        XCTAssertThrowsError(try state.accept(peerEpoch: 1, minimum: 1)) { error in
+        try state.admit(peerEpoch: 1, minimum: 1)
+        XCTAssertEqual(state.highestEpoch, 1)
+        XCTAssertThrowsError(try state.admit(peerEpoch: 0, minimum: 1)) { error in
             XCTAssertEqual(error as? Refusal, .epochTooOld)
         }
-        XCTAssertEqual(state.highestEpoch, 2)
-        try state.accept(peerEpoch: 3, minimum: 1)
-        XCTAssertEqual(state.highestEpoch, 3)
-        XCTAssertThrowsError(try state.accept(peerEpoch: 4, minimum: 5)) { error in
+        XCTAssertEqual(state.highestEpoch, 1)
+        var newer = HelperState()
+        try newer.admit(peerEpoch: 5, minimum: 1)
+        XCTAssertEqual(newer.highestEpoch, securityEpoch, "a newer peer cannot raise the helper past its own epoch")
+        try newer.admit(peerEpoch: 1, minimum: 1)
+        XCTAssertThrowsError(try newer.admit(peerEpoch: 1, minimum: 2)) { error in
             XCTAssertEqual(error as? Refusal, .epochTooOld)
         }
-        XCTAssertEqual(state.highestEpoch, 3)
+    }
+
+    func testNotRunIsNotUsed() throws {
+        var state = HelperState()
+        try state.record(ledgerEntry(outcome: "not_run"))
+        XCTAssertFalse(state.used(planID: "0123456789ab"), "a plan that did not run can be approved again")
+        try state.record(ledgerEntry(outcome: "applied"))
+        XCTAssertTrue(state.used(planID: "0123456789ab"))
+        XCTAssertEqual(state.ledger.map(\.outcome), ["not_run", "applied"])
     }
 }

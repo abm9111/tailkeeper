@@ -66,7 +66,9 @@ public enum Wire {
 
     /// decode reads exactly one frame: the length must match the bytes that
     /// follow, no more and no fewer, and the kind must be one both sides know.
-    /// A missing body reads as null, which is what Go's nil RawMessage encodes.
+    /// Both members are required: Go refuses an object without a body, because
+    /// a re-encoded nil body is null rather than absent, so a missing one is a
+    /// frame this side must refuse too.
     public static func decode(_ bytes: [UInt8]) throws(WireError) -> Frame {
         guard bytes.count >= 4 else { throw .short }
         let length = bytes[0..<4].reduce(0) { ($0 << 8) | Int($1) }
@@ -87,7 +89,7 @@ public enum Wire {
         guard StrictJSON.canonical(value) == payload else { throw .json(.syntax(offset: 0)) }
         guard case let .object(members) = value else { throw .json(.syntax(offset: 0)) }
         var kindText: String?
-        var body: JSONValue = .null
+        var body: JSONValue?
         for member in members {
             switch member.key {
             case "kind":
@@ -99,7 +101,8 @@ public enum Wire {
                 throw .json(.syntax(offset: 0))
             }
         }
-        let text = kindText ?? ""
+        guard let text = kindText else { throw .json(.syntax(offset: 0)) }
+        guard let body else { throw .json(.syntax(offset: 0)) }
         guard let kind = Kind(rawValue: text) else { throw .unknownKind(text) }
         return Frame(kind: kind, body: body)
     }

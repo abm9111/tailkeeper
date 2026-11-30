@@ -468,6 +468,28 @@ final class TailscaleTests: XCTestCase {
         XCTAssertTrue(String(describing: response).contains("200"))
     }
 
+    func testEmptyAccessTokenRefused() async throws {
+        for body in [
+            #"{"access_token":"","expires_in":3600,"token_type":"bearer"}"#,
+            #"{"access_token":null}"#,
+            #"{"expires_in":3600}"#,
+        ] {
+            let transport = TailscaleFakeTransport([response(200, Array(body.utf8))])
+            let client = TailscaleClient(transport: transport)
+            do {
+                _ = try await client.token(
+                    clientID: testClientID,
+                    secret: testClientCredential,
+                    scope: TailscaleClient.readScope,
+                    tags: []
+                )
+                XCTFail("an empty access token was accepted: \(body)")
+            } catch {
+                XCTAssertEqual(error as? TailscaleError, .badBody, body)
+            }
+        }
+    }
+
     func testServerErrorAndBadBodyRefused() async throws {
         let statusTransport = TailscaleFakeTransport([response(500)])
         let statusClient = TailscaleClient(transport: statusTransport)

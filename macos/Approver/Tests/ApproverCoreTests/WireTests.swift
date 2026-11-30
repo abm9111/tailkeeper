@@ -105,10 +105,31 @@ final class WireTests: XCTestCase {
         let payload = Array(#"{"body":{},"kind":"unknown"}"#.utf8)
         XCTAssertEqual(decodeError(prefixed(payload)), .unknownKind("unknown"))
         let missing = Array(#"{"body":{}}"#.utf8)
-        XCTAssertEqual(decodeError(prefixed(missing)), .unknownKind(""))
+        XCTAssertEqual(decodeError(prefixed(missing)), .json(.syntax(offset: 0)))
         let extra = Array(#"{"body":{},"kind":"hello","extra":1}"#.utf8)
         XCTAssertNotNil(decodeError(prefixed(extra)))
         let notAnObject = Array("[1,2]".utf8)
         XCTAssertNotNil(decodeError(prefixed(notAnObject)))
+    }
+
+    func testMissingBodyRefused() {
+        let missingBody = Array(#"{"kind":"hello"}"#.utf8)
+        XCTAssertEqual(
+            decodeError(prefixed(missingBody)),
+            .json(.syntax(offset: 0)),
+            "a frame without a body was accepted"
+        )
+        let missingKind = Array(#"{"body":{}}"#.utf8)
+        XCTAssertEqual(
+            decodeError(prefixed(missingKind)),
+            .json(.syntax(offset: 0)),
+            "a frame without a kind was accepted"
+        )
+        let bodyOnly = Array(#"{"body":null}"#.utf8)
+        XCTAssertEqual(
+            decodeError(prefixed(bodyOnly)),
+            .json(.syntax(offset: 0)),
+            "a frame without a kind was accepted"
+        )
     }
 }

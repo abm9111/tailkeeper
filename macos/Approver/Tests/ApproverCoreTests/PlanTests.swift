@@ -310,4 +310,26 @@ final class PlanTests: XCTestCase {
         XCTAssertEqual(PlanParser.projection(["tag:a", "tag:b"]), expected)
         XCTAssertEqual(String(decoding: canonical, as: UTF8.self), #"["tag:a","tag:b"]"#)
     }
+
+    func testYear2300Refused() {
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue()], created: "2300-11-29T00:00:00Z")),
+            .badField("created")
+        )
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue()], expires: "2300-11-29T00:00:00Z")),
+            .badField("expires")
+        )
+    }
+
+    func testYear0001Refused() {
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue()], created: "0001-11-29T00:00:00Z")),
+            .badField("created")
+        )
+        assertPlanError(
+            sealed(planMembers(steps: [stepValue()], expires: "0001-11-29T00:00:00Z")),
+            .badField("expires")
+        )
+    }
 }

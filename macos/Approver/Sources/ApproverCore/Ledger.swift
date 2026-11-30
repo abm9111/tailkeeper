@@ -42,10 +42,12 @@ public struct HelperState: Codable, Equatable, Sendable {
         configured = true
     }
 
-    /// used reports a plan that has a non-denied outcome: it must never be
-    /// approved again, whatever its digest says.
+    /// used reports a plan that ran or may have run: it must never be approved
+    /// again, whatever its digest says. A denial and a plan that was approved
+    /// but did not run leave it reusable, so the next attempt opens a fresh
+    /// popup.
     public func used(planID: String) -> Bool {
-        ledger.contains { $0.planID == planID && $0.outcome != "denied" }
+        ledger.contains { $0.planID == planID && $0.outcome != "denied" && $0.outcome != "not_run" }
     }
 
     /// record appends an entry. A second non-denied entry for a plan that already
@@ -74,14 +76,5 @@ public struct HelperState: Codable, Equatable, Sendable {
     /// what it ran, its epoch and its limits.
     public mutating func tombstone() {
         configured = false
-    }
-
-    /// accept records a peer's epoch. A peer below the receiver's minimum or below
-    /// the highest epoch this helper has seen is refused; the recorded epoch only
-    /// ever moves forward.
-    public mutating func accept(peerEpoch: Int, minimum: Int) throws(Refusal) {
-        let floor = max(minimum, highestEpoch)
-        guard peerEpoch >= floor else { throw .epochTooOld }
-        highestEpoch = max(highestEpoch, peerEpoch)
     }
 }

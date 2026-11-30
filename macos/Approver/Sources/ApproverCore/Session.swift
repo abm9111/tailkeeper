@@ -41,12 +41,14 @@ public struct Denied: Error, Equatable {
 /// What one approval attempt did. failed(0) is a local failure before or around
 /// the write (a plan that did not parse, a store that failed, a transport that
 /// did not answer); a request that reached Tailscale and was refused carries its
-/// status.
+/// status. notRun is a plan that was approved but never reached the write, so
+/// the plan stays reusable and its next attempt opens a fresh popup.
 public enum Outcome: Equatable, Sendable {
     case applied
     case preconditionFailed
     case failed(Int)
     case outcomeUnknown
+    case notRun
     case denied
     case refused(Refusal)
 }
@@ -125,6 +127,13 @@ public actor ApprovalSession {
         guard !helper.used(planID: plan.id) else {
             try? await state.save(helper)
             return Self.refusedResult(.alreadyUsed)
+        }
+        // A plan whose tags are its own pre-image changes nothing: there is no
+        // line the sheet could show, so it is refused here, before a token is
+        // fetched or a popup slot is spent.
+        guard plan.step.tags != plan.step.preImage else {
+            try? await state.save(helper)
+            return Self.refusedResult(.unsupportedTool)
         }
 
         let now = clock.now()
@@ -237,20 +246,20 @@ public actor ApprovalSession {
         do {
             signature = try await signer.sign(message, keyClass: keyClass)
         } catch {
-            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "failed"))
+            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "not_run"))
             helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return ApprovalResult(outcome: .failed(0), keyClass: keyClass, signature: nil)
+            return ApprovalResult(outcome: .notRun, keyClass: keyClass, signature: nil)
         }
 
         let current: Facts
         do {
             current = try await tailscale.device(plan.step.device, token: readToken)
         } catch {
-            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "failed"))
+            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "not_run"))
             helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return ApprovalResult(outcome: .failed(0), keyClass: keyClass, signature: signature)
+            return ApprovalResult(outcome: .notRun, keyClass: keyClass, signature: signature)
         }
         guard PlanParser.projection(current.currentTags) == plan.step.precondition else {
             try? helper.record(Self.ledgerEntry(
@@ -273,14 +282,10 @@ public actor ApprovalSession {
                 tags: plan.step.tags
             )
         } catch {
-            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "failed"))
+            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "not_run"))
             helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return ApprovalResult(
-                outcome: .failed(Self.status(of: error)),
-                keyClass: keyClass,
-                signature: signature
-            )
+            return ApprovalResult(outcome: .notRun, keyClass: keyClass, signature: signature)
         }
 
         try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "in_flight"))
@@ -400,10 +405,11 @@ public actor ApprovalSession {
         requirement == .biometricOnly ? .biometric : .passcode
     }
 
-    /// A status answer is a refused write; anything the transport threw can
-    /// mean the request landed, so it is unknown.
+    /// A 4xx status is a refused write; a 5xx answer, like anything the
+    /// transport threw, can mean the request landed, so it is unknown.
     private static func postFailure(_ error: Error) -> Outcome {
         if let tailscaleError = error as? TailscaleError, case let .status(code) = tailscaleError {
+            if (500..<600).contains(code) { return .outcomeUnknown }
             return .failed(code)
         }
         return .outcomeUnknown
