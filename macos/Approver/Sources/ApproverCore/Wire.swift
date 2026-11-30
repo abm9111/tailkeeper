@@ -38,8 +38,12 @@ public enum WireError: Error, Equatable {
 
 /// The frame codec both sides speak (R11).
 public enum Wire {
-    /// The largest payload one frame may carry, before the 4-byte length prefix.
-    public static let maxFrame = 64 * 1024
+    /// The largest payload one frame may carry. This is Go's MaxFrame, 64 KiB:
+    /// the 4-byte length prefix is not counted, so a whole frame on the wire may
+    /// be 64 KiB + 4 bytes.
+    public static let maxPayload = 64 * 1024
+    /// The earlier name for maxPayload, kept for callers that already use it.
+    public static let maxFrame = maxPayload
 
     /// encode returns one frame: the length, then the canonical object
     /// {"body":…,"kind":…}. A payload over the limit is refused.
@@ -48,7 +52,7 @@ public enum Wire {
             (key: "body", value: frame.body),
             (key: "kind", value: .string(frame.kind.rawValue)),
         ]))
-        guard payload.count <= maxFrame else { throw .tooLarge }
+        guard payload.count <= maxPayload else { throw .tooLarge }
         let count = payload.count
         var out: [UInt8] = [
             UInt8((count >> 24) & 0xFF),
@@ -66,7 +70,7 @@ public enum Wire {
     public static func decode(_ bytes: [UInt8]) throws(WireError) -> Frame {
         guard bytes.count >= 4 else { throw .short }
         let length = bytes[0..<4].reduce(0) { ($0 << 8) | Int($1) }
-        guard length <= maxFrame else { throw .tooLarge }
+        guard length <= maxPayload else { throw .tooLarge }
         let total = 4 + length
         guard bytes.count >= total else { throw .short }
         guard bytes.count == total else { throw .trailing }

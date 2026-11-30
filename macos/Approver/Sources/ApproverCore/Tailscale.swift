@@ -5,7 +5,8 @@
 
 import Foundation
 
-/// One HTTP request the client builds.
+/// One HTTP request the client builds. Its description names only the method,
+/// the pinned host and the path: headers and body can carry a bearer token.
 public struct HTTPRequest: Equatable, Sendable {
     public let method: String
     public let url: URL
@@ -20,7 +21,26 @@ public struct HTTPRequest: Equatable, Sendable {
     }
 }
 
-/// One HTTP response a transport returns.
+extension HTTPRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "\(method) \(url.host ?? "")\(url.path)"
+    }
+
+    public var debugDescription: String {
+        description
+    }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: ["method": method, "host": url.host ?? "", "path": url.path],
+            displayStyle: .struct
+        )
+    }
+}
+
+/// One HTTP response a transport returns. Its description names only the
+/// status: headers and body can carry a token.
 public struct HTTPResponse: Sendable {
     public let status: Int
     public let headers: [String: String]
@@ -30,6 +50,20 @@ public struct HTTPResponse: Sendable {
         self.status = status
         self.headers = headers
         self.body = body
+    }
+}
+
+extension HTTPResponse: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "HTTP \(status)"
+    }
+
+    public var debugDescription: String {
+        description
+    }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: ["status": status], displayStyle: .struct)
     }
 }
 
@@ -53,8 +87,13 @@ public enum TailscaleError: Error, Equatable {
 public struct TailscaleClient: Sendable {
     /// The only host any request may name (R12).
     public static let host = "api.tailscale.com"
+    /// The scope of the token fetched before the prompt: reading the facts the
+    /// key-class decision needs, and nothing else.
+    public static let readScope = "devices:core:read"
+    /// The scope of the token fetched only after an approval: the one write.
+    public static let writeScope = "devices:core"
 
-    private static let oauthScope = "devices:core"
+    private static let maxBodyBytes = 1024 * 1024
 
     private let transport: Transport
 
@@ -62,15 +101,27 @@ public struct TailscaleClient: Sendable {
         self.transport = transport
     }
 
-    /// token asks for a devices:core token for the client and its tags. The
-    /// form is client_id, client_secret, scope and the space-joined tags.
-    public func token(clientID: String, secret: String, tags: [String]) async throws -> String {
-        let form = [
+    /// token asks for one OAuth token. scope is readScope, which takes no tags
+    /// and only reads, or writeScope, which carries the plan's tags. The body is
+    /// application/x-www-form-urlencoded: space is "+", and "&", "=", "+" and
+    /// "%" are escaped. A read scope with tags, or a scope this client does not
+    /// know, is refused before anything is sent.
+    public func token(clientID: String, secret: String, scope: String, tags: [String]) async throws -> String {
+        guard scope == Self.readScope || scope == Self.writeScope else {
+            throw TailscaleError.refusedRequest("the token scope is not one this client asks for")
+        }
+        guard scope != Self.readScope || tags.isEmpty else {
+            throw TailscaleError.refusedRequest("a read token takes no tags")
+        }
+        var fields = [
+            "grant_type=client_credentials",
             "client_id=" + Self.formEncode(clientID),
             "client_secret=" + Self.formEncode(secret),
-            "scope=" + Self.formEncode(Self.oauthScope),
-            "tags=" + Self.formEncode(tags.joined(separator: " ")),
-        ].joined(separator: "&")
+            "scope=" + Self.formEncode(scope),
+        ]
+        if !tags.isEmpty {
+            fields.append("tags=" + Self.formEncode(tags.joined(separator: " ")))
+        }
         let request = HTTPRequest(
             method: "POST",
             url: try Self.url(path: "/api/v2/oauth/token"),
@@ -78,7 +129,7 @@ public struct TailscaleClient: Sendable {
                 "Accept": "application/json",
                 "Content-Type": "application/x-www-form-urlencoded",
             ],
-            body: Array(form.utf8)
+            body: Array(fields.joined(separator: "&").utf8)
         )
         let response = try await transport.send(request)
         try Self.check(response)
@@ -86,7 +137,8 @@ public struct TailscaleClient: Sendable {
     }
 
     /// device reads the facts the key-class decision uses (R8). The ID must be
-    /// a node ID before it may become part of a path.
+    /// a node ID before it may become part of a path, and the answer must name
+    /// that same node ID in nodeId and carry its user.
     public func device(_ id: String, token: String) async throws -> Facts {
         guard Self.isDeviceID(id) else {
             throw TailscaleError.refusedRequest("the device ID is not a Tailscale node ID")
@@ -141,6 +193,7 @@ public struct TailscaleClient: Sendable {
     }
 
     private static func check(_ response: HTTPResponse) throws(TailscaleError) {
+        guard response.body.count <= maxBodyBytes else { throw .badBody }
         if (300..<400).contains(response.status) {
             throw .redirect
         }
@@ -176,10 +229,18 @@ public struct TailscaleClient: Sendable {
         func member(_ name: String) -> JSONValue? {
             members.first(where: { $0.key == name })?.value
         }
-        guard let idValue = member("id"), case let .string(id) = idValue, id == requestedID else {
+        // nodeId is the Tailscale node ID; the legacy id is a different number
+        // and matching it would accept an answer about another device.
+        guard let nodeValue = member("nodeId"), case let .string(nodeID) = nodeValue,
+              nodeID == requestedID else {
             throw .badBody
         }
         guard let nameValue = member("name"), case let .string(name) = nameValue else {
+            throw .badBody
+        }
+        // A missing user is unknown ownership, which fails closed: the caller
+        // would otherwise treat the device as tagged and take the weaker key.
+        guard let userValue = member("user"), case let .string(user) = userValue else {
             throw .badBody
         }
         var tags: [String] = []
@@ -190,17 +251,29 @@ public struct TailscaleClient: Sendable {
                 tags.append(tag)
             }
         }
-        return Facts(currentTags: tags, userOwned: tags.isEmpty, deviceName: name, deviceID: id)
+        return Facts(
+            currentTags: tags,
+            userOwned: user != "tagged-devices",
+            deviceName: name,
+            deviceID: nodeID
+        )
     }
 
+    /// Go's nodeIDRE, ^n[A-Za-z0-9]{3,}CNTRL$, as a byte check.
     private static func isDeviceID(_ id: String) -> Bool {
+        let suffix = Array("CNTRL".utf8)
         let bytes = Array(id.utf8)
-        guard bytes.count >= 2, bytes[0] == 0x6E else { return false }
-        return bytes.dropFirst().allSatisfy { byte in
-            (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39)
+        guard bytes.count >= 1 + 3 + suffix.count, bytes[0] == 0x6E else { return false }
+        guard Array(bytes.suffix(suffix.count)) == suffix else { return false }
+        for byte in bytes[1..<(bytes.count - suffix.count)] {
+            let letter = (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+            let digit = byte >= 0x30 && byte <= 0x39
+            guard letter || digit else { return false }
         }
+        return true
     }
 
+    /// formEncode writes one application/x-www-form-urlencoded value.
     private static func formEncode(_ text: String) -> String {
         let digits = Array("0123456789ABCDEF".utf8)
         var out: [UInt8] = []
@@ -212,6 +285,8 @@ public struct TailscaleClient: Sendable {
                 || byte == 0x2D || byte == 0x2E || byte == 0x5F || byte == 0x7E
             if unreserved {
                 out.append(byte)
+            } else if byte == 0x20 {
+                out.append(0x2B)
             } else {
                 out.append(0x25)
                 out.append(digits[Int(byte >> 4)])

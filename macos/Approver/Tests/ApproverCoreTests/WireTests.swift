@@ -71,6 +71,36 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(encodeError(big), .tooLarge)
     }
 
+    func testExactlyMaxFrameAcceptedAndOneMoreRefused() throws {
+        // Go's MaxFrame is the payload limit: the 4-byte length prefix is not
+        // counted, so a whole frame may be MaxFrame + 4 bytes on the wire.
+        XCTAssertEqual(Wire.maxPayload, 64 * 1024)
+        XCTAssertEqual(Wire.maxFrame, Wire.maxPayload)
+        let wrapper = 26
+        let biggest = Frame(
+            kind: .hello,
+            body: .string(String(repeating: "a", count: Wire.maxPayload - wrapper))
+        )
+        let bytes = try Wire.encode(biggest)
+        XCTAssertEqual(bytes.count, 4 + Wire.maxPayload)
+        XCTAssertEqual(
+            bytes[0..<4].reduce(0) { ($0 << 8) | Int($1) },
+            Wire.maxPayload,
+            "the prefix carries the payload count, not the frame size"
+        )
+        XCTAssertEqual(try Wire.decode(bytes), biggest)
+
+        let oneMore = Frame(
+            kind: .hello,
+            body: .string(String(repeating: "a", count: Wire.maxPayload - wrapper + 1))
+        )
+        XCTAssertEqual(encodeError(oneMore), .tooLarge)
+
+        var prefix: [UInt8] = [0x00, 0x01, 0x00, 0x01]
+        prefix.append(0x7B)
+        XCTAssertEqual(decodeError(prefix), .tooLarge, "a declared length over the limit is refused")
+    }
+
     func testRefusesUnknownKind() {
         let payload = Array(#"{"body":{},"kind":"unknown"}"#.utf8)
         XCTAssertEqual(decodeError(prefixed(payload)), .unknownKind("unknown"))

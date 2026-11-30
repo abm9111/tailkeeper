@@ -1,10 +1,12 @@
-// The approval session (spec §3, rulings R1, R7 and R8). The whole flow runs
+// The approval session (spec §3, rulings R1, R5, M5 and R8). The whole flow runs
 // over protocols with in-memory fakes: the authenticator, the key, the secret
 // store, the state store, the clock and the HTTP transport. The order is fixed:
-// parse the bytes, consult the state, take the popup slot, fetch a token, fetch
-// the device, decide the key class, ask, sign, re-read, write once, read back,
-// record, release the slot and save the state. The token is a local value: it is
-// never stored, logged or returned.
+// parse the bytes, admit the peer, check the limits, read the facts with a
+// read-only token, decide the key class, take the popup slot, ask, check the
+// answered key class, sign, re-read, request the write token, write the
+// in-flight ledger entry, write once, read back, settle and save. The token is a
+// local value: it is never stored, logged or returned. The session is an actor,
+// so two runs cannot interleave and a second run is refused as busy.
 
 import Foundation
 
@@ -63,14 +65,17 @@ public struct ApprovalResult: Equatable, Sendable {
     }
 }
 
-/// One approval attempt over the protocols above.
-public struct ApprovalSession: Sendable {
+/// One approval attempt over the protocols above. It is an actor: one popup at a
+/// time, and a second run while one is in progress is refused with busy before
+/// any prompt.
+public actor ApprovalSession {
     private let auth: Authenticator
     private let signer: Signer
     private let secrets: SecretStore
     private let state: StateStore
     private let tailscale: TailscaleClient
     private let clock: Clock
+    private var inProgress = false
 
     public init(
         auth: Authenticator,
@@ -89,9 +94,15 @@ public struct ApprovalSession: Sendable {
     }
 
     /// run carries one sealed plan through the approval session. A refusal
-    /// before the prompt records nothing; a deny records "denied" and starts the
-    /// ten-minute silence, and neither requests a second token nor writes.
+    /// before the prompt records nothing and spends no popup slot; a deny
+    /// records "denied" and starts the ten-minute silence; a write is preceded
+    /// by an in-flight ledger entry, and a save that fails after the write makes
+    /// the outcome unknown.
     public func run(sealed: [UInt8], explainerModelled: Bool, peerEpoch: Int) async -> ApprovalResult {
+        guard !inProgress else { return Self.refusedResult(.busy) }
+        inProgress = true
+        defer { inProgress = false }
+
         let plan: SealedPlan
         do {
             plan = try PlanParser.parse(sealed)
@@ -106,11 +117,8 @@ public struct ApprovalSession: Sendable {
             return Self.failedResult(0)
         }
 
-        guard !helper.killSwitch else {
-            return Self.refusedResult(.killSwitchOn)
-        }
         do {
-            try helper.accept(peerEpoch: peerEpoch, minimum: securityEpoch)
+            try helper.admit(peerEpoch: peerEpoch, minimum: securityEpoch)
         } catch {
             return Self.refusedResult(error)
         }
@@ -121,7 +129,7 @@ public struct ApprovalSession: Sendable {
 
         let now = clock.now()
         do {
-            try helper.limits.begin(now: now)
+            try helper.limits.check(now: now)
         } catch {
             try? await state.save(helper)
             return Self.refusedResult(error)
@@ -131,29 +139,27 @@ public struct ApprovalSession: Sendable {
         do {
             credentials = try await secrets.credentials(tailnetID: plan.tailnetID)
         } catch {
-            helper.limits.end(approved: true, now: now)
             try? await state.save(helper)
             return Self.failedResult(0)
         }
 
-        let token: String
+        let readToken: String
         do {
-            token = try await tailscale.token(
+            readToken = try await tailscale.token(
                 clientID: credentials.clientID,
                 secret: credentials.secret,
-                tags: plan.step.tags
+                scope: TailscaleClient.readScope,
+                tags: []
             )
         } catch {
-            helper.limits.end(approved: true, now: now)
             try? await state.save(helper)
             return Self.failedResult(Self.status(of: error))
         }
 
         let facts: Facts
         do {
-            facts = try await tailscale.device(plan.step.device, token: token)
+            facts = try await tailscale.device(plan.step.device, token: readToken)
         } catch {
-            helper.limits.end(approved: true, now: now)
             try? await state.save(helper)
             return Self.failedResult(Self.status(of: error))
         }
@@ -168,39 +174,62 @@ public struct ApprovalSession: Sendable {
                 now: now
             )
         } catch {
-            helper.limits.end(approved: true, now: now)
             try? await state.save(helper)
             return Self.refusedResult(error)
         }
 
         let change = Display.tagChange(before: facts.currentTags, after: plan.step.tags)
-        // Task 9 makes reason optional: a plan that changes no tag has nothing to
-        // show, so it is refused rather than approved with an empty line.
         guard let reason = Display.reason(
             deviceName: facts.deviceName,
             deviceID: facts.deviceID,
             added: change.added,
             removed: change.removed
         ) else {
-            helper.limits.end(approved: true, now: now)
             try? await state.save(helper)
             return Self.refusedResult(.unsupportedTool)
+        }
+
+        // The popup slot is taken immediately before the prompt, after every
+        // refusal above has been decided, so a refusal spends no slot.
+        do {
+            try helper.limits.begin(now: now)
+        } catch {
+            try? await state.save(helper)
+            return Self.refusedResult(error)
+        }
+        guard await save(helper) else {
+            helper.limits.end(approved: true, now: now)
+            return Self.refusedResult(.stateUnsaved)
         }
 
         let keyClass: KeyClass
         do {
             keyClass = try await auth.approve(reason: reason, requirement: requirement)
         } catch {
-            try? helper.record(LedgerEntry(
-                planID: plan.id,
-                sealedSHA256Hex: Self.hex(plan.sealedSHA256),
-                at: now,
+            let at = clock.now()
+            try? helper.record(Self.ledgerEntry(
+                plan: plan,
+                at: at,
                 keyClass: Self.requiredKeyClass(requirement),
                 outcome: "denied"
             ))
-            helper.limits.end(approved: false, now: now)
+            helper.limits.end(approved: false, now: at)
             try? await state.save(helper)
             return ApprovalResult(outcome: .denied, keyClass: nil, signature: nil)
+        }
+
+        // The sheet is the trust anchor, but the class it answered is checked
+        // here: a passcode answer to a biometric requirement is not an approval.
+        let at = clock.now()
+        guard Self.satisfies(keyClass, requirement) else {
+            helper.limits.end(approved: true, now: at)
+            try? await state.save(helper)
+            return ApprovalResult(outcome: .refused(.wrongKeyClass), keyClass: keyClass, signature: nil)
+        }
+        guard Policy.nanos(at) < plan.expiresNanos else {
+            helper.limits.end(approved: true, now: at)
+            try? await state.save(helper)
+            return Self.refusedResult(.expired)
         }
 
         let message = SignedMessage.bytes(id: plan.id, sealedSHA256: plan.sealedSHA256)
@@ -208,127 +237,181 @@ public struct ApprovalSession: Sendable {
         do {
             signature = try await signer.sign(message, keyClass: keyClass)
         } catch {
-            let result = Self.finish(
-                .failed(0),
-                keyClass: keyClass,
-                signature: nil,
-                approved: true,
-                ledger: "failed",
-                plan: plan,
-                now: now,
-                helper: &helper
-            )
+            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "failed"))
+            helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return result
+            return ApprovalResult(outcome: .failed(0), keyClass: keyClass, signature: nil)
         }
 
         let current: Facts
         do {
-            current = try await tailscale.device(plan.step.device, token: token)
+            current = try await tailscale.device(plan.step.device, token: readToken)
         } catch {
-            let result = Self.finish(
-                .failed(0),
-                keyClass: keyClass,
-                signature: signature,
-                approved: true,
-                ledger: "failed",
-                plan: plan,
-                now: now,
-                helper: &helper
-            )
+            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "failed"))
+            helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return result
+            return ApprovalResult(outcome: .failed(0), keyClass: keyClass, signature: signature)
         }
         guard PlanParser.projection(current.currentTags) == plan.step.precondition else {
-            let result = Self.finish(
-                .preconditionFailed,
-                keyClass: keyClass,
-                signature: signature,
-                approved: true,
-                ledger: "precondition_failed",
+            try? helper.record(Self.ledgerEntry(
                 plan: plan,
-                now: now,
-                helper: &helper
-            )
+                at: at,
+                keyClass: keyClass,
+                outcome: "precondition_failed"
+            ))
+            helper.limits.end(approved: true, now: at)
             try? await state.save(helper)
-            return result
+            return ApprovalResult(outcome: .preconditionFailed, keyClass: keyClass, signature: signature)
+        }
+
+        let writeToken: String
+        do {
+            writeToken = try await tailscale.token(
+                clientID: credentials.clientID,
+                secret: credentials.secret,
+                scope: TailscaleClient.writeScope,
+                tags: plan.step.tags
+            )
+        } catch {
+            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "failed"))
+            helper.limits.end(approved: true, now: at)
+            try? await state.save(helper)
+            return ApprovalResult(
+                outcome: .failed(Self.status(of: error)),
+                keyClass: keyClass,
+                signature: signature
+            )
+        }
+
+        try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: "in_flight"))
+        guard await save(helper) else {
+            helper.limits.end(approved: true, now: at)
+            return ApprovalResult(outcome: .refused(.stateUnsaved), keyClass: keyClass, signature: signature)
         }
 
         do {
-            _ = try await tailscale.setTags(plan.step.device, tags: plan.step.tags, token: token)
+            _ = try await tailscale.setTags(plan.step.device, tags: plan.step.tags, token: writeToken)
         } catch {
-            let result = Self.finish(
-                .failed(Self.status(of: error)),
+            return await settle(
+                &helper,
+                plan: plan,
                 keyClass: keyClass,
                 signature: signature,
-                approved: true,
-                ledger: "failed",
-                plan: plan,
-                now: now,
-                helper: &helper
+                outcome: Self.postFailure(error),
+                ledger: Self.postFailureLedger(error),
+                at: clock.now()
             )
-            try? await state.save(helper)
-            return result
         }
 
         let readBack: Facts
         do {
-            readBack = try await tailscale.device(plan.step.device, token: token)
+            readBack = try await tailscale.device(plan.step.device, token: writeToken)
         } catch {
-            let result = Self.finish(
-                .outcomeUnknown,
+            return await settle(
+                &helper,
+                plan: plan,
                 keyClass: keyClass,
                 signature: signature,
-                approved: true,
+                outcome: .outcomeUnknown,
                 ledger: "outcome_unknown",
-                plan: plan,
-                now: now,
-                helper: &helper
+                at: clock.now()
             )
-            try? await state.save(helper)
-            return result
         }
 
         let applied = readBack.currentTags.sorted() == plan.step.tags
-        let result = Self.finish(
-            applied ? .applied : .outcomeUnknown,
+        return await settle(
+            &helper,
+            plan: plan,
             keyClass: keyClass,
             signature: signature,
-            approved: true,
+            outcome: applied ? .applied : .outcomeUnknown,
             ledger: applied ? "applied" : "outcome_unknown",
-            plan: plan,
-            now: now,
-            helper: &helper
+            at: clock.now()
         )
-        try? await state.save(helper)
-        return result
     }
 
-    private static func finish(
-        _ outcome: Outcome,
-        keyClass: KeyClass?,
-        signature: [UInt8]?,
-        approved: Bool,
-        ledger outcomeText: String?,
+    /// settle replaces the in-flight entry with the outcome, releases the popup
+    /// slot and saves. A save that fails after the write makes the outcome
+    /// unknown whatever the read-back said.
+    private func settle(
+        _ helper: inout HelperState,
         plan: SealedPlan,
-        now: Date,
-        helper: inout HelperState
-    ) -> ApprovalResult {
-        if let outcomeText {
-            try? helper.record(LedgerEntry(
+        keyClass: KeyClass,
+        signature: [UInt8],
+        outcome: Outcome,
+        ledger outcomeText: String,
+        at: Date
+    ) async -> ApprovalResult {
+        if let index = helper.ledger.lastIndex(where: { $0.planID == plan.id && $0.outcome == "in_flight" }) {
+            helper.ledger[index] = LedgerEntry(
                 planID: plan.id,
-                sealedSHA256Hex: hex(plan.sealedSHA256),
-                at: now,
-                keyClass: keyClass ?? .passcode,
+                sealedSHA256Hex: helper.ledger[index].sealedSHA256Hex,
+                at: at,
+                keyClass: keyClass,
                 outcome: outcomeText
-            ))
+            )
+        } else {
+            try? helper.record(Self.ledgerEntry(plan: plan, at: at, keyClass: keyClass, outcome: outcomeText))
         }
-        helper.limits.end(approved: approved, now: now)
+        helper.limits.end(approved: true, now: at)
+        guard await save(helper) else {
+            return ApprovalResult(outcome: .outcomeUnknown, keyClass: keyClass, signature: signature)
+        }
         return ApprovalResult(outcome: outcome, keyClass: keyClass, signature: signature)
+    }
+
+    private func save(_ helper: HelperState) async -> Bool {
+        do {
+            try await state.save(helper)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func ledgerEntry(
+        plan: SealedPlan,
+        at: Date,
+        keyClass: KeyClass,
+        outcome: String
+    ) -> LedgerEntry {
+        LedgerEntry(
+            planID: plan.id,
+            sealedSHA256Hex: hex(plan.sealedSHA256),
+            at: at,
+            keyClass: keyClass,
+            outcome: outcome
+        )
+    }
+
+    /// The answered class must satisfy the requirement the helper decided.
+    private static func satisfies(_ keyClass: KeyClass, _ requirement: Requirement) -> Bool {
+        switch requirement {
+        case .biometricOnly:
+            return keyClass == .biometric
+        case .passcodeOnly:
+            return keyClass == .passcode
+        case .either:
+            return true
+        }
     }
 
     private static func requiredKeyClass(_ requirement: Requirement) -> KeyClass {
         requirement == .biometricOnly ? .biometric : .passcode
+    }
+
+    /// A status answer is a refused write; anything the transport threw can
+    /// mean the request landed, so it is unknown.
+    private static func postFailure(_ error: Error) -> Outcome {
+        if let tailscaleError = error as? TailscaleError, case let .status(code) = tailscaleError {
+            return .failed(code)
+        }
+        return .outcomeUnknown
+    }
+
+    private static func postFailureLedger(_ error: Error) -> String {
+        if case .failed = postFailure(error) { return "failed" }
+        return "outcome_unknown"
     }
 
     private static func refusedResult(_ refusal: Refusal) -> ApprovalResult {

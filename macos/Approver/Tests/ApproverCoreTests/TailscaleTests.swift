@@ -8,8 +8,13 @@ private let testClientCredential = "EXAMPLE-not-a-real-credential"
 private let testAccessToken = "EXAMPLE-not-a-real-access-token"
 
 private let tokenBody = Array(#"{"access_token":"EXAMPLE-issued-token","expires_in":3600,"token_type":"bearer"}"#.utf8)
-private let deviceBody = Array(#"{"hostname":"build-box","id":"nAAAA11CNTRL","name":"build-box","tags":[]}"#.utf8)
-private let taggedDeviceBody = Array(#"{"hostname":"build-box","id":"nAAAA11CNTRL","name":"build-box","tags":["tag:ci"]}"#.utf8)
+private let deviceBody = Array(
+    #"{"hostname":"build-box","name":"build-box","nodeId":"nAAAA11CNTRL","tags":[],"user":"alice@example.com"}"#.utf8
+)
+private let taggedDeviceBody = Array(
+    #"{"hostname":"build-box","name":"build-box","nodeId":"nAAAA11CNTRL","tags":["tag:ci"],"user":"tagged-devices"}"#.utf8
+)
+private let testEncodedCredential = "a&b=c+d%e f"
 
 private enum TailscaleTestError: Error {
     case noResponse
@@ -65,6 +70,15 @@ private func formFields(_ body: [UInt8]) -> [String: String] {
             index += 1
             continue
         }
+        if byte == 0x2B {
+            if readingName {
+                name.append(" ")
+            } else {
+                value.append(0x20)
+            }
+            index += 1
+            continue
+        }
         if byte == 0x25, index + 2 < body.count,
            let high = hexValue(body[index + 1]), let low = hexValue(body[index + 2]) {
             let decoded = high << 4 | low
@@ -108,7 +122,12 @@ final class TailscaleTests: XCTestCase {
             response(200),
         ])
         let client = TailscaleClient(transport: transport)
-        let token = try await client.token(clientID: testClientID, secret: testClientCredential, tags: ["tag:ci"])
+        let token = try await client.token(
+            clientID: testClientID,
+            secret: testClientCredential,
+            scope: TailscaleClient.writeScope,
+            tags: ["tag:ci"]
+        )
         XCTAssertEqual(token, "EXAMPLE-issued-token")
         _ = try await client.device("nAAAA11CNTRL", token: testAccessToken)
         let status = try await client.setTags("nAAAA11CNTRL", tags: ["tag:ci"], token: testAccessToken)
@@ -137,6 +156,7 @@ final class TailscaleTests: XCTestCase {
         let token = try await client.token(
             clientID: testClientID,
             secret: testClientCredential,
+            scope: TailscaleClient.writeScope,
             tags: ["tag:ci", "tag:build"]
         )
         XCTAssertEqual(token, "EXAMPLE-issued-token")
@@ -154,11 +174,53 @@ final class TailscaleTests: XCTestCase {
         XCTAssertEqual(fields["tags"], "tag:ci tag:build")
     }
 
+    func testTokenRequestHasGrantTypeAndEncodesValues() async throws {
+        let transport = TailscaleFakeTransport([response(200, tokenBody)])
+        let client = TailscaleClient(transport: transport)
+        _ = try await client.token(
+            clientID: testClientID,
+            secret: testEncodedCredential,
+            scope: TailscaleClient.writeScope,
+            tags: ["tag:ci"]
+        )
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 1)
+        let body = String(decoding: requests[0].body, as: UTF8.self)
+        XCTAssertTrue(body.contains("grant_type=client_credentials"), body)
+        XCTAssertTrue(body.contains("client_secret=a%26b%3Dc%2Bd%25e+f"), body)
+        XCTAssertFalse(body.contains(testEncodedCredential), "the credential was not escaped")
+        let fields = formFields(requests[0].body)
+        XCTAssertEqual(fields["grant_type"], "client_credentials")
+        XCTAssertEqual(fields["client_secret"], testEncodedCredential)
+        XCTAssertEqual(fields["scope"], "devices:core")
+    }
+
+    func testReadTokenHasNoTags() async throws {
+        let transport = TailscaleFakeTransport([response(200, tokenBody)])
+        let client = TailscaleClient(transport: transport)
+        _ = try await client.token(
+            clientID: testClientID,
+            secret: testClientCredential,
+            scope: TailscaleClient.readScope,
+            tags: []
+        )
+        let requests = await transport.recorded()
+        let fields = formFields(requests[0].body)
+        XCTAssertEqual(fields["scope"], "devices:core:read")
+        XCTAssertNil(fields["tags"], "a read token is not scoped to any tag")
+        XCTAssertEqual(fields["grant_type"], "client_credentials")
+    }
+
     func testRedirectRefused() async throws {
         let tokenTransport = TailscaleFakeTransport([response(302)])
         let tokenClient = TailscaleClient(transport: tokenTransport)
         do {
-            _ = try await tokenClient.token(clientID: testClientID, secret: testClientCredential, tags: [])
+            _ = try await tokenClient.token(
+                clientID: testClientID,
+                secret: testClientCredential,
+                scope: TailscaleClient.readScope,
+                tags: []
+            )
             XCTFail("a redirect was followed")
         } catch {
             XCTAssertEqual(error as? TailscaleError, .redirect)
@@ -177,7 +239,10 @@ final class TailscaleTests: XCTestCase {
     func testBadDeviceIDNeverReachesThePath() async throws {
         let transport = TailscaleFakeTransport([])
         let client = TailscaleClient(transport: transport)
-        for id in ["n../../etc/passwd", "n", "xAAAA11CNTRL", "nAA AA", "nA;rm"] {
+        for id in [
+            "n../../etc/passwd", "n", "xAAAA11CNTRL", "nAA AA", "nA;rm",
+            "nAAAA11", "nAACNTRL", "nAAAA11CNTRLx", "nAAAA11cntrl", "nAAAA11CNTRL/../x",
+        ] {
             do {
                 _ = try await client.device(id, token: testAccessToken)
                 XCTFail("device \(id) was accepted")
@@ -219,11 +284,200 @@ final class TailscaleTests: XCTestCase {
         )
     }
 
+    func testFactsUseNodeIdNotLegacyId() async throws {
+        let body = Array(
+            #"{"id":"1234567890","name":"build-box","nodeId":"nAAAA11CNTRL","tags":[],"user":"alice@example.com"}"#.utf8
+        )
+        let transport = TailscaleFakeTransport([response(200, body)])
+        let client = TailscaleClient(transport: transport)
+        let facts = try await client.device("nAAAA11CNTRL", token: testAccessToken)
+        XCTAssertEqual(
+            facts,
+            Facts(currentTags: [], userOwned: true, deviceName: "build-box", deviceID: "nAAAA11CNTRL"),
+            "the device facts come from nodeId, never from the legacy device id"
+        )
+    }
+
+    func testUserOwnedFromUserField() async throws {
+        let body = Array(
+            #"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":["tag:ci"],"user":"alice@example.com"}"#.utf8
+        )
+        let transport = TailscaleFakeTransport([response(200, body)])
+        let client = TailscaleClient(transport: transport)
+        let facts = try await client.device("nAAAA11CNTRL", token: testAccessToken)
+        XCTAssertTrue(facts.userOwned, "a tagged device can still belong to a person")
+        XCTAssertEqual(facts.currentTags, ["tag:ci"])
+
+        let tagged = Array(
+            #"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":["tag:ci"],"user":"tagged-devices"}"#.utf8
+        )
+        let taggedTransport = TailscaleFakeTransport([response(200, tagged)])
+        let taggedClient = TailscaleClient(transport: taggedTransport)
+        let taggedFacts = try await taggedClient.device("nAAAA11CNTRL", token: testAccessToken)
+        XCTAssertFalse(taggedFacts.userOwned)
+    }
+
+    func testMissingUserIsBadBody() async throws {
+        let valid = Array(#"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":[],"user":"alice@example.com"}"#.utf8)
+        let validTransport = TailscaleFakeTransport([response(200, valid)])
+        _ = try await TailscaleClient(transport: validTransport).device("nAAAA11CNTRL", token: testAccessToken)
+
+        let noUser = Array(#"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":[]}"#.utf8)
+        let transport = TailscaleFakeTransport([response(200, noUser)])
+        do {
+            _ = try await TailscaleClient(transport: transport).device("nAAAA11CNTRL", token: testAccessToken)
+            XCTFail("a device without a user was accepted")
+        } catch {
+            XCTAssertEqual(error as? TailscaleError, .badBody)
+        }
+    }
+
+    func testNonStringTagIsBadBody() async throws {
+        let valid = Array(#"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":["tag:ci"],"user":"tagged-devices"}"#.utf8)
+        let validTransport = TailscaleFakeTransport([response(200, valid)])
+        _ = try await TailscaleClient(transport: validTransport).device("nAAAA11CNTRL", token: testAccessToken)
+
+        let numeric = Array(#"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":[1],"user":"tagged-devices"}"#.utf8)
+        let transport = TailscaleFakeTransport([response(200, numeric)])
+        do {
+            _ = try await TailscaleClient(transport: transport).device("nAAAA11CNTRL", token: testAccessToken)
+            XCTFail("a non-string tag was accepted")
+        } catch {
+            XCTAssertEqual(error as? TailscaleError, .badBody)
+        }
+    }
+
+    func testReturnedNodeIdMustMatch() async throws {
+        let otherID = Array(#"{"id":"1234567890","name":"build-box","nodeId":"nAAAA11CNTRL","tags":[],"user":"alice@example.com"}"#.utf8)
+        let otherTransport = TailscaleFakeTransport([response(200, otherID)])
+        let facts = try await TailscaleClient(transport: otherTransport)
+            .device("nAAAA11CNTRL", token: testAccessToken)
+        XCTAssertEqual(facts.deviceID, "nAAAA11CNTRL")
+
+        let wrong = Array(#"{"name":"build-box","nodeId":"nBBBB22CNTRL","tags":[],"user":"alice@example.com"}"#.utf8)
+        let transport = TailscaleFakeTransport([response(200, wrong)])
+        do {
+            _ = try await TailscaleClient(transport: transport).device("nAAAA11CNTRL", token: testAccessToken)
+            XCTFail("another device's answer was accepted")
+        } catch {
+            XCTAssertEqual(error as? TailscaleError, .badBody)
+        }
+    }
+
+    func testHostIsLiteralApiTailscaleCom() async throws {
+        XCTAssertEqual(TailscaleClient.host, "api.tailscale.com")
+        let transport = TailscaleFakeTransport([response(200, tokenBody)])
+        let client = TailscaleClient(transport: transport)
+        _ = try await client.token(
+            clientID: testClientID,
+            secret: testClientCredential,
+            scope: TailscaleClient.writeScope,
+            tags: ["tag:ci"]
+        )
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests[0].url.host, "api.tailscale.com")
+        XCTAssertEqual(
+            String(describing: requests[0]),
+            "POST api.tailscale.com/api/v2/oauth/token"
+        )
+    }
+
+    func testDeviceIDWithPercentQueryOrHashRefused() async throws {
+        let transport = TailscaleFakeTransport([response(200)])
+        let client = TailscaleClient(transport: transport)
+        for id in ["nAAAA%11CNTRL", "nAAAA11CNTRL?x=1", "nAAAA11CNTRL#frag"] {
+            do {
+                _ = try await client.setTags(id, tags: ["tag:ci"], token: testAccessToken)
+                XCTFail("setTags \(id) was accepted")
+            } catch {
+                guard let error = error as? TailscaleError, case .refusedRequest = error else {
+                    XCTFail("setTags \(id) failed with \(error), want refusedRequest")
+                    continue
+                }
+            }
+        }
+        _ = try await client.setTags("nAAAA11CNTRL", tags: ["tag:ci"], token: testAccessToken)
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(
+            String(describing: requests[0]),
+            "POST api.tailscale.com/api/v2/device/nAAAA11CNTRL/tags"
+        )
+    }
+
+    func testPostCarriesBearerAndExactBody() async throws {
+        let transport = TailscaleFakeTransport([response(200)])
+        let client = TailscaleClient(transport: transport)
+        _ = try await client.setTags("nAAAA11CNTRL", tags: ["tag:a", "tag:b"], token: testAccessToken)
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 1)
+        let request = requests[0]
+        XCTAssertEqual(request.headers["Authorization"], "Bearer " + testAccessToken)
+        XCTAssertEqual(request.headers["Content-Type"], "application/json")
+        XCTAssertEqual(String(decoding: request.body, as: UTF8.self), #"{"tags":["tag:a","tag:b"]}"#)
+        XCTAssertEqual(
+            String(describing: request),
+            "POST api.tailscale.com/api/v2/device/nAAAA11CNTRL/tags"
+        )
+    }
+
+    func testOversizeResponseRefused() async throws {
+        // A tag write does not parse its answer, so the size cap is the only
+        // bound on what a server can make the helper hold in memory.
+        var huge = Array(#"{"access_token":"EXAMPLE-issued-token"}"#.utf8)
+        huge.append(contentsOf: Array(repeating: 0x20, count: 1024 * 1024))
+        XCTAssertGreaterThan(huge.count, 1024 * 1024)
+        let transport = TailscaleFakeTransport([response(200, huge)])
+        let client = TailscaleClient(transport: transport)
+        do {
+            _ = try await client.setTags("nAAAA11CNTRL", tags: ["tag:ci"], token: testAccessToken)
+            XCTFail("a response over 1 MiB was accepted")
+        } catch {
+            XCTAssertEqual(error as? TailscaleError, .badBody)
+        }
+    }
+
+    func testDescriptionsHideSecrets() {
+        let request = HTTPRequest(
+            method: "POST",
+            url: URL(string: "https://api.tailscale.com/api/v2/device/nAAAA11CNTRL/tags")!,
+            headers: ["Authorization": "Bearer " + testAccessToken],
+            body: Array(("{\"access_token\":\"" + testAccessToken + "\"}").utf8)
+        )
+        let response = HTTPResponse(
+            status: 200,
+            headers: ["Set-Cookie": testAccessToken],
+            body: Array(testAccessToken.utf8)
+        )
+        let descriptions = [
+            String(describing: request),
+            String(reflecting: request),
+            String(describing: response),
+            String(reflecting: response),
+        ]
+        var dumped = ""
+        dump(request, to: &dumped)
+        dump(response, to: &dumped)
+        for text in descriptions + [dumped] {
+            XCTAssertFalse(text.contains(testAccessToken), text)
+            XCTAssertFalse(text.contains("Authorization"), text)
+        }
+        XCTAssertTrue(String(describing: request).contains("POST"))
+        XCTAssertTrue(String(describing: request).contains("api.tailscale.com"))
+        XCTAssertTrue(String(describing: request).contains("/api/v2/device/nAAAA11CNTRL/tags"))
+        XCTAssertTrue(String(describing: response).contains("200"))
+    }
+
     func testServerErrorAndBadBodyRefused() async throws {
         let statusTransport = TailscaleFakeTransport([response(500)])
         let statusClient = TailscaleClient(transport: statusTransport)
         do {
-            _ = try await statusClient.token(clientID: testClientID, secret: testClientCredential, tags: [])
+            _ = try await statusClient.token(
+                clientID: testClientID,
+                secret: testClientCredential,
+                scope: TailscaleClient.readScope,
+                tags: []
+            )
             XCTFail("a 500 answer was accepted")
         } catch {
             XCTAssertEqual(error as? TailscaleError, .status(500))
