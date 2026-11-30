@@ -197,7 +197,9 @@ public enum Messages {
         let seconds = until.timeIntervalSince(now)
         guard seconds > 0 else { return 0 }
         let rounded = seconds.rounded(.up)
-        guard rounded < Double(Int32.max) else { return Int(Int32.max) }
+        // The decoders cap a delay at a day, so the helper never writes a body
+        // it would itself refuse (review 4, n-7).
+        guard rounded < Double(maxRetryAfterSeconds) else { return maxRetryAfterSeconds }
         return Int(rounded)
     }
 

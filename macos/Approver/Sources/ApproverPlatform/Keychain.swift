@@ -222,43 +222,98 @@ final class StateUpdateGate: @unchecked Sendable {
     }
 }
 
-/// The cross-process half: an exclusive flock on a lock file whose path is a
-/// constructor argument, so a helper started twice cannot interleave an
-/// update with itself. S2b passes a file in the helper's container.
+/// The gates one process shares, keyed by the lock file they guard: two stores
+/// opened on the same path must never run their updates at once, because each
+/// store's own gate would let them interleave (review 4, N-4).
+final class StateGateRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var gates: [String: StateUpdateGate] = [:]
+
+    func gate(for path: String) -> StateUpdateGate {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = gates[path] { return existing }
+        let gate = StateUpdateGate()
+        gates[path] = gate
+        return gate
+    }
+}
+
+/// The cross-process half: an exclusive flock on the lock file the store was
+/// given, so a helper started twice cannot interleave an update with itself.
+/// The lock is taken without blocking the cooperative thread past a bounded
+/// deadline, and the descriptor is close-on-exec (review 4, N-4 and n-6).
 final class StateFileLock: @unchecked Sendable {
+    /// How long an update waits for another process before it refuses.
+    static let deadline: TimeInterval = 2
+    /// How often a waiting update retries a non-blocking flock.
+    static let retry: TimeInterval = 0.02
+
     private let path: String
 
     init(path: String) {
         self.path = path
     }
 
-    func withLock<T>(_ body: () throws -> T) throws -> T {
-        let descriptor = open(path, O_CREAT | O_RDWR, 0o600)
+    /// openDescriptor opens the lock file close-on-exec, so a helper can never
+    /// hand the lock to a child.
+    static func openDescriptor(_ path: String) -> Int32 {
+        open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    }
+
+    func withLock<T>(_ body: () throws -> T) async throws -> T {
+        let descriptor = Self.openDescriptor(path)
         guard descriptor >= 0 else { throw KeychainError.lockUnavailable }
-        defer { close(descriptor) }
-        guard flock(descriptor, LOCK_EX) == 0 else { throw KeychainError.lockUnavailable }
+        defer { _ = Darwin.close(descriptor) }
+        try await acquire(descriptor)
         defer { _ = flock(descriptor, LOCK_UN) }
         return try body()
+    }
+
+    /// acquire retries a non-blocking exclusive lock until the deadline. A
+    /// blocking flock on a cooperative thread waits for a same-user process
+    /// with no bound at all, which is a denial of service with a fail-closed
+    /// refusal as its only remedy.
+    private func acquire(_ descriptor: Int32) async throws {
+        let deadline = Self.monotonic() + Self.deadline
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            guard code == EWOULDBLOCK else { throw KeychainError.lockUnavailable }
+            guard Self.monotonic() < deadline else { throw KeychainError.lockUnavailable }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    private static func monotonic() -> Double {
+        var now = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &now)
+        return Double(now.tv_sec) + Double(now.tv_nsec) / 1_000_000_000
     }
 }
 
 /// The helper's saved state in one Keychain item. A missing item is a fresh,
 /// unconfigured helper; an item that does not decode throws, so a corrupt blob
 /// fails closed instead of quietly resetting the ledger. update overrides the
-/// StateStore default with the in-process gate and, when a path is given, the
-/// exclusive file lock.
+/// StateStore default with the process-wide gate for this lock path and the
+/// exclusive, bounded file lock; the lock file is required, so no store can
+/// run an update unserialised.
 public struct KeychainStateStore: StateStore, Sendable {
     private static let account = "state"
 
+    /// gates is the registry every store in this process shares, keyed by the
+    /// lock file it was given.
+    static let gates = StateGateRegistry()
+
     private let teamID: String
     private let api: KeychainAPI
-    private let gate = StateUpdateGate()
-    private let fileLock: StateFileLock?
+    private let fileLock: StateFileLock
+    private let gate: StateUpdateGate
 
-    public init(teamID: String, lockFile: String? = nil, api: KeychainAPI = .live) {
+    public init(teamID: String, lockFile: String, api: KeychainAPI = .live) {
         self.teamID = teamID
         self.api = api
-        self.fileLock = lockFile.map(StateFileLock.init(path:))
+        self.fileLock = StateFileLock(path: lockFile)
+        self.gate = Self.gates.gate(for: lockFile)
     }
 
     private var group: String {
@@ -274,25 +329,20 @@ public struct KeychainStateStore: StateStore, Sendable {
     }
 
     /// update loads, transforms and saves while no other update in this
-    /// process (and, with a lock file, no other process) is inside the same
-    /// three steps. The load happens inside the lock, never before it.
+    /// process (and no other process) is inside the same three steps. The load
+    /// happens inside the lock, never before it; a lock that cannot be taken
+    /// refuses before the load, so no transform runs.
     public func update<T: Sendable>(
         _ transform: @Sendable (inout HelperState) throws -> T
     ) async throws -> T {
         await gate.acquire()
         defer { gate.release() }
-        if let fileLock {
-            return try fileLock.withLock {
-                var helper = try Self.loadState(api: api, group: group)
-                let value = try transform(&helper)
-                try Self.saveState(helper, api: api, group: group)
-                return value
-            }
+        return try await fileLock.withLock {
+            var helper = try Self.loadState(api: api, group: group)
+            let value = try transform(&helper)
+            try Self.saveState(helper, api: api, group: group)
+            return value
         }
-        var helper = try Self.loadState(api: api, group: group)
-        let value = try transform(&helper)
-        try Self.saveState(helper, api: api, group: group)
-        return value
     }
 
     private static func loadState(api: KeychainAPI, group: String) throws -> HelperState {

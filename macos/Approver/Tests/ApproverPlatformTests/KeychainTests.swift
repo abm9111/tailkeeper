@@ -240,6 +240,30 @@ private final class Flag: @unchecked Sendable {
 }
 
 final class KeychainTests: XCTestCase {
+    /// The lock file every state store in one test is given. The directory is
+    /// created and removed by the test case, so no run leaves a lock behind.
+    private var lockDirectory: URL!
+
+    override func setUpWithError() throws {
+        lockDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: lockDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let lockDirectory {
+            try? FileManager.default.removeItem(at: lockDirectory)
+        }
+    }
+
+    private var lockPath: String {
+        lockDirectory.appendingPathComponent("helper-state.lock").path
+    }
+
+    private func stateStore(_ fake: FakeKeychain) -> KeychainStateStore {
+        KeychainStateStore(teamID: testTeamID, lockFile: lockPath, api: fake.api())
+    }
+
     func testBaseQueryIsDataProtectionThisDeviceOnly() async throws {
         let fake = FakeKeychain()
         let store = KeychainSecretStore(teamID: testTeamID, api: fake.api())
@@ -280,7 +304,7 @@ final class KeychainTests: XCTestCase {
         let fake = FakeKeychain()
         let state = try JSONEncoder().encode(HelperState())
         fake.seed(service: KeychainNames.stateService, account: "state", data: state)
-        let store = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let store = stateStore(fake)
         _ = try await store.load()
         let matches = fake.matched()
         XCTAssertEqual(matches.count, 1)
@@ -293,7 +317,7 @@ final class KeychainTests: XCTestCase {
 
     func testUpdateQueryAndAttributesAreWhole() async throws {
         let fake = FakeKeychain()
-        let store = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let store = stateStore(fake)
         var saved = HelperState()
         saved.highestEpoch = securityEpoch
         saved.killSwitch = true
@@ -339,7 +363,7 @@ final class KeychainTests: XCTestCase {
 
     func testMissingStateIsUnconfigured() async throws {
         let fake = FakeKeychain()
-        let store = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let store = stateStore(fake)
         let state = try await store.load()
         XCTAssertFalse(state.configured)
         XCTAssertTrue(state.ledger.isEmpty)
@@ -352,7 +376,7 @@ final class KeychainTests: XCTestCase {
     func testUndecodableStateThrows() async throws {
         let fake = FakeKeychain()
         fake.seed(service: KeychainNames.stateService, account: "state", data: Data("not json".utf8))
-        let store = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let store = stateStore(fake)
         do {
             _ = try await store.load()
             XCTFail("a corrupt state item loaded")
@@ -364,7 +388,7 @@ final class KeychainTests: XCTestCase {
     func testSuccessWithoutPayloadThrows() async throws {
         let fake = FakeKeychain()
         fake.forceCopyResult(status: errSecSuccess, data: nil)
-        let store = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let store = stateStore(fake)
         do {
             _ = try await store.load()
             XCTFail("a successful read with no item was treated as a state")
@@ -376,7 +400,7 @@ final class KeychainTests: XCTestCase {
     func testOtherStatusThrows() async throws {
         let fake = FakeKeychain()
         fake.forceCopy(errSecInteractionNotAllowed)
-        let state = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let state = stateStore(fake)
         do {
             _ = try await state.load()
             XCTFail("a failing read was treated as an empty state")
@@ -401,7 +425,7 @@ final class KeychainTests: XCTestCase {
     func testNonNotFoundUpdateFailureThrows() async throws {
         let fake = FakeKeychain()
         fake.forceUpdate(errSecAuthFailed)
-        let store = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let store = stateStore(fake)
         do {
             try await store.save(HelperState())
             XCTFail("a failing update was reported as a save")
@@ -413,7 +437,7 @@ final class KeychainTests: XCTestCase {
 
     func testSaveUpdatesThenAddsWhenMissing() async throws {
         let fake = FakeKeychain()
-        let store = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let store = stateStore(fake)
         try await store.save(HelperState())
         XCTAssertEqual(fake.operations(), [.update, .add])
         XCTAssertEqual(fake.updateCalls().count, 1)
@@ -490,7 +514,7 @@ final class KeychainTests: XCTestCase {
 
     func testStateRoundTrip() async throws {
         let fake = FakeKeychain()
-        let store = KeychainStateStore(teamID: testTeamID, api: fake.api())
+        let store = stateStore(fake)
         var saved = HelperState()
         saved.highestEpoch = securityEpoch
         saved.killSwitch = true
@@ -652,5 +676,115 @@ final class KeychainTests: XCTestCase {
             FileManager.default.fileExists(atPath: lockFile),
             "the update did not use the lock file it was given"
         )
+    }
+
+    // Review 4, N-4: a second holder of the lock must keep a change out until
+    // it lets go, then the waiting update proceeds.
+    func testUpdateWaitsForAnotherDescriptorHoldingTheLock() async throws {
+        let fake = FakeKeychain()
+        let store = stateStore(fake)
+        try await store.save(HelperState())
+        let holder = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(holder, 0)
+        defer { _ = Darwin.close(holder) }
+        XCTAssertEqual(flock(holder, LOCK_EX | LOCK_NB), 0)
+
+        let entered = Flag()
+        let task = Task { () -> Void in
+            _ = try? await store.update { state in
+                entered.set()
+                state.highestEpoch = 1
+            }
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(entered.get(), "the update ran while another descriptor held the lock")
+        _ = flock(holder, LOCK_UN)
+
+        let deadline = Date().addingTimeInterval(3)
+        while !entered.get() && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(entered.get(), "the released lock did not let the update in")
+        await task.value
+        let loaded = try await store.load()
+        XCTAssertEqual(loaded.highestEpoch, 1)
+    }
+
+    // Review 4, N-4: a lock file this process cannot open refuses the update
+    // before any transform runs.
+    func testUnopenableLockFileRefusesAndRunsNoTransform() async throws {
+        let fake = FakeKeychain()
+        let missing = lockDirectory.appendingPathComponent("missing/helper-state.lock").path
+        let store = KeychainStateStore(teamID: testTeamID, lockFile: missing, api: fake.api())
+        let entered = Flag()
+        do {
+            _ = try await store.update { state in
+                entered.set()
+                state.highestEpoch = 1
+            }
+            XCTFail("an update ran without its lock file")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .lockUnavailable)
+        }
+        XCTAssertFalse(entered.get(), "the transform ran without the lock")
+        XCTAssertTrue(fake.operations().isEmpty, "the update touched the Keychain without the lock")
+    }
+
+    // Review 4, N-4 and n-6: a lock held past the bounded wait refuses with
+    // lockUnavailable and runs no transform; it does not wait forever.
+    func testLockHeldPastTheDeadlineRefusesAndRunsNoTransform() async throws {
+        let fake = FakeKeychain()
+        let store = stateStore(fake)
+        let holder = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(holder, 0)
+        defer { _ = Darwin.close(holder) }
+        XCTAssertEqual(flock(holder, LOCK_EX | LOCK_NB), 0)
+        let release = Task {
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            _ = flock(holder, LOCK_UN)
+        }
+        defer { release.cancel() }
+
+        let entered = Flag()
+        let started = Date()
+        do {
+            _ = try await store.update { state in
+                entered.set()
+                state.highestEpoch = 1
+            }
+            XCTFail("an update ran while another descriptor held the lock")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .lockUnavailable)
+        }
+        XCTAssertGreaterThanOrEqual(
+            Date().timeIntervalSince(started),
+            1.9,
+            "the lock wait was shorter than the bound"
+        )
+        XCTAssertFalse(entered.get(), "the transform ran without the lock")
+        XCTAssertTrue(fake.operations().isEmpty, "the update touched the Keychain without the lock")
+    }
+
+    // Review 4, n-6: the lock descriptor is close-on-exec, so a helper cannot
+    // hand the lock to a child it execs.
+    func testLockDescriptorIsCloseOnExec() throws {
+        let descriptor = StateFileLock.openDescriptor(lockPath)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        defer { _ = Darwin.close(descriptor) }
+        XCTAssertEqual(
+            fcntl(descriptor, F_GETFD) & FD_CLOEXEC,
+            FD_CLOEXEC,
+            "the lock descriptor is inheritable across exec"
+        )
+    }
+
+    // Review 4, N-4: the in-process gate is shared per lock path, so two stores
+    // opened on one file cannot each hold a gate of their own.
+    func testTheInProcessGateIsSharedPerLockPath() {
+        let first = KeychainStateStore.gates.gate(for: lockPath)
+        let second = KeychainStateStore.gates.gate(for: lockPath)
+        let other = KeychainStateStore.gates.gate(for: lockPath + ".other")
+        XCTAssertTrue(first === second, "two stores on one lock file got separate gates")
+        XCTAssertFalse(first === other, "two lock files shared one gate")
     }
 }

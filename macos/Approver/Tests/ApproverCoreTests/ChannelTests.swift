@@ -83,6 +83,46 @@ private final class TrickleWriter: @unchecked Sendable {
     }
 }
 
+private final class ChannelWriteBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, ChannelError>?
+
+    func store(_ value: Result<Void, ChannelError>) {
+        lock.lock()
+        result = value
+        lock.unlock()
+    }
+
+    func take() -> Result<Void, ChannelError>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return result
+    }
+}
+
+/// startWrite runs one write off the test thread, so a test can close the
+/// channel while the writer is parked in poll.
+private func startWrite(
+    _ channel: FrameChannel,
+    _ frame: Frame,
+    timeout: TimeInterval
+) -> (DispatchSemaphore, ChannelWriteBox) {
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = ChannelWriteBox()
+    DispatchQueue.global().async {
+        do {
+            try channel.write(frame, timeout: timeout)
+            box.store(.success(()))
+        } catch let error as ChannelError {
+            box.store(.failure(error))
+        } catch {
+            box.store(.failure(.io(0)))
+        }
+        semaphore.signal()
+    }
+    return (semaphore, box)
+}
+
 private final class ChannelReadBox: @unchecked Sendable {
     private let lock = NSLock()
     private var result: Result<Frame, ChannelError>?
@@ -557,6 +597,163 @@ final class ChannelTests: XCTestCase {
         defer { closePair((fds[0], fds[1])) }
         XCTAssertFalse(Descriptors.isStreamSocket(fds[0]), "a pipe is not a socket")
         XCTAssertFalse(Descriptors.isStreamSocket(fds[1]), "a pipe is not a socket")
+    }
+
+    // Review 4, N-1: close wakes a blocked writer without freeing the number
+    // under it. A deferred flag restore must land on the writer's own
+    // descriptor, never on the pipe a fresh open was handed.
+    func testCloseDuringBlockedWriteLeavesAFreshDescriptorAlone() throws {
+        for round in 0..<50 {
+            let pair = try makeSocketPair()
+            var buffer: Int32 = 4096
+            _ = setsockopt(pair.0, SOL_SOCKET, SO_SNDBUF, &buffer, socklen_t(MemoryLayout<Int32>.size))
+            let channel = FrameChannel(fd: pair.0)
+            let frame = Frame(kind: .hello, body: .string(String(repeating: "a", count: 60_000)))
+            let (semaphore, box) = startWrite(channel, frame, timeout: 5)
+            usleep(20_000)
+            channel.close()
+            var fresh: [Int32] = [0, 0]
+            guard pipe(&fresh) == 0 else {
+                _ = Darwin.close(pair.1)
+                throw ChannelTestError.pipe(errno)
+            }
+            for descriptor in fresh {
+                _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
+            }
+            XCTAssertEqual(semaphore.wait(timeout: .now() + 2), .success, "round \(round): the blocked write never returned")
+            XCTAssertThrowsError(try box.take()?.get(), "round \(round): a write to a full socket with no reader completed")
+            usleep(5_000)
+            for descriptor in fresh {
+                XCTAssertGreaterThanOrEqual(
+                    fcntl(descriptor, F_GETFD),
+                    0,
+                    "round \(round): a fresh descriptor was closed"
+                )
+                let flags = fcntl(descriptor, F_GETFL)
+                XCTAssertEqual(
+                    flags & O_NONBLOCK,
+                    O_NONBLOCK,
+                    "round \(round): the writer's restore cleared a fresh descriptor's flags"
+                )
+            }
+            closePair((fresh[0], fresh[1]))
+            _ = Darwin.close(pair.1)
+        }
+    }
+
+    func testTooLargeLengthLeavesTheChannelDead() throws {
+        let pair = try makeSocketPair()
+        let channel = FrameChannel(fd: pair.0)
+        defer {
+            channel.close()
+            _ = Darwin.close(pair.1)
+        }
+        let oversize = Wire.maxPayload + 1
+        rawWrite(pair.1, [
+            UInt8((oversize >> 24) & 0xFF),
+            UInt8((oversize >> 16) & 0xFF),
+            UInt8((oversize >> 8) & 0xFF),
+            UInt8(oversize & 0xFF),
+        ])
+        XCTAssertThrowsError(try channel.read(timeout: 2)) { error in
+            XCTAssertEqual(error as? ChannelError, .tooLarge)
+        }
+        XCTAssertThrowsError(try channel.read(timeout: 0.1)) { error in
+            XCTAssertEqual(error as? ChannelError, .closed, "an oversize frame left the channel readable")
+        }
+        XCTAssertThrowsError(try channel.write(Frame(kind: .hello, body: .null), timeout: 0.1)) { error in
+            XCTAssertEqual(error as? ChannelError, .closed, "an oversize frame left the channel writable")
+        }
+    }
+
+    func testIOErrorLeavesTheChannelDead() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tailkeeper-channel-\(UUID().uuidString)")
+        let writeOnly = open(path.path, O_CREAT | O_WRONLY, 0o600)
+        XCTAssertGreaterThanOrEqual(writeOnly, 0)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let channel = FrameChannel(fd: writeOnly)
+        defer { channel.close() }
+        XCTAssertThrowsError(try channel.read(timeout: 1)) { error in
+            guard case .io = (error as? ChannelError) else {
+                return XCTFail("want an I/O error reading a write-only descriptor, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try channel.read(timeout: 0.1)) { error in
+            XCTAssertEqual(error as? ChannelError, .closed, "an I/O error left the channel readable")
+        }
+        XCTAssertThrowsError(try channel.write(Frame(kind: .hello, body: .null), timeout: 0.1)) { error in
+            XCTAssertEqual(error as? ChannelError, .closed, "an I/O error left the channel writable")
+        }
+    }
+
+    func testEOFLeavesTheChannelDead() throws {
+        let pair = try makeSocketPair()
+        let channel = FrameChannel(fd: pair.0)
+        defer {
+            channel.close()
+            _ = Darwin.close(pair.1)
+        }
+        _ = Darwin.close(pair.1)
+        XCTAssertThrowsError(try channel.read(timeout: 1)) { error in
+            XCTAssertEqual(error as? ChannelError, .closed)
+        }
+        XCTAssertThrowsError(try channel.write(Frame(kind: .hello, body: .null), timeout: 0.1)) { error in
+            XCTAssertEqual(error as? ChannelError, .closed, "an EOF left the channel writable")
+        }
+    }
+
+    func testWireErrorLeavesTheChannelOpen() throws {
+        let pair = try makeSocketPair()
+        let channel = FrameChannel(fd: pair.0)
+        defer {
+            channel.close()
+            _ = Darwin.close(pair.1)
+        }
+        rawWrite(pair.1, prefixed(Array(#"{"body":{},"kind":"bogus"}"#.utf8)))
+        XCTAssertThrowsError(try channel.read(timeout: 2)) { error in
+            XCTAssertEqual(error as? ChannelError, .wire(.unknownKind("bogus")))
+        }
+        let frame = Frame(kind: .hello, body: sampleBody())
+        rawWrite(pair.1, try Wire.encode(frame))
+        XCTAssertEqual(try channel.read(timeout: 2), frame, "a wire error closed a channel whose framing was intact")
+    }
+
+    func testMarkCloseOnExecMarksAStrayDescriptorBelowTheKeptOne() throws {
+        var stray: [Int32] = [0, 0]
+        var keptPipe: [Int32] = [0, 0]
+        guard pipe(&stray) == 0 else { throw ChannelTestError.pipe(errno) }
+        guard pipe(&keptPipe) == 0 else {
+            closePair((stray[0], stray[1]))
+            throw ChannelTestError.pipe(errno)
+        }
+        defer {
+            closePair((stray[0], stray[1]))
+            closePair((keptPipe[0], keptPipe[1]))
+        }
+        for descriptor in stray {
+            _ = fcntl(descriptor, F_SETFD, fcntl(descriptor, F_GETFD) & ~FD_CLOEXEC)
+        }
+        let kept = max(keptPipe[0], keptPipe[1])
+        _ = Descriptors.markCloseOnExec(except: [kept])
+        for descriptor in stray {
+            XCTAssertLessThan(descriptor, kept, "the test needs the stray descriptor numbered below the kept one")
+            XCTAssertEqual(
+                fcntl(descriptor, F_GETFD) & FD_CLOEXEC,
+                FD_CLOEXEC,
+                "a stray descriptor below the kept one stayed inheritable"
+            )
+        }
+    }
+
+    func testNonAFUnixStreamSocketIsRefused() throws {
+        let inet = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(inet, 0)
+        defer { _ = Darwin.close(inet) }
+        XCTAssertFalse(
+            Descriptors.isStreamSocket(inet),
+            "an AF_INET stream socket passed for the helper's AF_UNIX channel"
+        )
     }
 
     func testListeningAndDatagramSocketsAreNotStreamSockets() throws {

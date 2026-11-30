@@ -395,4 +395,28 @@ final class MessagesTests: XCTestCase {
             0
         )
     }
+
+    // Review 4, n-7: a refusal that ends further away than a day is clamped to
+    // the same 86400 the decoders cap, so the helper always writes a body it
+    // can itself read back.
+    func testResultRetryAfterSecondsClampsToADay() throws {
+        let far = ApprovalResult(
+            outcome: .refused(.rateLimited(until: messageNow.addingTimeInterval(10 * 24 * 3600))),
+            keyClass: nil,
+            signature: nil
+        )
+        XCTAssertEqual(
+            try Messages.decodeResult(Messages.result(far, now: messageNow)).retryAfterSeconds,
+            86400
+        )
+        let farSuppression = ApprovalResult(
+            outcome: .refused(.suppressedAfterDeny(until: messageNow.addingTimeInterval(2 * 24 * 3600))),
+            keyClass: nil,
+            signature: nil
+        )
+        XCTAssertEqual(
+            try Messages.decodeResult(Messages.result(farSuppression, now: messageNow)).retryAfterSeconds,
+            86400
+        )
+    }
 }

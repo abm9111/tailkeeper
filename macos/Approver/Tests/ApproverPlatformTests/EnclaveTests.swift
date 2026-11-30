@@ -1,6 +1,7 @@
 import ApproverCore
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import Security
 import XCTest
 
@@ -543,6 +544,48 @@ final class EnclaveTests: XCTestCase {
             call?.token.context === evaluator.handedContext(),
             "the signer carried a context other than the one the sheet evaluated"
         )
+    }
+
+    // Review 3, I4: the lookup builder's context branch attaches the context
+    // the sheet evaluated and forbids the system from asking a second time.
+    func testKeyLookupWithContextCarriesItAndForbidsInteraction() {
+        let context = LAContext()
+        context.interactionNotAllowed = false
+        let tag = "dev.example.context"
+        let query = KeyAttributes.lookup(tag: tag, group: testGroup, context: context)
+        XCTAssertEqual(query.count, 7)
+        let attached = query[kSecUseAuthenticationContext as String] as? LAContext
+        XCTAssertTrue(attached === context, "the lookup did not carry the evaluated context")
+        XCTAssertTrue(context.interactionNotAllowed, "the lookup allowed a second sheet")
+        XCTAssertEqual(query[kSecAttrApplicationTag as String] as? Data, Data(tag.utf8))
+        XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, testGroup)
+        XCTAssertEqual(query[kSecReturnRef as String] as? Bool, true)
+    }
+
+    // Review 3, I4: a passcode approval signs with key P's tag, never key B's.
+    func testPasscodeApprovalSignsWithKeyPTag() async throws {
+        let box = ApprovalContextBox()
+        let evaluator = FakeEvaluator()
+        let keys = FakeKeys()
+        let auth = LocalAuthenticator(
+            teamID: testTeamID,
+            box: box,
+            evaluator: evaluator,
+            keys: keys.api()
+        )
+        let signer = makeSigner(keys, box: box)
+        _ = try signer.createKeys()
+        _ = try await auth.approve(reason: "Approve", requirement: .passcodeOnly)
+        let message = SignedMessage.bytes(
+            id: testPlanID,
+            sealedSHA256: testSealedDigest,
+            passwordAsPresence: false
+        )
+        _ = try await signer.sign(message, keyClass: .passcode)
+        let call = keys.signCalls().last
+        XCTAssertEqual(call?.tag, passcodeTag, "a passcode approval signed with another key")
+        XCTAssertEqual(call?.group, testGroup)
+        XCTAssertEqual(call?.message, message)
     }
 
     func testNonContextTokenIsRefused() {

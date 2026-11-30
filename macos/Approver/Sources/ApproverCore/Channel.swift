@@ -27,16 +27,31 @@ public enum ChannelError: Error, Equatable {
 /// flight at once; close wakes both and is idempotent. The channel never
 /// accepts, listens or binds; it only reads and writes the descriptor it was
 /// given.
+///
+/// The descriptor number outlives every user of it (review 4, N-1): close shuts
+/// the socket down and marks it closed, but the number is freed only after the
+/// in-flight reader and writer have left, and in deinit. A write's flag restore
+/// therefore can never land on a descriptor a later open was handed.
 public final class FrameChannel: @unchecked Sendable {
     private let stateLock = NSLock()
     private let readLock = NSLock()
     private let writeLock = NSLock()
     private var fd: Int32
     private var isClosed = false
+    /// inFlight counts the reader and the writer inside a call, so the
+    /// descriptor is closed only when nobody holds its number.
+    private var inFlight = 0
+    /// pendingClose is the descriptor close deferred because a call still held
+    /// it. endUse and deinit free it.
+    private var pendingClose: Int32 = -1
     /// The part of a frame already read. Only the reader touches these, under
     /// readLock, so a timeout can leave them in place for the next call.
     private var partialHeader: [UInt8] = []
     private var partialPayload: [UInt8] = []
+    /// scratch is the one read buffer fill reuses: a frame delivered in many
+    /// small reads must not allocate a fresh array for every chunk (review 4,
+    /// n-8).
+    private var scratch: [UInt8] = []
 
     public init(fd: Int32) {
         self.fd = fd
@@ -56,7 +71,13 @@ public final class FrameChannel: @unchecked Sendable {
     }
 
     deinit {
-        close()
+        markDead()
+        stateLock.lock()
+        let descriptor = pendingClose
+        pendingClose = -1
+        stateLock.unlock()
+        guard descriptor >= 0 else { return }
+        _ = Darwin.close(descriptor)
     }
 
     /// read returns the next frame, waiting no longer than timeout in total.
@@ -66,7 +87,8 @@ public final class FrameChannel: @unchecked Sendable {
     public func read(timeout: TimeInterval) throws(ChannelError) -> Frame {
         readLock.lock()
         defer { readLock.unlock() }
-        let descriptor = try currentDescriptor()
+        let descriptor = try beginUse()
+        defer { endUse() }
         let deadline = Self.monotonic() + timeout
         do {
             try fill(&partialHeader, to: 4, fd: descriptor, deadline: deadline)
@@ -108,7 +130,8 @@ public final class FrameChannel: @unchecked Sendable {
     public func write(_ frame: Frame, timeout: TimeInterval = 5) throws(ChannelError) {
         writeLock.lock()
         defer { writeLock.unlock() }
-        let descriptor = try currentDescriptor()
+        let descriptor = try beginUse()
+        defer { endUse() }
         let bytes: [UInt8]
         do {
             bytes = try Wire.encode(frame)
@@ -131,26 +154,56 @@ public final class FrameChannel: @unchecked Sendable {
         markDead()
     }
 
-    private func currentDescriptor() throws(ChannelError) -> Int32 {
+    /// beginUse claims the descriptor for one call and counts the call as in
+    /// flight, so close cannot free the number while a thread still uses it.
+    private func beginUse() throws(ChannelError) -> Int32 {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard !isClosed, fd >= 0 else { throw .closed }
+        inFlight += 1
         return fd
     }
 
+    /// endUse leaves the call and closes the descriptor once the last user is
+    /// gone, if close deferred it.
+    private func endUse() {
+        stateLock.lock()
+        if inFlight > 0 { inFlight -= 1 }
+        var descriptor: Int32 = -1
+        if isClosed, inFlight == 0, pendingClose >= 0 {
+            descriptor = pendingClose
+            pendingClose = -1
+        }
+        stateLock.unlock()
+        guard descriptor >= 0 else { return }
+        _ = Darwin.close(descriptor)
+    }
+
     /// markDead is close and the failure teardown: the state lock is taken only
-    /// to claim the descriptor, then shutdown and close happen outside every
-    /// lock, so the reader blocked in poll is woken rather than waited for.
+    /// to claim the descriptor, then shutdown happens outside every lock, so the
+    /// reader blocked in poll is woken rather than waited for. The close itself
+    /// waits until no call holds the number (review 4, N-1).
     private func markDead() {
         stateLock.lock()
         let descriptor = fd
         let already = isClosed
         isClosed = true
         fd = -1
+        let idle = inFlight == 0
+        if !already, !idle, descriptor >= 0 {
+            pendingClose = descriptor
+        }
         stateLock.unlock()
         guard !already, descriptor >= 0 else { return }
         _ = Darwin.shutdown(descriptor, SHUT_RDWR)
+        guard idle else { return }
         _ = Darwin.close(descriptor)
+    }
+
+    private func isClosedNow() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isClosed
     }
 
     /// fill reads until buffer holds count bytes. On a timeout the bytes it did
@@ -165,17 +218,21 @@ public final class FrameChannel: @unchecked Sendable {
         while buffer.count < count {
             try waitReadable(fd: fd, deadline: deadline)
             let want = count - buffer.count
-            var chunk = [UInt8](repeating: 0, count: want)
-            let received = chunk.withUnsafeMutableBytes { raw -> Int in
+            if scratch.count < want {
+                scratch = [UInt8](repeating: 0, count: want)
+            }
+            let received = scratch.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
                 return Darwin.read(fd, base, want)
             }
             if received == 0 { throw .closed }
             if received < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                throw .io(errno)
+                // errno is captured before any other call can overwrite it.
+                let code = errno
+                if code == EINTR || code == EAGAIN || code == EWOULDBLOCK { continue }
+                throw .io(code)
             }
-            buffer.append(contentsOf: chunk[0..<received])
+            buffer.append(contentsOf: scratch[0..<received])
         }
     }
 
@@ -193,7 +250,10 @@ public final class FrameChannel: @unchecked Sendable {
             _ = fcntl(fd, F_SETFL, original | O_NONBLOCK)
         }
         defer {
-            if original >= 0 {
+            // Once the channel is closed the descriptor's flags no longer
+            // belong to this call: restoring them could touch a number already
+            // reclaimed (review 4, N-1).
+            if original >= 0, !isClosedNow() {
                 _ = fcntl(fd, F_SETFL, original)
             }
         }
@@ -247,9 +307,11 @@ public final class FrameChannel: @unchecked Sendable {
                 return
             }
             if ready < 0 {
+                // errno is captured before any other call can overwrite it.
+                let code = errno
                 try checkOpen()
-                if errno == EINTR { continue }
-                throw .io(errno)
+                if code == EINTR { continue }
+                throw .io(code)
             }
             try checkOpen()
             if remaining <= 0 { throw .timeout }
