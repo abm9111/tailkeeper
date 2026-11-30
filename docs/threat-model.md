@@ -54,6 +54,7 @@ This is section 3 of the design (`docs/design.md`), published on its own as the 
   - Detection: *Planned, not implemented in 0.6.0:* `audit_reconcile` compares Tailscale's audit log against tailkeeper's plans (§14). How Tailscale attributes OAuth-client actions is a live acceptance item.
   - Hardened mode removes this exposure.
 - **Same-user code that drives an interactive approver.** A desktop-automation agent can click a dialog; any process can allocate a pseudo-terminal or answer an MCP elicitation through a permissive host. Plans that grant access, weaken a control or cannot be undone should require a hardware-key signature with a touch (§8.3).
+- **Same-user code that execs the genuine helper.** The helper trusts only the socket it inherited, so it cannot tell a genuine tailkeeper from another program running as the same user: that program can trigger approval popups within the rate limits and draw its own window. It cannot approve anything without the system sheet, read the Keychain secret or get a token, because the helper decides from facts it fetches itself and performs the write itself; and, once S3 wires the launcher, Go refuses a helper that fails its code-signature check, so a replaced or unsigned helper never receives a plan.
 
 **In hardened mode:**
 - Root on the machine, or anyone who can act as `_tailkeeper`.
