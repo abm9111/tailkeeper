@@ -70,6 +70,8 @@ private let requiredCaseNames: [String] = [
     "bodies/result-signature-on-refused.bin",
     "bodies/result-signature-without-key-class.bin",
     "bodies/result-status-above-http.bin",
+    "bodies/result-status-at-maximum.bin",
+    "bodies/result-status-at-minimum.bin",
     "bodies/result-status-below-http.bin",
     "bodies/result-unpadded-base64.bin",
     "bodies/result-unknown-key-class.bin",

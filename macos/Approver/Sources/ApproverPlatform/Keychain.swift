@@ -273,14 +273,19 @@ final class StateFileLock: @unchecked Sendable {
     /// acquire retries a non-blocking exclusive lock until the deadline. A
     /// blocking flock on a cooperative thread waits for a same-user process
     /// with no bound at all, which is a denial of service with a fail-closed
-    /// refusal as its only remedy.
+    /// refusal as its only remedy. A cancelled waiter stops at once rather than
+    /// spinning (review 5, I-2): the sleep's cancellation is the refusal.
     private func acquire(_ descriptor: Int32) async throws {
         let deadline = Self.monotonic() + Self.deadline
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
             let code = errno
             guard code == EWOULDBLOCK else { throw KeychainError.lockUnavailable }
             guard Self.monotonic() < deadline else { throw KeychainError.lockUnavailable }
-            try? await Task.sleep(nanoseconds: 20_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            } catch {
+                throw KeychainError.lockUnavailable
+            }
         }
     }
 

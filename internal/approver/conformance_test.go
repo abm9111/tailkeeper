@@ -546,6 +546,10 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 		approver.ResultBody{Outcome: "applied", Status: 99}, false, "bad_field")
 	addBody(t, cases, "result-status-above-http", approver.KindResult,
 		approver.ResultBody{Outcome: "applied", Status: 600}, false, "bad_field")
+	addBody(t, cases, "result-status-at-minimum", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: 100}, true, "")
+	addBody(t, cases, "result-status-at-maximum", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: 599}, true, "")
 	addBody(t, cases, "result-negative-retry", approver.KindResult,
 		approver.ResultBody{Outcome: "refused", Refusal: "rate_limited", RetryAfterSeconds: -1}, false, "bad_field")
 	addBody(t, cases, "result-unknown-key-class", approver.KindResult,
@@ -1021,6 +1025,8 @@ func TestConformanceBodies(t *testing.T) {
 		"bodies/result-not-run-signed.bin":              false,
 		"bodies/result-status-below-http.bin":           false,
 		"bodies/result-status-above-http.bin":           false,
+		"bodies/result-status-at-minimum.bin":           false,
+		"bodies/result-status-at-maximum.bin":           false,
 		"bodies/result-unknown-key-class.bin":           false,
 		"bodies/result-non-canonical-base64.bin":        false,
 		"bodies/result-case-variant.bin":                false,

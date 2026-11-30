@@ -551,9 +551,11 @@ public actor ApprovalSession {
 
     /// postWrite writes the in-flight entry, sends the one POST and settles on
     /// the read-back. The in-flight update re-checks the kill switch and the
-    /// configuration immediately before the write (review 4, n-1), and a save
-    /// that fails there refuses with no key class and no signature: a refused
-    /// result must not carry either (review 4, N-2).
+    /// configuration immediately before the write (review 4, n-1), and the
+    /// opt-in as well when the decision used it (review 5, M-3): a setting
+    /// turned off between the post-prompt re-read and this update refuses here.
+    /// A save that fails there refuses with no key class and no signature: a
+    /// refused result must not carry either (review 4, N-2).
     private func postWrite(_ signed: SignedApproval, writeToken: String) async -> ApprovalResult {
         let approved = signed.approved
         let plan = approved.plan
@@ -561,6 +563,9 @@ public actor ApprovalSession {
             try await state.update { fresh in
                 guard !fresh.killSwitch else { throw Refusal.killSwitchOn }
                 guard fresh.configured else { throw Refusal.notConfigured }
+                if approved.passwordAsPresence, !fresh.passwordAsPresence {
+                    throw Refusal.presenceUnavailable
+                }
                 try fresh.record(Self.ledgerEntry(
                     plan: plan,
                     at: approved.at,

@@ -173,8 +173,13 @@ public enum Messages {
         if case let .refused(refusal) = r.outcome {
             refusalText = refusalName(refusal)
         }
+        // A local failure's code is written only when it is a status a response
+        // could carry; anything else becomes 0, the value the decoder accepts
+        // for "no request answered", so the helper never writes a body it would
+        // itself refuse (review 5, M-4).
         var status = 0
-        if case let .failed(code) = r.outcome {
+        if case let .failed(code) = r.outcome,
+           code >= minimumStatus, code <= maximumStatus {
             status = code
         }
         let signature: JSONValue = r.signature.map { .string(encodeBase64($0)) } ?? .null

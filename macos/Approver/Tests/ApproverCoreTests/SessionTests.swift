@@ -510,6 +510,83 @@ private func runSession(
     )
 }
 
+/// assertRefusedRoundTrips checks the refusal and its wire form: a refusal the
+/// session returns but its own decoder refuses is a protocol hole (review 5,
+/// M-2).
+private func assertRefusedRoundTrips(
+    _ result: ApprovalResult,
+    _ refusal: Refusal,
+    now: Date = sessionNow,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) {
+    XCTAssertEqual(result.outcome, .refused(refusal), file: file, line: line)
+    assertResultRoundTrips(result, now: now, file: file, line: line)
+}
+
+/// runWithPromptChange runs one session to the popup and applies a settings
+/// change while it is open: the post-prompt re-checks (kill switch, tombstone,
+/// opt-in) all have this shape (review 5, M-2).
+private func runWithPromptChange(
+    _ change: @escaping @Sendable (inout HelperState) -> Void,
+    touchIDAvailable: Bool = true,
+    minAssurance: Assurance = .session,
+    initial: HelperState = HelperState()
+) async -> ApprovalResult {
+    let gate = PromptGate()
+    let stateStore = SessionStateStore(initial)
+    let session = makeSession(
+        transport: SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ]),
+        authenticator: SessionAuthenticator(
+            touchIDAvailable: touchIDAvailable,
+            result: .passcode,
+            gate: gate
+        ),
+        signer: SessionSigner(signature: [0x30]),
+        stateStore: stateStore
+    )
+    async let running = session.run(
+        sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+        explainerModelled: true,
+        minAssurance: minAssurance,
+        peerEpoch: 1
+    )
+    await gate.waitUntilPrompted()
+    _ = try? await stateStore.update { fresh in change(&fresh) }
+    await gate.release()
+    return await running
+}
+
+/// runWithWriteTokenChange applies a settings change while the write token is
+/// requested: that instant is after the post-prompt re-check and before the
+/// in-flight update, the window review 5 (n-1, M-2, M-3) names.
+private func runWithWriteTokenChange(
+    _ change: @escaping @Sendable (inout HelperState) -> Void,
+    touchIDAvailable: Bool = true,
+    minAssurance: Assurance = .session,
+    initial: HelperState = HelperState()
+) async -> ApprovalResult {
+    let stateStore = SessionStateStore(initial)
+    let transport = SessionTransport(happyResponses(), onWriteToken: {
+        _ = try? await stateStore.update { fresh in change(&fresh) }
+    })
+    let session = makeSession(
+        transport: transport,
+        authenticator: SessionAuthenticator(touchIDAvailable: touchIDAvailable, result: .passcode),
+        signer: SessionSigner(signature: [0x30]),
+        stateStore: stateStore
+    )
+    return await session.run(
+        sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+        explainerModelled: true,
+        minAssurance: minAssurance,
+        peerEpoch: 1
+    )
+}
+
 final class SessionTests: XCTestCase {
     func testHappyPathPostsOnceAndRecordsLedger() async throws {
         let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
@@ -1879,6 +1956,56 @@ final class SessionTests: XCTestCase {
             now: sessionNow
         )
 
+        // Review 5, M-2: every refusal path, including the ones only a change
+        // during the popup or the write-token request can reach, must decode on
+        // the helper's own side.
+        assertRefusedRoundTrips(
+            await runSession(responses: happyResponses(), stateStore: SessionStateStore(failSaveAt: 1)),
+            .stateUnsaved,
+            now: sessionNow
+        )
+        assertRefusedRoundTrips(
+            await runWithPromptChange { $0.killSwitch = true },
+            .killSwitchOn,
+            now: sessionNow
+        )
+        assertRefusedRoundTrips(
+            await runWithPromptChange { $0.tombstone() },
+            .notConfigured,
+            now: sessionNow
+        )
+        let optedInCopy = optedIn
+        assertRefusedRoundTrips(
+            await runWithPromptChange(
+                { $0.passwordAsPresence = false },
+                touchIDAvailable: false,
+                minAssurance: .presence,
+                initial: optedInCopy
+            ),
+            .presenceUnavailable,
+            now: sessionNow
+        )
+        assertRefusedRoundTrips(
+            await runWithWriteTokenChange { $0.killSwitch = true },
+            .killSwitchOn,
+            now: sessionNow
+        )
+        assertRefusedRoundTrips(
+            await runWithWriteTokenChange { $0.tombstone() },
+            .notConfigured,
+            now: sessionNow
+        )
+        assertRefusedRoundTrips(
+            await runWithWriteTokenChange(
+                { $0.passwordAsPresence = false },
+                touchIDAvailable: false,
+                minAssurance: .presence,
+                initial: optedInCopy
+            ),
+            .presenceUnavailable,
+            now: sessionNow
+        )
+
         let gate = PromptGate()
         let transport = SessionTransport(happyResponses())
         let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: gate)
@@ -2081,5 +2208,46 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(writeTokenRequests(requests).isEmpty, "a removed helper requested a write token")
         let messages = await signer.recordedMessages()
         XCTAssertTrue(messages.isEmpty, "a removed helper signed a message")
+    }
+
+    // Review 5, n-1 and M-3: the in-flight update is the last gate before the
+    // write. A tombstone that lands between the post-prompt re-read and that
+    // update must stop the write, and so must the opt-in being turned off after
+    // the decision used it (plants S5 and S14).
+    func testInFlightUpdateReChecksConfiguredAndTheOptIn() async throws {
+        let tombstoneStore = SessionStateStore()
+        let tombstoneTransport = SessionTransport(happyResponses(), onWriteToken: {
+            _ = try? await tombstoneStore.update { fresh in fresh.tombstone() }
+        })
+        let tombstoneSession = makeSession(
+            transport: tombstoneTransport,
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: tombstoneStore
+        )
+        let tombstoned = await tombstoneSession.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        XCTAssertEqual(tombstoned.outcome, .refused(.notConfigured))
+        XCTAssertNil(tombstoned.signature, "a refused in-flight check carried a signature")
+        let tombstoneRequests = await tombstoneTransport.recorded()
+        XCTAssertTrue(
+            tagWriteRequests(tombstoneRequests).isEmpty,
+            "a removed helper wrote after the in-flight check"
+        )
+
+        var optedIn = HelperState()
+        optedIn.passwordAsPresence = true
+        let optedOut = await runWithWriteTokenChange(
+            { $0.passwordAsPresence = false },
+            touchIDAvailable: false,
+            minAssurance: .presence,
+            initial: optedIn
+        )
+        XCTAssertEqual(optedOut.outcome, .refused(.presenceUnavailable))
+        XCTAssertNil(optedOut.signature, "a refused in-flight opt-in check carried a signature")
     }
 }

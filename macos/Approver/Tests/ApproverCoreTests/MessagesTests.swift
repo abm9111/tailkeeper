@@ -415,6 +415,22 @@ final class MessagesTests: XCTestCase {
         }
     }
 
+    // Review 5, M-4: a local failure code outside the HTTP range is written as
+    // 0, never as a status the decoder refuses, so the helper's own result
+    // always reads back.
+    func testResultFailedStatusOutsideTheHTTPRangeEncodesAsZero() throws {
+        for code in [-1, 99, 600, 1000] {
+            let result = ApprovalResult(outcome: .failed(code), keyClass: nil, signature: nil)
+            let body = try Messages.decodeResult(Messages.result(result, now: messageNow))
+            XCTAssertEqual(body.status, 0, "a local failure code of \(code) was written as a status")
+        }
+        for code in [100, 200, 599] {
+            let result = ApprovalResult(outcome: .failed(code), keyClass: nil, signature: nil)
+            let body = try Messages.decodeResult(Messages.result(result, now: messageNow))
+            XCTAssertEqual(body.status, code, "an HTTP failure code of \(code) lost its status")
+        }
+    }
+
     // Review 4, n-7: a refusal that ends further away than a day is clamped to
     // the same 86400 the decoders cap, so the helper always writes a body it
     // can itself read back.

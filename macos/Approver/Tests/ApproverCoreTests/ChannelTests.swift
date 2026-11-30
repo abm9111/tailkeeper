@@ -8,10 +8,20 @@ private enum ChannelTestError: Error {
     case pipe(Int32)
 }
 
+/// setNoSigPipe makes a test's own socket return EPIPE instead of killing the
+/// test process with SIGPIPE: a channel whose SO_NOSIGPIPE was removed must
+/// fail an assertion, not crash the suite (review 5, M-6 / plant C10).
+private func setNoSigPipe(_ fd: Int32) {
+    var off: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &off, socklen_t(MemoryLayout<Int32>.size))
+}
+
 private func makeSocketPair() throws -> (Int32, Int32) {
     var fds: [Int32] = [0, 0]
     let result = socketpair(AF_UNIX, SOCK_STREAM, 0, &fds)
     guard result == 0 else { throw ChannelTestError.socketpair(result) }
+    setNoSigPipe(fds[0])
+    setNoSigPipe(fds[1])
     return (fds[0], fds[1])
 }
 
@@ -698,6 +708,10 @@ final class ChannelTests: XCTestCase {
         XCTAssertThrowsError(try channel.read(timeout: 1)) { error in
             XCTAssertEqual(error as? ChannelError, .closed)
         }
+        // Review 5, C9: the channel's own state must say dead, not only the
+        // socket. A write to a closed peer fails with EPIPE either way, so the
+        // state is the assertion that tells the two apart.
+        XCTAssertTrue(channel.isClosed, "an EOF left the channel's own state open")
         XCTAssertThrowsError(try channel.write(Frame(kind: .hello, body: .null), timeout: 0.1)) { error in
             XCTAssertEqual(error as? ChannelError, .closed, "an EOF left the channel writable")
         }
@@ -788,5 +802,159 @@ final class ChannelTests: XCTestCase {
         guard datagram == 0 else { throw ChannelTestError.socketpair(datagram) }
         defer { closePair((fds[0], fds[1])) }
         XCTAssertFalse(Descriptors.isStreamSocket(fds[0]), "a datagram socket is not a stream socket")
+    }
+
+    // Review 5, I-1: a close during a blocked read leaves the descriptor for the
+    // call to free, and the number must be closed once the call has returned. A
+    // channel that forgets it leaks one descriptor per approval (plants C4-C6).
+    func testCloseDuringBlockedReadFreesTheDescriptorAfterTheCall() throws {
+        let pair = try makeSocketPair()
+        var channel: FrameChannel? = FrameChannel(fd: pair.0)
+        defer { _ = Darwin.close(pair.1) }
+        let (semaphore, box) = startRead(channel!, timeout: 5)
+        usleep(100_000)
+        channel!.close()
+        XCTAssertEqual(semaphore.wait(timeout: .now() + 2), .success, "the blocked read never returned")
+        guard case let .failure(error)? = box.take() else {
+            return XCTFail("the blocked read returned a frame")
+        }
+        XCTAssertEqual(error, .closed)
+        XCTAssertEqual(
+            fcntl(pair.0, F_GETFD),
+            -1,
+            "the close during a blocked read leaked the descriptor"
+        )
+        channel = nil
+    }
+
+    // Review 5, I-1: the same bookkeeping for the writer. Its deferred flag
+    // restore returns before the call does, so the descriptor must be gone by
+    // the time the write reports failure.
+    func testCloseDuringBlockedWriteFreesTheDescriptorAfterTheCall() throws {
+        let pair = try makeSocketPair()
+        var buffer: Int32 = 4096
+        _ = setsockopt(pair.0, SOL_SOCKET, SO_SNDBUF, &buffer, socklen_t(MemoryLayout<Int32>.size))
+        var channel: FrameChannel? = FrameChannel(fd: pair.0)
+        defer { _ = Darwin.close(pair.1) }
+        let frame = Frame(kind: .hello, body: .string(String(repeating: "a", count: 60_000)))
+        let (semaphore, box) = startWrite(channel!, frame, timeout: 5)
+        usleep(20_000)
+        channel!.close()
+        XCTAssertEqual(semaphore.wait(timeout: .now() + 2), .success, "the blocked write never returned")
+        XCTAssertThrowsError(try box.take()?.get(), "a write to a full socket with no reader completed")
+        XCTAssertEqual(
+            fcntl(pair.0, F_GETFD),
+            -1,
+            "the close during a blocked write leaked the descriptor"
+        )
+        channel = nil
+    }
+
+    // Review 5, I-1: a deinit after a deferred close must free the number once.
+    // The blocked read's endUse has already closed it, a fresh pipe takes the
+    // number, and a deinit that closed it again would land on that pipe (plants
+    // C13 and C14).
+    func testDeinitAfterADeferredCloseDoesNotCloseAReusedDescriptor() throws {
+        let pair = try makeSocketPair()
+        var channel: FrameChannel? = FrameChannel(fd: pair.0)
+        defer { _ = Darwin.close(pair.1) }
+        let (semaphore, box) = startRead(channel!, timeout: 5)
+        usleep(100_000)
+        channel!.close()
+        XCTAssertEqual(semaphore.wait(timeout: .now() + 2), .success, "the blocked read never returned")
+        guard case .failure? = box.take() else {
+            return XCTFail("the blocked read returned a frame")
+        }
+        XCTAssertEqual(fcntl(pair.0, F_GETFD), -1, "the deferred close leaked the descriptor")
+        var replacement: [Int32] = [0, 0]
+        guard pipe(&replacement) == 0 else { throw ChannelTestError.pipe(errno) }
+        defer { closePair((replacement[0], replacement[1])) }
+        XCTAssertTrue(
+            replacement.contains(pair.0),
+            "the test needs the freed descriptor number to be reused"
+        )
+        channel = nil
+        usleep(5_000)
+        for descriptor in replacement {
+            XCTAssertGreaterThanOrEqual(
+                fcntl(descriptor, F_GETFD),
+                0,
+                "a deinit after a deferred close closed a reused descriptor"
+            )
+        }
+    }
+
+    // Review 5, C9: a dead channel is not a peer that has gone. The peer
+    // half-closes its write side but keeps reading, so only the channel's own
+    // state can refuse the write that follows the EOF.
+    func testEOFAfterAHalfCloseMarksTheChannelItselfClosed() throws {
+        let pair = try makeSocketPair()
+        let channel = FrameChannel(fd: pair.0)
+        defer {
+            channel.close()
+            _ = Darwin.close(pair.1)
+        }
+        XCTAssertFalse(channel.isClosed, "a fresh channel reports itself closed")
+        XCTAssertEqual(Darwin.shutdown(pair.1, SHUT_WR), 0)
+        XCTAssertThrowsError(try channel.read(timeout: 1)) { error in
+            XCTAssertEqual(error as? ChannelError, .closed)
+        }
+        XCTAssertTrue(channel.isClosed, "an EOF left the channel's own state open")
+        XCTAssertThrowsError(try channel.write(Frame(kind: .hello, body: sampleBody()), timeout: 0.5)) { error in
+            XCTAssertEqual(
+                error as? ChannelError,
+                .closed,
+                "a write after EOF reached a peer whose read side was still open"
+            )
+        }
+    }
+
+    // Review 5, I-3: the earlier AF_INET case was an unconnected socket, which
+    // getpeername already refuses. A connected loopback pair is a stream socket
+    // with a peer, so only the address family check refuses it (127.0.0.1 only).
+    func testConnectedLoopbackAFINETStreamSocketIsRefused() throws {
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listener, 0)
+        defer { _ = Darwin.close(listener) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        // 127.0.0.1 in network byte order.
+        address.sin_addr = in_addr(s_addr: 0x0100_007F)
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(listener, 1), 0)
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listener, $0, &length)
+            }
+        }
+        XCTAssertEqual(named, 0)
+        let client = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(client, 0)
+        defer { _ = Darwin.close(client) }
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(client, $0, length)
+            }
+        }
+        XCTAssertEqual(connected, 0)
+        let server = accept(listener, nil, nil)
+        XCTAssertGreaterThanOrEqual(server, 0)
+        defer { _ = Darwin.close(server) }
+        XCTAssertFalse(
+            Descriptors.isStreamSocket(client),
+            "a connected AF_INET stream socket passed for the helper's AF_UNIX channel"
+        )
+        XCTAssertFalse(
+            Descriptors.isStreamSocket(server),
+            "an accepted AF_INET stream socket passed for the helper's AF_UNIX channel"
+        )
     }
 }

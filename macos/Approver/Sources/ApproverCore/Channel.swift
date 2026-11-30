@@ -37,7 +37,8 @@ public final class FrameChannel: @unchecked Sendable {
     private let readLock = NSLock()
     private let writeLock = NSLock()
     private var fd: Int32
-    private var isClosed = false
+    /// closed is the channel's own state, never the peer's.
+    private var closed = false
     /// inFlight counts the reader and the writer inside a call, so the
     /// descriptor is closed only when nobody holds its number.
     private var inFlight = 0
@@ -52,6 +53,17 @@ public final class FrameChannel: @unchecked Sendable {
     /// small reads must not allocate a fresh array for every chunk (review 4,
     /// n-8).
     private var scratch: [UInt8] = []
+
+    /// isClosed reports the channel's own closed state, never the peer's: after
+    /// an EOF or an I/O error the channel closes itself, and a reader must be
+    /// able to tell that apart from a peer that merely went away. A test asserts
+    /// it after the call that found the EOF has returned, so no descriptor is
+    /// read here (review 5, C9).
+    var isClosed: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return closed
+    }
 
     public init(fd: Int32) {
         self.fd = fd
@@ -159,7 +171,7 @@ public final class FrameChannel: @unchecked Sendable {
     private func beginUse() throws(ChannelError) -> Int32 {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard !isClosed, fd >= 0 else { throw .closed }
+        guard !closed, fd >= 0 else { throw .closed }
         inFlight += 1
         return fd
     }
@@ -170,7 +182,7 @@ public final class FrameChannel: @unchecked Sendable {
         stateLock.lock()
         if inFlight > 0 { inFlight -= 1 }
         var descriptor: Int32 = -1
-        if isClosed, inFlight == 0, pendingClose >= 0 {
+        if closed, inFlight == 0, pendingClose >= 0 {
             descriptor = pendingClose
             pendingClose = -1
         }
@@ -179,31 +191,29 @@ public final class FrameChannel: @unchecked Sendable {
         _ = Darwin.close(descriptor)
     }
 
-    /// markDead is close and the failure teardown: the state lock is taken only
-    /// to claim the descriptor, then shutdown happens outside every lock, so the
-    /// reader blocked in poll is woken rather than waited for. The close itself
-    /// waits until no call holds the number (review 4, N-1).
+    /// markDead is close and the failure teardown. shutdown runs while the state
+    /// lock is held, before the descriptor is published for a deferred close and
+    /// before it is closed: once the number is free an open can hand it to
+    /// something else, and this shutdown must never land on that (review 5,
+    /// M-1). The close itself still waits until no call holds the number
+    /// (review 4, N-1).
     private func markDead() {
         stateLock.lock()
         let descriptor = fd
-        let already = isClosed
-        isClosed = true
+        let already = closed
+        closed = true
         fd = -1
         let idle = inFlight == 0
+        if !already, descriptor >= 0 {
+            _ = Darwin.shutdown(descriptor, SHUT_RDWR)
+        }
         if !already, !idle, descriptor >= 0 {
             pendingClose = descriptor
         }
+        let closeNow = !already && idle && descriptor >= 0
         stateLock.unlock()
-        guard !already, descriptor >= 0 else { return }
-        _ = Darwin.shutdown(descriptor, SHUT_RDWR)
-        guard idle else { return }
+        guard closeNow else { return }
         _ = Darwin.close(descriptor)
-    }
-
-    private func isClosedNow() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return isClosed
     }
 
     /// fill reads until buffer holds count bytes. On a timeout the bytes it did
@@ -253,7 +263,7 @@ public final class FrameChannel: @unchecked Sendable {
             // Once the channel is closed the descriptor's flags no longer
             // belong to this call: restoring them could touch a number already
             // reclaimed (review 4, N-1).
-            if original >= 0, !isClosedNow() {
+            if original >= 0, !isClosed {
                 _ = fcntl(fd, F_SETFL, original)
             }
         }
@@ -276,10 +286,7 @@ public final class FrameChannel: @unchecked Sendable {
     }
 
     private func checkOpen() throws(ChannelError) {
-        stateLock.lock()
-        let closed = isClosed
-        stateLock.unlock()
-        if closed { throw .closed }
+        if isClosed { throw .closed }
     }
 
     /// waitFor polls in short slices until the descriptor is ready or the

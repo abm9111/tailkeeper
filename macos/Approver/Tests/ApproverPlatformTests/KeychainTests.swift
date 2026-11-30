@@ -239,6 +239,19 @@ private final class Flag: @unchecked Sendable {
     }
 }
 
+/// openDescriptorCount is how many descriptors this process holds, so a test
+/// can prove an update frees the lock file it opened (review 5, M-6 / plant
+/// K10).
+private func openDescriptorCount() -> Int {
+    let limit = getdtablesize()
+    guard limit > 0 else { return 0 }
+    var count = 0
+    for descriptor in 0..<limit where fcntl(descriptor, F_GETFD) >= 0 {
+        count += 1
+    }
+    return count
+}
+
 final class KeychainTests: XCTestCase {
     /// The lock file every state store in one test is given. The directory is
     /// created and removed by the test case, so no run leaves a lock behind.
@@ -786,5 +799,61 @@ final class KeychainTests: XCTestCase {
         let other = KeychainStateStore.gates.gate(for: lockPath + ".other")
         XCTAssertTrue(first === second, "two stores on one lock file got separate gates")
         XCTAssertFalse(first === other, "two lock files shared one gate")
+    }
+
+    // Review 5, I-2: a cancelled update must stop waiting at once. A sleep that
+    // swallows cancellation spins at the lock for the rest of the deadline,
+    // holding a cooperative thread for two seconds.
+    func testCancelledLockWaiterReturnsAtOnce() async throws {
+        let fake = FakeKeychain()
+        let store = stateStore(fake)
+        let holder = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(holder, 0)
+        defer { _ = Darwin.close(holder) }
+        XCTAssertEqual(flock(holder, LOCK_EX | LOCK_NB), 0)
+
+        let entered = Flag()
+        let task = Task { () -> KeychainError? in
+            do {
+                _ = try await store.update { state in
+                    entered.set()
+                    state.highestEpoch = 1
+                }
+                return nil
+            } catch {
+                return error as? KeychainError
+            }
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let started = Date()
+        task.cancel()
+        let error = await task.value
+        XCTAssertEqual(error, .lockUnavailable)
+        XCTAssertLessThan(
+            Date().timeIntervalSince(started),
+            1.0,
+            "a cancelled waiter spun until the two-second deadline"
+        )
+        XCTAssertFalse(entered.get(), "the transform ran after cancellation")
+        XCTAssertTrue(fake.operations().isEmpty, "the update touched the Keychain without the lock")
+    }
+
+    // Review 5, M-6: every update opens the lock file; an update that never
+    // closes it leaks a descriptor per approval (plant K10).
+    func testUpdateDoesNotLeakTheLockDescriptor() async throws {
+        let fake = FakeKeychain()
+        let store = stateStore(fake)
+        try await store.save(HelperState())
+        let before = openDescriptorCount()
+        for round in 0..<20 {
+            _ = try await store.update { state in
+                state.highestEpoch = round
+            }
+        }
+        XCTAssertEqual(
+            openDescriptorCount(),
+            before,
+            "an update leaked the lock descriptor it opened"
+        )
     }
 }
