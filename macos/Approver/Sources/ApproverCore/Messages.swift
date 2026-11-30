@@ -90,6 +90,12 @@ public enum Messages {
     /// MaxRetryAfterSeconds (M-3).
     private static let maxRetryAfterSeconds = 86400
 
+    /// minimumStatus and maximumStatus bound the HTTP status a result may name,
+    /// Go's MinStatus and MaxStatus (n-8): 0 means no request was made, and
+    /// every other status is one a response can carry.
+    private static let minimumStatus = 100
+    private static let maximumStatus = 599
+
     /// hello builds the hello frame at the given epoch.
     public static func hello(epoch: Int) -> Frame {
         Frame(kind: .hello, body: .object([("epoch", .number(String(epoch)))]))
@@ -256,8 +262,10 @@ public enum Messages {
                 "the result body carries a signature with the outcome \(outcome), and a denied or refused result carries none"
             ))
         }
-        guard status >= 0 else {
-            throw .message(.badField("the result body's status is \(status), and a status is not negative"))
+        guard status == 0 || (status >= minimumStatus && status <= maximumStatus) else {
+            throw .message(.badField(
+                "the result body's status is \(status), and a status is 0 or \(minimumStatus) to \(maximumStatus)"
+            ))
         }
         guard retry >= 0 else {
             throw .message(.badField(

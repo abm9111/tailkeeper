@@ -396,6 +396,25 @@ final class MessagesTests: XCTestCase {
         )
     }
 
+    // Review 4, n-8: a status is 0 (no request was made) or an HTTP status
+    // between 100 and 599, exactly as Go's decoder has it; a body outside the
+    // range is refused rather than carried into the ledger.
+    func testResultStatusIsHTTPSHaped() throws {
+        for status in ["-1", "99", "600"] {
+            let frame = Frame(kind: .result, body: resultBody(status: status))
+            XCTAssertEqual(
+                refusalKind(messageError { try Messages.decodeResult(frame) }),
+                .badField,
+                "status \(status) is not a status a response can carry"
+            )
+        }
+        for status in ["0", "100", "599"] {
+            let frame = Frame(kind: .result, body: resultBody(status: status))
+            let body = try Messages.decodeResult(frame)
+            XCTAssertEqual(body.status, Int(status), "status \(status) is a status a response can carry")
+        }
+    }
+
     // Review 4, n-7: a refusal that ends further away than a day is clamped to
     // the same 86400 the decoders cap, so the helper always writes a body it
     // can itself read back.

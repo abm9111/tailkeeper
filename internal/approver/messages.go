@@ -75,6 +75,15 @@ var signatureOutcomes = []string{"applied", "precondition_failed", "failed", "ou
 // longer than any limit the helper keeps, and a huge value would hold a caller.
 const MaxRetryAfterSeconds = 86400
 
+// MinStatus and MaxStatus bound the HTTP status a result may name (n-8): 0 means
+// no request was made, and every other status is one a response can carry. A
+// value outside the two is a helper reporting something no response could have
+// said.
+const (
+	MinStatus = 100
+	MaxStatus = 599
+)
+
 // protocolError is a message this side cannot read. A body that does not follow
 // the protocol is not a plan, so it is internal_error rather than plan_invalid.
 func protocolError(message string) error {
@@ -180,9 +189,19 @@ func DecodeApprove(f Frame) (ApproveBody, error) {
 	return body, nil
 }
 
+// checkStatus refuses a status a response cannot carry (n-8): 0 when no request
+// was made, otherwise 100 to 599.
+func checkStatus(status int) error {
+	if status == 0 || (status >= MinStatus && status <= MaxStatus) {
+		return nil
+	}
+	return protocolError("the result body's status is " + strconv.Itoa(status) +
+		", and a status is 0 or " + strconv.Itoa(MinStatus) + " to " + strconv.Itoa(MaxStatus))
+}
+
 // DecodeResult reads the result body: an outcome and, when it is refused, a
-// refusal from the closed sets; non-negative status and retry delay; and a null
-// key class or one of the two classes.
+// refusal from the closed sets; a status that is 0 or an HTTP status and a
+// non-negative retry delay; and a null key class or one of the two classes.
 func DecodeResult(f Frame) (ResultBody, error) {
 	body, err := decodeBody[ResultBody](f, KindResult)
 	if err != nil {
@@ -201,8 +220,8 @@ func DecodeResult(f Frame) (ResultBody, error) {
 	if len(body.Signature) != 0 && !slices.Contains(signatureOutcomes, body.Outcome) {
 		return ResultBody{}, protocolError("the result body carries a signature with the outcome " + body.Outcome + ", and only a run carries one")
 	}
-	if body.Status < 0 {
-		return ResultBody{}, protocolError("the result body's status is " + strconv.Itoa(body.Status) + ", and a status is not negative")
+	if err := checkStatus(body.Status); err != nil {
+		return ResultBody{}, err
 	}
 	if body.RetryAfterSeconds < 0 {
 		return ResultBody{}, protocolError("the result body's retry_after_seconds is " + strconv.Itoa(body.RetryAfterSeconds) + ", and a delay is not negative")

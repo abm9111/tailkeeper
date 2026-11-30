@@ -308,6 +308,22 @@ func TestXCheckHelperRefusesCodeDirectoryLineItCannotRead(t *testing.T) {
 	}
 }
 
+// N-3: codesign prints Executable=<path> first, and the path a helper is started
+// from can carry a newline. A directory named after the CodeDirectory line then
+// puts a line of its own choosing at the start of a line, so the flag text in
+// the path can be read as the binary's flags. Only exactly one CodeDirectory
+// line is the flags: a second one, even one that carries the runtime flag, is a
+// refusal rather than "hardened".
+func TestXHardenedFlagRequiresOneCodeDirectoryLine(t *testing.T) {
+	decoy := "Executable=/tmp/x\n" + strings.TrimSuffix(runtimeFlags, "\n") + "/helper\n" + plainFlags
+	if hardened, parsed := hardenedFlag([]byte(decoy)); hardened || parsed {
+		t.Errorf("hardenedFlag with a decoy line in the path = (%v, %v), want a refusal", hardened, parsed)
+	}
+	if hardened, parsed := hardenedFlag([]byte(runtimeFlags)); !hardened || !parsed {
+		t.Errorf("hardenedFlag with one CodeDirectory line = (%v, %v), want hardened and parsed", hardened, parsed)
+	}
+}
+
 // M-6: the comparison covers the whole hash, so a pin that differs only in its
 // last digit, is longer or shorter, or is spelled in upper case is refused.
 func TestXCheckKeysComparesTheWholeHash(t *testing.T) {

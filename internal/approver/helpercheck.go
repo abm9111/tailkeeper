@@ -138,33 +138,41 @@ func checkHelper(ctx context.Context, pid int, want Expect, run Runner) error {
 // hardenedFlag reads the runtime flag from the CodeDirectory line codesign -d
 // writes to stderr. The line must begin with "CodeDirectory ": codesign prints
 // Executable=<path> first, and a path that happens to carry the flag text must
-// not be read as the flags (I-3). parsed is false when no line carries a
-// complete flag list, which is a refusal rather than "not hardened": an
-// unreadable line must not pass a binary the check could not inspect.
+// not be read as the flags (I-3). Exactly one line may begin that way: a path
+// with a newline in it can carry a line of its own choosing, and a second
+// CodeDirectory line is a refusal rather than a second opinion (N-3). parsed is
+// false when the one line carries no complete flag list, which is a refusal
+// rather than "not hardened": an unreadable line must not pass a binary the
+// check could not inspect.
 func hardenedFlag(stderr []byte) (hardened, parsed bool) {
-	for _, line := range strings.Split(string(stderr), "\n") {
-		if !strings.HasPrefix(line, "CodeDirectory ") {
+	const prefix = "CodeDirectory "
+	line, found := "", 0
+	for _, candidate := range strings.Split(string(stderr), "\n") {
+		if !strings.HasPrefix(candidate, prefix) {
 			continue
 		}
-		at := strings.Index(line, "flags=0x")
-		if at < 0 {
-			continue
-		}
-		rest := line[at+len("flags=0x"):]
-		open := strings.IndexByte(rest, '(')
-		if open < 0 {
-			continue
-		}
-		end := strings.IndexByte(rest[open+1:], ')')
-		if end < 0 {
-			continue
-		}
-		for _, flag := range strings.Split(rest[open+1:open+1+end], ",") {
-			if flag == "runtime" {
-				return true, true
-			}
-		}
-		return false, true
+		line, found = candidate, found+1
 	}
-	return false, false
+	if found != 1 {
+		return false, false
+	}
+	at := strings.Index(line, "flags=0x")
+	if at < 0 {
+		return false, false
+	}
+	rest := line[at+len("flags=0x"):]
+	open := strings.IndexByte(rest, '(')
+	if open < 0 {
+		return false, false
+	}
+	end := strings.IndexByte(rest[open+1:], ')')
+	if end < 0 {
+		return false, false
+	}
+	for _, flag := range strings.Split(rest[open+1:open+1+end], ",") {
+		if flag == "runtime" {
+			return true, true
+		}
+	}
+	return false, true
 }

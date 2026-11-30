@@ -172,6 +172,37 @@ func TestDarwinUnhardenedRefused(t *testing.T) {
 	}
 }
 
+// N-3: a directory name can carry a newline and a line that looks exactly like
+// codesign's CodeDirectory line. codesign prints Executable=<path> first, so the
+// decoy is a whole line and carries the runtime flag; an unhardened helper
+// started from that path must still be refused, and the refusal names the flags
+// rather than the signature the probe does satisfy.
+func TestDarwinNewlinePathCannotFakeHardenedRuntime(t *testing.T) {
+	if _, err := os.Stat(CodesignPath); err != nil {
+		t.Skipf("skipping: %s is not installed: %v", CodesignPath, err)
+	}
+	dir := t.TempDir()
+	built := filepath.Join(dir, "helperprobe")
+	build := exec.Command("go", "build", "-o", built, "./testdata/helperprobe")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build helperprobe: %v\n%s", err, out)
+	}
+	decoy := filepath.Join(dir, "x\n"+strings.TrimSuffix(runtimeFlags, "\n"))
+	if err := os.Mkdir(decoy, 0o700); err != nil {
+		t.Fatalf("mkdir %q: %v", decoy, err)
+	}
+	path := filepath.Join(decoy, "helper-unhardened")
+	copyFile(t, built, path)
+	signProbe(t, path, false)
+	p := startProbe(t, path)
+	err := CheckHelper(context.Background(), p.pid,
+		Expect{Requirement: cdhashRequirement(p.cdhash), AllowUnhardened: false}, ExecRunner)
+	e := requireCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "flags") {
+		t.Fatalf("message %q does not say the flags could not be read", e.Message)
+	}
+}
+
 // The cdhash matches but the identifier does not, so the requirement fails:
 // the signature names another signer.
 func TestDarwinWrongIdentifierRefused(t *testing.T) {

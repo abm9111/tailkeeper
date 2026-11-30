@@ -529,6 +529,9 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 	addBody(t, cases, "result-valid", approver.KindResult, validResult, true, "")
 	addBody(t, cases, "result-valid-refused", approver.KindResult,
 		approver.ResultBody{Outcome: "refused", Refusal: "busy"}, true, "")
+	addBody(t, cases, "result-not-run-signed", approver.KindResult,
+		approver.ResultBody{KeyClass: keyClassPointer(approver.Biometric), Outcome: "not_run", Signature: []byte("sig")},
+		true, "")
 	addBody(t, cases, "result-unknown-outcome", approver.KindResult,
 		approver.ResultBody{Outcome: "mystery"}, false, "bad_field")
 	addBody(t, cases, "result-refusal-on-applied", approver.KindResult,
@@ -539,6 +542,10 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 		approver.ResultBody{Outcome: "refused", Refusal: "mystery"}, false, "bad_field")
 	addBody(t, cases, "result-negative-status", approver.KindResult,
 		approver.ResultBody{Outcome: "applied", Status: -1}, false, "bad_field")
+	addBody(t, cases, "result-status-below-http", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: 99}, false, "bad_field")
+	addBody(t, cases, "result-status-above-http", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: 600}, false, "bad_field")
 	addBody(t, cases, "result-negative-retry", approver.KindResult,
 		approver.ResultBody{Outcome: "refused", Refusal: "rate_limited", RetryAfterSeconds: -1}, false, "bad_field")
 	addBody(t, cases, "result-unknown-key-class", approver.KindResult,
@@ -1011,6 +1018,9 @@ func TestConformanceBodies(t *testing.T) {
 		"bodies/result-unknown-refusal.bin":             false,
 		"bodies/result-negative-status.bin":             false,
 		"bodies/result-negative-retry.bin":              false,
+		"bodies/result-not-run-signed.bin":              false,
+		"bodies/result-status-below-http.bin":           false,
+		"bodies/result-status-above-http.bin":           false,
 		"bodies/result-unknown-key-class.bin":           false,
 		"bodies/result-non-canonical-base64.bin":        false,
 		"bodies/result-case-variant.bin":                false,

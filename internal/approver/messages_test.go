@@ -450,6 +450,22 @@ func TestXDecodeResultOutcomeInvariants(t *testing.T) {
 	}
 }
 
+// n-8: a status is 0 (no request was made) or an HTTP status between 100 and
+// 599. A value below 100 and one above 599 are refused, and the edges stay
+// accepted, so the helper cannot hand Go a status no response could carry.
+func TestXDecodeResultStatusIsHTTPSHaped(t *testing.T) {
+	base := `{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":null,"status":%d}`
+	for _, status := range []int{-1, 99, 600} {
+		_, err := approver.DecodeResult(bodyFrame(approver.KindResult, json.RawMessage(fmt.Sprintf(base, status))))
+		wantContains(t, err, tkerr.Internal, "status")
+	}
+	for _, status := range []int{0, 100, 599} {
+		if _, err := approver.DecodeResult(bodyFrame(approver.KindResult, json.RawMessage(fmt.Sprintf(base, status)))); err != nil {
+			t.Errorf("status %d: DecodeResult = %v, want the body", status, err)
+		}
+	}
+}
+
 // M-7: trailing whitespace is not the canonical body, even though a loosened
 // comparison would read the same value.
 func TestXDecodeHelloRefusesTrailingWhitespace(t *testing.T) {
