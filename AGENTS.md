@@ -22,4 +22,5 @@ tailkeeper is a read-only Tailscale CLI and stdio MCP server in Go. Read `docs/d
 ## The installed binary
 
 - MCP hosts should run the binary `make install` writes (`~/.local/bin/tailkeeper` by default). Only `make install` writes it, and only from a clean tree that passes the gate. `make build` writes `bin/`, which nothing live uses.
+- The macOS helper's signed build is the owner's, never an agent's: `make approver-app` (without `--adhoc`), `macos/Approver/scripts/build-app.sh` without `--adhoc` and `macos/Approver/scripts/notarize.sh` use the Developer ID certificate, the provisioning profile and the notary credential — agents never run them. The ad-hoc checks (`make approver-app-check`, `check-bundle-test.sh`) are agent-safe and are what CI runs.
 - After `make install`, test the MCP server end to end with the host-supported client. Confirm the call in `tailkeeper audit tail -n 5` and run `tailkeeper audit verify`. The existing Claude-specific invocation is retained in `CLAUDE.md`.

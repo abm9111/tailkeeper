@@ -26,8 +26,8 @@ func TestTheApproverAcceptanceRunbookIsCommitted(t *testing.T) {
 			t.Errorf("the runbook does not name the acceptance probe %s", probe)
 		}
 	}
-	if strings.Count(doc, "| S3 |") < 2 {
-		t.Error("the runbook does not mark the two S3 manual items as S3")
+	if strings.Count(doc, "| S3") < 4 {
+		t.Error("the runbook does not mark the manual items that need Go's setup side as S3")
 	}
 	if !strings.Contains(doc, "not available on this Mac") {
 		t.Error("the runbook does not say which hardware rows stay open")
@@ -76,5 +76,118 @@ func TestTheDocsMarkSliceTwoB(t *testing.T) {
 	if !strings.Contains(string(changelog),
 		"- Touch ID approver: review popup, settings and Remove, setup, and the macOS app (owner-built; not yet wired into tailkeeper).") {
 		t.Error("CHANGELOG.md has no unreleased bullet for the slice 2b app")
+	}
+}
+
+// TestTheRunbookCommandsWorkAsWritten holds the runbook's fix round
+// (review 3, I5 and the task 18 rows): the profile path is quoted $HOME, not
+// a tilde in quotes (a quoted tilde never expands and the build dies after a
+// full universal build), the release check is named on both the build and
+// the notarise step, the build folders are the ones task 17 introduced, the
+// expected statuses are listed per Mac kind instead of contradicting the
+// rule that a failing probe stops the release, the rows that need Go's setup
+// side are marked S3, and the new rows — a real click into the popup, paste
+// in setup, and the two-tailnet Remove and epoch swap — are present.
+func TestTheRunbookCommandsWorkAsWritten(t *testing.T) {
+	data, err := os.ReadFile("../../docs/approver-acceptance.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	if !strings.Contains(doc, "APPROVER_PROFILE=\"$HOME/Library/Developer/tailkeeper/<profile file>\" \\\n\tmake approver-app") {
+		t.Error("the runbook's first command does not set APPROVER_PROFILE with a quoted $HOME on make approver-app")
+	}
+	if strings.Contains(doc, "\"~/") || strings.Contains(doc, "=\"~/") {
+		t.Error("the runbook quotes a tilde path: a quoted tilde never expands and the command fails after the build")
+	}
+	if !strings.Contains(doc, `bash macos/Approver/scripts/notarize.sh "macos/Approver/build/release/tailkeeper Approver.app"`) {
+		t.Error("the runbook does not notarise the bundle from build/release")
+	}
+	if !strings.Contains(doc, "check-bundle.sh --release") {
+		t.Error("the runbook does not name the release check that runs on the owner's bundle")
+	}
+	if !strings.Contains(doc, "macos/Approver/build/acceptance/tailkeeper Approver.app") {
+		t.Error("the runbook does not take the probe build from build/acceptance")
+	}
+	for _, want := range []string{"-25293", "stops the release"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("the runbook does not say %q when listing the expected statuses per Mac kind", want)
+		}
+	}
+	if strings.Count(doc, "| S3") < 4 {
+		t.Error("the runbook does not mark the rows that need Go's setup side as S3")
+	}
+	lower := strings.ToLower(doc)
+	for _, want := range []string{
+		"a real click",
+		"paste works in setup",
+		"two tailnets",
+		"epoch swap",
+	} {
+		if !strings.Contains(lower, want) {
+			t.Errorf("the runbook does not name the manual row %q", want)
+		}
+	}
+}
+
+// TestAgentsNeverRunTheOwnerSigningSteps holds the AGENTS.md line the fix
+// round adds (review 3, M7): the signed build, the non-ad-hoc build script
+// and notarise.sh use the Developer ID certificate and the notary
+// credential, and agents never run them.
+func TestAgentsNeverRunTheOwnerSigningSteps(t *testing.T) {
+	data, err := os.ReadFile("../../AGENTS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, want := range []string{"make approver-app", "--adhoc", "notarize.sh", "Developer ID", "agents never run them"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("AGENTS.md does not say %q about the owner's signing steps", want)
+		}
+	}
+}
+
+// TestTheThreatModelNamesTheSessionAndEpochLimits holds the limits the fix
+// round states (review 1 M-10, M-5 and I-2, review 3): one session at a time
+// per Mac with the budget running across processes, an approval past its
+// sheet still holding credentials in memory while Remove runs, the older
+// group a skipped epoch leaves behind, and the scope check that stays
+// unverified until S3 probes the live token endpoint.
+func TestTheThreatModelNamesTheSessionAndEpochLimits(t *testing.T) {
+	data, err := os.ReadFile("../../docs/threat-model.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, want := range []string{
+		"one session at a time per Mac",
+		"across processes",
+		"credentials in memory while Remove runs",
+		"skipped epoch",
+		"unverified until S3",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("threat-model.md does not say %q", want)
+		}
+	}
+}
+
+// TestTheDesignNamesTheHelperTargetsAsTheyAre holds the design paragraph's
+// fix (review 3, M4): the helper is no longer "two SwiftPM targets"; the
+// paragraph names the five libraries and the executable the package builds
+// now.
+func TestTheDesignNamesTheHelperTargetsAsTheyAre(t *testing.T) {
+	data, err := os.ReadFile("../../docs/design.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	if strings.Contains(doc, "The macOS helper is two SwiftPM targets") {
+		t.Error("design.md still says the helper is two SwiftPM targets")
+	}
+	for _, want := range []string{"ApproverCore", "ApproverPlatform", "ApproverUI", "ApproverHost", "ApproverApp", "`approver` executable"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("design.md does not name the helper target %s", want)
+		}
 	}
 }
