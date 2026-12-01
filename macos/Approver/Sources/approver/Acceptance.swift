@@ -31,11 +31,20 @@ enum Acceptance {
     /// exitCode is nil unless argv names exactly one known probe; a probe
     /// exits 0 when its status is ok and 1 when it is not.
     static func exitCode(for arguments: [String]) async -> Int32? {
-        guard arguments.count == 2, arguments[0] == "acceptance",
-              probeNames.contains(arguments[1]) else {
+        guard isProbe(arguments) else {
             return nil
         }
         return await run(arguments[1])
+    }
+
+    /// isProbe says whether argv names exactly one known probe, without
+    /// running it: the top level asks this before it awaits anything, so the
+    /// probe can run as the body under the one loop main runs (review 4,
+    /// D-C1 — the top level never awaits before the loop).
+    static func isProbe(_ arguments: [String]) -> Bool {
+        arguments.count == 2
+            && arguments[0] == "acceptance"
+            && probeNames.contains(arguments[1])
     }
 
     static func run(_ probe: String) async -> Int32 {
@@ -231,27 +240,15 @@ enum Acceptance {
     }
 
     /// popup: the review popup over a made-up sheet, under the event loop
-    /// every windowed mode runs (review 2, C1): without NSApplication
-    /// running, no click or keystroke can arrive. The person watches that
-    /// Approve stays disabled for 1.5 s, that Esc denies and that Return does
-    /// not approve; the probe reports the answer.
+    /// main runs (review 2, C1; review 4, D-C1): without NSApplication
+    /// running, no click or keystroke can arrive, and a loop entered from
+    /// inside this probe's own task would hang the launch. The probe is the
+    /// body under main's loop, so it just awaits the answer. The person
+    /// watches that Approve stays disabled for 1.5 s, that Esc denies and
+    /// that Return does not approve; the probe reports the answer.
     static func popup() async throws {
-        let box = ProbeAnswerBox()
-        await MainActor.run {
-            AppLoop.run(
-                policy: .accessory,
-                delegate: nil,
-                background: {
-                    let reviewer = ReviewWindowController()
-                    box.set(await reviewer.review(Self.sheet()))
-                    return 0
-                },
-                finish: { _ in }
-            )
-        }
-        guard let answer = box.answer else {
-            throw ProbeFailure()
-        }
+        let reviewer = ReviewWindowController()
+        let answer = await reviewer.review(Self.sheet())
         switch answer {
         case .approve:
             print("popup: approved")
@@ -259,25 +256,6 @@ enum Acceptance {
             print("popup: denied")
         case .cancelled:
             print("popup: cancelled")
-        }
-    }
-
-    /// The answer the popup probe's loop produced, handed from the running
-    /// application out to the probe.
-    private final class ProbeAnswerBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: ReviewAnswer?
-
-        func set(_ answer: ReviewAnswer) {
-            lock.lock()
-            defer { lock.unlock() }
-            value = answer
-        }
-
-        var answer: ReviewAnswer? {
-            lock.lock()
-            defer { lock.unlock() }
-            return value
         }
     }
 

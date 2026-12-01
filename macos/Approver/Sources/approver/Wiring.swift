@@ -41,49 +41,55 @@ struct SystemClock: ApproverCore.Clock {
     }
 }
 
-/// Ends the helper when the person closes its last window.
+/// Ends the helper when the person closes its last window, and lets the
+/// settings body await that termination (review 4, D-C1): the body awaits
+/// inside the loop the top level runs, so the launch does not end under the
+/// open window.
 final class ApproverAppDelegate: NSObject, NSApplicationDelegate {
+    private var termination: CheckedContinuation<Void, Never>?
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
-}
 
-/// One session per launch, over the live adapters (rulings B5 and B12).
-@MainActor
-enum Wiring {
-    /// runApprove is the approve mode under the event loop (review 2, C1):
-    /// the popup lives only while NSApplication is running, and the loop's
-    /// finish ends the process with the session's code. It never returns.
-    static func runApprove(channel: FrameChannel?, teamID: String, paths: LockPaths) -> Never {
-        guard let channel else {
-            exit(Launch.exitCode(.noChannel))
-        }
-        AppLoop.run(
-            policy: .accessory,
-            delegate: nil,
-            background: {
-                await approveSession(channel: channel, teamID: teamID, paths: paths)
-            }
-        )
-        exit(Launch.exitCode(.noChannel))
+    /// applicationWillTerminate resumes the awaiting body: the launch then
+    /// returns and the process ends with its code.
+    func applicationWillTerminate(_ notification: Notification) {
+        termination?.resume()
+        termination = nil
     }
 
-    /// runSetup is the setup mode under the event loop, and never returns
-    /// either. The undo closure runs when Go vanished after a finished setup
-    /// (review 2, M8): the secret and the keys go and the helper is not
-    /// configured.
-    static func runSetup(channel: FrameChannel?, teamID: String, paths: LockPaths) -> Never {
-        guard let channel else {
-            exit(Launch.exitCode(.noChannel))
+    /// awaitTermination suspends the caller until the app terminates.
+    func awaitTermination() async {
+        await withCheckedContinuation { continuation in
+            self.termination = continuation
         }
-        AppLoop.run(
-            policy: .accessory,
-            delegate: nil,
-            background: {
-                await setupSession(channel: channel, teamID: teamID, paths: paths)
-            }
-        )
-        exit(Launch.exitCode(.noChannel))
+    }
+}
+
+/// One session per launch, over the live adapters (rulings B5 and B12). The
+/// modes are bodies under the loop the top level runs (review 4, D-C1): each
+/// awaits its one session and returns the exit code the launch ends with;
+/// none of them touches the loop.
+@MainActor
+enum Wiring {
+    /// runApprove is the approve mode's body: the session lock, the live
+    /// adapters, the host loop, exit 0 or 65.
+    static func runApprove(channel: FrameChannel?, teamID: String, paths: LockPaths) async -> Int32 {
+        guard let channel else {
+            return Launch.exitCode(.noChannel)
+        }
+        return await approveSession(channel: channel, teamID: teamID, paths: paths)
+    }
+
+    /// runSetup is the setup mode's body. The undo closure runs when Go
+    /// vanished after a finished setup (review 2, M8): the secret and the
+    /// keys go and the helper is not configured.
+    static func runSetup(channel: FrameChannel?, teamID: String, paths: LockPaths) async -> Int32 {
+        guard let channel else {
+            return Launch.exitCode(.noChannel)
+        }
+        return await setupSession(channel: channel, teamID: teamID, paths: paths)
     }
 
     /// approveSession is one approve launch: the session lock, the live
@@ -145,11 +151,13 @@ enum Wiring {
         return await loop.setup(with: WindowSetupRunner(session: session), undo: undo)
     }
 
-    /// runSettings shows the settings window and runs the app until the person
-    /// closes it. It never returns: the app's termination ends the process.
-    static func runSettings(teamID: String, lockPath: String) -> Never {
+    /// runSettings shows the settings window and awaits the app's
+    /// termination: the person closing the last window ends the app
+    /// (applicationShouldTerminateAfterLastWindowClosed), the body returns
+    /// 0, and the launch ends with it. It runs no loop of its own — the top
+    /// level runs the one loop every mode lives under (review 4, D-C1).
+    static func runSettings(teamID: String, lockPath: String) async -> Int32 {
         let app = NSApplication.shared
-        HelperMenu.install(in: app)
         // The delegate is held for the app's whole life: NSApplication's
         // delegate reference is weak.
         let delegate = ApproverAppDelegate()
@@ -165,12 +173,10 @@ enum Wiring {
         )
         let model = SettingsModel(session: session, confirm: Self.confirmWarning)
         let controller = SettingsWindowController(model: model)
-        Task {
-            await controller.show()
-            app.activate()
-        }
-        app.run()
-        exit(Int32(0))
+        await controller.show()
+        app.activate()
+        await delegate.awaitTermination()
+        return Int32(0)
     }
 
     /// confirmWarning is the settings window's dialog before the opt-in is

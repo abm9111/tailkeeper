@@ -1,71 +1,43 @@
-// The event loop (review 2, C1): approve and setup run NSApplication, or no
-// click, keystroke or paste can ever arrive — review 2's probes showed a
-// window with no running application receives nothing. The loop sets the
-// activation policy, installs the minimal menu, starts the mode's work in a
-// task on the main actor, and runs the application until that task returns;
-// the task's return value is the code the process ends with.
+// The event loop's shape (review 2, C1; review 4, D-C1): the whole launch
+// lives under a running NSApplication — without it no click, keystroke or
+// paste can ever arrive — and the launch's body starts in a main-actor task
+// the running loop services. Entered the other way round, with the loop from
+// inside an async task after a suspension, the body never starts: review 4's
+// probe showed the production shape produce no output and never exit. The
+// top level therefore never awaits before the loop: it chooses the policy,
+// installs the minimal menu, starts the body, and runs the application.
 
 import AppKit
+import ApproverHost
 import Foundation
 
 @MainActor
 public enum AppLoop {
-    /// run is the loop every windowed mode lives under. The background task
-    /// runs the mode's session and returns its exit code; when it returns,
-    /// the loop stops and `finish` receives the code. The live wiring passes
-    /// the default, which exits the process; a test records the code, so the
-    /// loop's delivery of events stays testable.
-    public static func run(
-        app: NSApplication = NSApplication.shared,
-        policy: NSApplication.ActivationPolicy,
-        delegate: NSApplicationDelegate?,
-        background: @escaping @MainActor () async -> Int32,
-        finish: @escaping (Int32) -> Void = { exit($0) }
-    ) {
-        app.setActivationPolicy(policy)
-        HelperMenu.install(in: app)
-        app.delegate = delegate
-        let box = ExitBox()
-        Task { @MainActor in
-            box.code = await background()
-            app.stop(nil)
-            // stop(_) takes effect when the next event is processed: post
-            // one, so the loop ends even when nothing else is pending.
-            if let event = NSEvent.otherEvent(
-                with: .applicationDefined,
-                location: .zero,
-                modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: 0,
-                context: nil,
-                subtype: 0,
-                data1: 0,
-                data2: 0
-            ) {
-                app.postEvent(event, atStart: false)
-            }
+    /// policy is the activation policy a mode runs under: approve and setup
+    /// are accessory (review 4, D-I5), so the popup and the setup window
+    /// come up without a Dock icon; settings keeps the default it has always
+    /// had, and the caller leaves the policy alone when this is nil.
+    public static func policy(for mode: Mode) -> NSApplication.ActivationPolicy? {
+        switch mode {
+        case .approve, .setup:
+            return .accessory
+        case .settings:
+            return nil
         }
-        app.run()
-        finish(box.code)
     }
-}
 
-/// The code the background task ended the loop with, handed from inside the
-/// running loop out to the caller.
-final class ExitBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int32 = 0
-
-    var code: Int32 {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return value
-        }
-        set {
-            lock.lock()
-            value = newValue
-            lock.unlock()
+    /// start begins the launch's body in a main-actor task and returns. The
+    /// caller runs the application afterwards (review 4, D-C1): the running
+    /// loop services the task's continuations, so the body starts no matter
+    /// how the epoch move suspends. When the body returns, finish receives
+    /// its code; the live wiring leaves finish at the default, which ends
+    /// the process with the body's code — never 0 (review 4, D-I5).
+    public static func start(
+        background: @escaping @MainActor () async -> Int32,
+        finish: @escaping @MainActor (Int32) -> Void = { exit($0) }
+    ) {
+        Task { @MainActor in
+            finish(await background())
         }
     }
 }

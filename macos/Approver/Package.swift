@@ -1,5 +1,5 @@
 // swift-tools-version: 6.0
-// The macOS approver helper is four Swift libraries and one executable, with
+// The macOS approver helper is five Swift libraries and one executable, with
 // no third-party package: ApproverCore holds the whole decision with no
 // platform code, ApproverPlatform holds the adapters whose real calls S2b
 // proves by hand on the owner's Mac, ApproverUI holds the three window

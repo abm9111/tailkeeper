@@ -63,13 +63,28 @@ public struct LockPaths: Sendable {
         session = support.appendingPathComponent("session.lock").path
     }
 
-    /// init takes the container's Application Support directory. With none
-    /// the wiring refuses rather than guessing a path.
+    /// init takes the container's Application Support directory, creating it
+    /// 0700 when it is missing — nothing else makes it, and both locks need
+    /// it (review 4, N-2). With none, or when even the creation fails, the
+    /// wiring refuses rather than guessing a path.
     public init() throws {
         guard let support = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first else {
             throw WiringError.lockPath
+        }
+        var isDirectory: ObjCBool = false
+        let present = FileManager.default.fileExists(atPath: support.path, isDirectory: &isDirectory)
+        if !(present && isDirectory.boolValue) {
+            do {
+                try FileManager.default.createDirectory(
+                    at: support,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } catch {
+                throw WiringError.lockPath
+            }
         }
         self.init(support: support)
     }
