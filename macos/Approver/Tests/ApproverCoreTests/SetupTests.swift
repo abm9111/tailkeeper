@@ -57,15 +57,22 @@ private final class SetupFlag: @unchecked Sendable {
 private struct SetupOwner: OwnerAuthenticator {
     let log: SetupEventLog?
     let denies: Bool
+    /// When set, the owner parks in this gate after it records the answer, so
+    /// a test can cancel the run between the owner's answer and the session's
+    /// next step. The gate resumes normally: the cancellation must surface at
+    /// the session's own check after the owner returned.
+    let parksIn: SetupGate?
 
-    init(log: SetupEventLog? = nil, denies: Bool = false) {
+    init(log: SetupEventLog? = nil, denies: Bool = false, parksIn: SetupGate? = nil) {
         self.log = log
         self.denies = denies
+        self.parksIn = parksIn
     }
 
     func authenticateOwner(reason: String) async throws {
         log?.append("owner")
         if denies { throw Denied() }
+        await parksIn?.hold()
     }
 }
 
@@ -80,6 +87,11 @@ private actor SetupAuthenticator: Authenticator {
     private let denies: Bool
     private let log: SetupEventLog?
     private let onApprove: (@Sendable () async -> Void)?
+    /// When set, the approve await parks in this gate like the real system
+    /// sheet does. A cancel while parked resumes it throwing
+    /// CancellationError, so the cancellation surfaces inside the sheet's
+    /// catch the way a real cancelled sheet reports (review 5, S11).
+    private let sheetGate: SetupCancelGate?
     private var reasons: [String] = []
     private var requirements: [Requirement] = []
 
@@ -89,7 +101,8 @@ private actor SetupAuthenticator: Authenticator {
         fixedAnswer: Bool = false,
         denies: Bool = false,
         log: SetupEventLog? = nil,
-        onApprove: (@Sendable () async -> Void)? = nil
+        onApprove: (@Sendable () async -> Void)? = nil,
+        sheetGate: SetupCancelGate? = nil
     ) {
         self.touchIDAvailable = touchIDAvailable
         self.answer = answer
@@ -97,6 +110,7 @@ private actor SetupAuthenticator: Authenticator {
         self.denies = denies
         self.log = log
         self.onApprove = onApprove
+        self.sheetGate = sheetGate
     }
 
     func approve(reason: String, requirement: Requirement) async throws -> KeyClass {
@@ -104,6 +118,7 @@ private actor SetupAuthenticator: Authenticator {
         requirements.append(requirement)
         log?.append("approve")
         if let onApprove { await onApprove() }
+        if let sheetGate { try await sheetGate.hold() }
         if denies { throw Denied() }
         return fixedAnswer ? answer : (requirement == .biometricOnly ? .biometric : .passcode)
     }
@@ -230,18 +245,35 @@ private final class SetupKeyMaker: KeyMaker, @unchecked Sendable {
 private actor SetupSecrets: SecretWriter {
     private let fails: Bool
     private let log: SetupEventLog?
+    /// Two ways for the store to park after it records the secret, so a test
+    /// can cancel the run while the store is in flight. The cancel gate
+    /// resumes throwing CancellationError the way a real cancelled store
+    /// fails; the plain gate resumes normally whatever happened, so the
+    /// cancellation surfaces at the session's own check after the store
+    /// returned.
+    private let holdAfterStore: SetupCancelGate?
+    private let parkAfterStore: SetupGate?
     private var stored: [(tailnetID: String, clientID: String, secret: String)] = []
     private var removed: [String] = []
 
-    init(fails: Bool = false, log: SetupEventLog? = nil) {
+    init(
+        fails: Bool = false,
+        log: SetupEventLog? = nil,
+        holdAfterStore: SetupCancelGate? = nil,
+        parkAfterStore: SetupGate? = nil
+    ) {
         self.fails = fails
         self.log = log
+        self.holdAfterStore = holdAfterStore
+        self.parkAfterStore = parkAfterStore
     }
 
     func store(tailnetID: String, clientID: String, secret: String) async throws {
         log?.append("store")
         if fails { throw SetupTestError.storeFailed }
         stored.append((tailnetID: tailnetID, clientID: clientID, secret: secret))
+        try await holdAfterStore?.hold()
+        await parkAfterStore?.hold()
     }
 
     func remove(tailnetID: String) async throws {
@@ -288,8 +320,12 @@ private actor SetupStateStore: StateStore {
 private actor SetupGate {
     private var continuation: CheckedContinuation<Void, Never>?
     private var released = false
+    /// How many times hold was entered, so a test can wait for a run to be
+    /// parked before it cancels or releases it.
+    private(set) var holdCount = 0
 
     func hold() async {
+        holdCount += 1
         if released { return }
         await withCheckedContinuation { continuation = $0 }
     }
@@ -952,5 +988,254 @@ final class SetupTests: XCTestCase {
         XCTAssertEqual(keys.deleteCount(), 0, "a cancelled setup deleted keys it never created")
         let configured = await state.snapshot().configured
         XCTAssertFalse(configured, "a cancelled setup configured the helper")
+    }
+
+    /// assertCancelAfterTheStoreUndoes is the task's own case, on a fresh
+    /// session: a cancellation that surfaces once the store has returned
+    /// removes the stored secret and runs the undo. The three tests below
+    /// call it, so each of them fails on code that keeps the store or its
+    /// cancellation check outside the undo scope (review 5, E-I1) instead of
+    /// only passing against the planted defects they guard.
+    private func assertCancelAfterTheStoreUndoes() async throws {
+        let park = SetupGate()
+        let secrets = SetupSecrets(parkAfterStore: park)
+        let keys = SetupKeyMaker(proof: SetupProofKeys())
+        let state = SetupStateStore(unconfiguredState())
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            keys: keys,
+            secrets: secrets,
+            state: state
+        )
+
+        let run = Task { try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret) }
+        let deadline = Date().addingTimeInterval(5)
+        while await park.holdCount < 1, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        run.cancel()
+        await park.release()
+
+        var refusal: SetupRefusal?
+        do {
+            _ = try await run.value
+        } catch {
+            refusal = error as? SetupRefusal
+        }
+        XCTAssertEqual(refusal, .cancelled, "a cancel after the store did not answer the cancelled refusal")
+        let stored = await secrets.storedCredentials()
+        XCTAssertEqual(stored.count, 1, "the store did not record the secret before the cancel surfaced")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "a cancel after the store left the stored secret behind")
+        XCTAssertEqual(keys.deleteCount(), 1, "a cancel after the store did not run the undo")
+        let configured = await state.snapshot().configured
+        XCTAssertFalse(configured, "a cancel after the store configured the helper")
+    }
+
+    /// Review 5, E-I1: a cancellation that surfaces while the store runs — the
+    /// store records the secret and then fails with CancellationError, the way
+    /// a real cancelled Keychain write does — must undo what it stored, the
+    /// way any failure after the store does.
+    func testCancelDuringStoreUndoes() async throws {
+        let park = SetupCancelGate()
+        let secrets = SetupSecrets(holdAfterStore: park)
+        let keys = SetupKeyMaker(proof: SetupProofKeys())
+        let state = SetupStateStore(unconfiguredState())
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            keys: keys,
+            secrets: secrets,
+            state: state
+        )
+
+        let run = Task { try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret) }
+        let deadline = Date().addingTimeInterval(5)
+        while await park.holdCount < 1, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        run.cancel()
+
+        var refusal: SetupRefusal?
+        do {
+            _ = try await run.value
+        } catch {
+            refusal = error as? SetupRefusal
+        }
+        XCTAssertEqual(refusal, .cancelled, "a cancel during the store did not answer the cancelled refusal")
+        let stored = await secrets.storedCredentials()
+        XCTAssertEqual(stored.count, 1, "the store did not record the secret before the cancel surfaced")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "a cancel during the store left the stored secret behind")
+        XCTAssertEqual(keys.deleteCount(), 1, "a cancel during the store did not run the undo")
+        let configured = await state.snapshot().configured
+        XCTAssertFalse(configured, "a cancel during the store configured the helper")
+    }
+
+    /// Review 5, E-I1: the cancellation check right after the store sits
+    /// inside the undo scope, so a cancellation that surfaces once the store
+    /// has returned still removes the secret and the keys before
+    /// markConfigured can run.
+    func testCancelBeforeMarkConfiguredUndoes() async throws {
+        let park = SetupGate()
+        let secrets = SetupSecrets(parkAfterStore: park)
+        let keys = SetupKeyMaker(proof: SetupProofKeys())
+        let state = SetupStateStore(unconfiguredState())
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            keys: keys,
+            secrets: secrets,
+            state: state
+        )
+
+        let run = Task { try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret) }
+        let deadline = Date().addingTimeInterval(5)
+        while await park.holdCount < 1, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        run.cancel()
+        await park.release()
+
+        var refusal: SetupRefusal?
+        do {
+            _ = try await run.value
+        } catch {
+            refusal = error as? SetupRefusal
+        }
+        XCTAssertEqual(refusal, .cancelled, "a cancel after the store did not answer the cancelled refusal")
+        let stored = await secrets.storedCredentials()
+        XCTAssertEqual(stored.count, 1, "the store did not record the secret before the cancel surfaced")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "a cancel after the store left the stored secret behind")
+        XCTAssertEqual(keys.deleteCount(), 1, "a cancel after the store did not run the undo")
+        let configured = await state.snapshot().configured
+        XCTAssertFalse(configured, "a cancel after the store configured the helper")
+    }
+
+    /// Review 5, S8: the cancellation check after the owner's answer stops the
+    /// run before anything else happens — no token request reaches Tailscale,
+    /// nothing is stored, no key is created. The store-undo assertion keeps
+    /// the test honest against the code before the fix as well.
+    func testCancelAfterOwnerAuthenticationStoresNothing() async throws {
+        let park = SetupGate()
+        let log = SetupEventLog()
+        let transport = SetupTransport(probeThenGrantResponses(), log: log)
+        let secrets = SetupSecrets(log: log)
+        let keys = SetupKeyMaker(proof: SetupProofKeys(), log: log)
+        let session = makeSetupSession(
+            transport: transport,
+            owner: SetupOwner(log: log, parksIn: park),
+            keys: keys,
+            secrets: secrets,
+            state: SetupStateStore(unconfiguredState(), log: log)
+        )
+
+        let run = Task { try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret) }
+        let deadline = Date().addingTimeInterval(5)
+        while await park.holdCount < 1, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        run.cancel()
+        await park.release()
+
+        var refusal: SetupRefusal?
+        do {
+            _ = try await run.value
+        } catch {
+            refusal = error as? SetupRefusal
+        }
+        XCTAssertEqual(refusal, .cancelled, "a cancel after the owner's answer did not answer cancelled")
+        let requests = await transport.recorded()
+        XCTAssertTrue(requests.isEmpty, "a run cancelled after the owner's answer still reached Tailscale")
+        XCTAssertEqual(log.recorded(), ["owner"], "the run did not stop right after the owner's answer")
+        let stored = await secrets.storedCredentials()
+        XCTAssertTrue(stored.isEmpty, "a run cancelled after the owner's answer stored the secret")
+        XCTAssertEqual(keys.recordedBiometricFlags().count, 0, "a run cancelled after the owner's answer created keys")
+        try await assertCancelAfterTheStoreUndoes()
+    }
+
+    /// Review 5, S9: a cancellation that surfaces while the test-approval
+    /// sheet is up, with the sheet answering anyway, stops the run at the
+    /// check after the sheet — the proof never signs, and the stored secret
+    /// and created keys are undone. The store-undo assertion keeps the test
+    /// honest against the code before the fix as well.
+    func testCancelAfterProofSheetUndoes() async throws {
+        let park = SetupGate()
+        let proof = SetupProofKeys()
+        let signer = proof.signer()
+        let secrets = SetupSecrets()
+        let keys = SetupKeyMaker(proof: proof)
+        let state = SetupStateStore(unconfiguredState())
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            auth: SetupAuthenticator(touchIDAvailable: false, onApprove: { await park.hold() }),
+            signer: signer,
+            keys: keys,
+            secrets: secrets,
+            state: state
+        )
+
+        let run = Task { try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret) }
+        let deadline = Date().addingTimeInterval(5)
+        while await park.holdCount < 1, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        run.cancel()
+        await park.release()
+
+        var refusal: SetupRefusal?
+        do {
+            _ = try await run.value
+        } catch {
+            refusal = error as? SetupRefusal
+        }
+        XCTAssertEqual(refusal, .cancelled, "a cancel during the sheet did not answer the cancelled refusal")
+        let classes = await signer.recordedKeyClasses()
+        XCTAssertTrue(classes.isEmpty, "the proof signed after the sheet answered a cancelled run")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "a cancel during the sheet left the stored secret behind")
+        XCTAssertEqual(keys.deleteCount(), 1, "a cancel during the sheet did not run the undo")
+        let configured = await state.snapshot().configured
+        XCTAssertFalse(configured, "a cancel during the sheet configured the helper")
+        try await assertCancelAfterTheStoreUndoes()
+    }
+
+    /// Review 5, S11: a cancellation that surfaces inside the test-approval
+    /// sheet's catch — the sheet itself fails with CancellationError — is the
+    /// cancelled refusal, not testDenied: a cancelling agent must not be
+    /// treated as an owner who said no. The store-undo assertion keeps the
+    /// test honest against the code before the fix as well.
+    func testCancelInsideSheetIsCancelledNotDenied() async throws {
+        let sheet = SetupCancelGate()
+        let secrets = SetupSecrets()
+        let keys = SetupKeyMaker(proof: SetupProofKeys())
+        let state = SetupStateStore(unconfiguredState())
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            auth: SetupAuthenticator(touchIDAvailable: false, sheetGate: sheet),
+            keys: keys,
+            secrets: secrets,
+            state: state
+        )
+
+        let run = Task { try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret) }
+        let deadline = Date().addingTimeInterval(5)
+        while await sheet.holdCount < 1, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        run.cancel()
+
+        var refusal: SetupRefusal?
+        do {
+            _ = try await run.value
+        } catch {
+            refusal = error as? SetupRefusal
+        }
+        XCTAssertEqual(refusal, .cancelled, "a cancel inside the sheet was answered as \(String(describing: refusal)), not cancelled")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "a cancel inside the sheet left the stored secret behind")
+        XCTAssertEqual(keys.deleteCount(), 1, "a cancel inside the sheet did not run the undo")
+        let configured = await state.snapshot().configured
+        XCTAssertFalse(configured, "a cancel inside the sheet configured the helper")
+        try await assertCancelAfterTheStoreUndoes()
     }
 }

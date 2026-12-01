@@ -267,6 +267,22 @@ private final class RecordingPasteboard: PasteboardClearing {
     }
 }
 
+/// SetupCloseFlag records whether the awaited window close came back, so a
+/// bounded wait that timed out can stop the test before it hangs on the same
+/// close again (review 5, S1).
+@MainActor
+private final class SetupCloseFlag {
+    private(set) var returned = false
+
+    func markReturned() {
+        returned = true
+    }
+
+    func didReturn() -> Bool {
+        returned
+    }
+}
+
 @MainActor
 private func makeSetupModel(
     fault: SetupUIFault = .none,
@@ -506,7 +522,24 @@ final class SetupModelTests: XCTestCase {
         let storedBefore = await writer.storedCount
         XCTAssertEqual(storedBefore, 1, "the secret was not stored before the test-approval sheet")
 
-        await model.windowClosed()
+        // Edited in fix round 3 (review 5, S1): the close is awaited under a
+        // bounded wait — XCTest's async fulfillment, the 10 s bound the
+        // XCTWaiter form would give but is unavailable from async contexts —
+        // so a regression that parks the close forever fails this test in 10 s
+        // instead of hanging the whole run.
+        let closeFlag = SetupCloseFlag()
+        let closeReturned = expectation(description: "windowClosed returned")
+        let close = Task {
+            await model.windowClosed()
+            closeFlag.markReturned()
+            closeReturned.fulfill()
+        }
+        await fulfillment(of: [closeReturned], timeout: 10)
+        guard await closeFlag.didReturn() else {
+            XCTFail("the window close hung instead of finishing the run")
+            return
+        }
+        await close.value
 
         XCTAssertEqual(model.refusal, .cancelled, "the close did not finish the run as cancelled")
         XCTAssertTrue(model.finished, "the close did not finish the run")

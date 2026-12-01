@@ -138,11 +138,13 @@ public actor SetupSession {
         guard grant.scope == TailscaleClient.writeScope else { throw .overScoped }
 
         try Self.checkCancelled()
-        try await storeSecret(paste, tailnetID: body.tailnetID)
-        try Self.checkCancelled()
-        // From here every failure — a thrown refusal or a cancellation —
-        // undoes the secret and the keys, in exactly one place.
+        // From the moment the store is called every failure — a thrown refusal
+        // or a cancellation, including one that surfaces while the store runs
+        // or at the check right after it (review 5, E-I1) — undoes the secret
+        // and the keys, in exactly one place.
         do {
+            try await storeSecret(paste, tailnetID: body.tailnetID)
+            try Self.checkCancelled()
             let created = try await keyedSteps(epoch: body.epoch, tailnetID: body.tailnetID)
             return created
         } catch {
