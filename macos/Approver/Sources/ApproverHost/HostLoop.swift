@@ -152,8 +152,9 @@ public struct HostLoop: Sendable {
 
     /// setupResult turns a setup refusal into the one result frame B5 allows.
     /// The refusal names are Go's closed set: an epoch refusal keeps its own
-    /// name, a state failure is state_unsaved, and every other step leaves the
-    /// helper not configured.
+    /// name, a state failure is state_unsaved, and every other step — including
+    /// the fix round's alreadyConfigured, proofFailed and inProgress — leaves
+    /// the helper not configured.
     private static func setupResult(_ refusal: SetupRefusal) -> ApprovalResult {
         ApprovalResult(outcome: .refused(wireRefusal(refusal)), keyClass: nil, signature: nil)
     }
@@ -164,7 +165,8 @@ public struct HostLoop: Sendable {
             return .epochTooOld
         case .storeFailed, .stateUnsaved:
             return .stateUnsaved
-        case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .keysFailed, .testDenied:
+        case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .keysFailed, .testDenied,
+             .proofFailed, .alreadyConfigured, .inProgress:
             return .notConfigured
         }
     }

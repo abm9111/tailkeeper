@@ -248,4 +248,23 @@ final class HostLoopTests: XCTestCase {
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
     }
+
+    /// The refusals the fix round added (review 2, I3 and I5, M2) leave the
+    /// helper not configured, so each travels as not_configured.
+    func testNewSetupRefusalsMapToNotConfigured() async throws {
+        for refusal in [SetupRefusal.alreadyConfigured, .proofFailed, .inProgress] {
+            let (host, peer) = try hostPair()
+            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
+
+            try handshake(peer)
+            try peer.write(Messages.setup(setupBody()), timeout: 1)
+            let reply = try peer.read(timeout: 1)
+            let decoded = try Messages.decodeResult(reply)
+            XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
+            XCTAssertEqual(decoded.refusal, "not_configured", "\(refusal) did not map to not_configured")
+            let exitCode = await code
+            XCTAssertEqual(exitCode, 0)
+        }
+    }
 }

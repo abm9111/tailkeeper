@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -7,8 +8,7 @@ private let setupTailnetID = "T1234CNTRL"
 private let setupClientID = "kTestClient01"
 private let setupSecret = "EXAMPLE-not-a-real-credential"
 private let setupToken = "EXAMPLE-issued-token"
-private let setupPasscodePoint = [UInt8](repeating: 0x04, count: 65)
-private let setupBiometricPoint = [UInt8](repeating: 0x05, count: 65)
+private let setupSecretWithDEL = "EXAMPLE-not-a-real-credential\u{7F}"
 
 private enum SetupTestError: Error {
     case transportFailed
@@ -73,6 +73,10 @@ private actor SetupAuthenticator: Authenticator {
     nonisolated let touchIDAvailable: Bool
 
     private let answer: KeyClass
+    /// When false, the answer follows the requirement: biometricOnly is
+    /// answered by key B, every other requirement by key P. When true, the
+    /// fixed answer is returned whatever the requirement asked for.
+    private let fixedAnswer: Bool
     private let denies: Bool
     private let log: SetupEventLog?
     private let onApprove: (@Sendable () async -> Void)?
@@ -82,12 +86,14 @@ private actor SetupAuthenticator: Authenticator {
     init(
         touchIDAvailable: Bool,
         answer: KeyClass = .passcode,
+        fixedAnswer: Bool = false,
         denies: Bool = false,
         log: SetupEventLog? = nil,
         onApprove: (@Sendable () async -> Void)? = nil
     ) {
         self.touchIDAvailable = touchIDAvailable
         self.answer = answer
+        self.fixedAnswer = fixedAnswer
         self.denies = denies
         self.log = log
         self.onApprove = onApprove
@@ -99,7 +105,7 @@ private actor SetupAuthenticator: Authenticator {
         log?.append("approve")
         if let onApprove { await onApprove() }
         if denies { throw Denied() }
-        return answer
+        return fixedAnswer ? answer : (requirement == .biometricOnly ? .biometric : .passcode)
     }
 
     func recordedReasons() -> [String] {
@@ -111,14 +117,49 @@ private actor SetupAuthenticator: Authenticator {
     }
 }
 
+/// SetupProofKeys holds one pair of real in-memory P-256 keys the key maker and
+/// the signer share, so every signature a test produces verifies against the
+/// public points createKeys returned (review 2, M1).
+private final class SetupProofKeys: @unchecked Sendable {
+    let passcode = P256.Signing.PrivateKey()
+    let biometric = P256.Signing.PrivateKey()
+
+    func publicKeys(biometricAvailable: Bool) -> [(KeyClass, [UInt8])] {
+        var keys: [(KeyClass, [UInt8])] = [(.passcode, Array(passcode.publicKey.x963Representation))]
+        if biometricAvailable {
+            keys.append((.biometric, Array(biometric.publicKey.x963Representation)))
+        }
+        return keys
+    }
+
+    func signer(fails: Bool = false, garbage: Bool = false, log: SetupEventLog? = nil) -> SetupSigner {
+        let shared: [KeyClass: P256.Signing.PrivateKey] = [.passcode: passcode, .biometric: biometric]
+        return SetupSigner(
+            keys: shared,
+            fails: fails,
+            garbage: garbage,
+            log: log
+        )
+    }
+}
+
 private actor SetupSigner: Signer {
+    private let keys: [KeyClass: P256.Signing.PrivateKey]
     private let fails: Bool
+    private let garbage: Bool
     private let log: SetupEventLog?
     private var messages: [[UInt8]] = []
     private var classes: [KeyClass] = []
 
-    init(fails: Bool = false, log: SetupEventLog? = nil) {
+    init(
+        keys: [KeyClass: P256.Signing.PrivateKey],
+        fails: Bool = false,
+        garbage: Bool = false,
+        log: SetupEventLog? = nil
+    ) {
+        self.keys = keys
         self.fails = fails
+        self.garbage = garbage
         self.log = log
     }
 
@@ -127,7 +168,9 @@ private actor SetupSigner: Signer {
         classes.append(keyClass)
         log?.append("sign")
         if fails { throw SetupTestError.signFailed }
-        return [0x30, 0x01]
+        if garbage { return [0x30, 0x01] }
+        guard let key = keys[keyClass] else { throw SetupTestError.signFailed }
+        return Array(try key.signature(for: Data(message)).derRepresentation)
     }
 
     func recordedMessages() -> [[UInt8]] {
@@ -139,17 +182,19 @@ private actor SetupSigner: Signer {
     }
 }
 
-/// The key maker the session drives: it records the biometric flag, returns
-/// key P always and key B only when the flag is set, and counts the deletions
-/// an undo asks for.
+/// The key maker the session drives: it records the biometric flag, returns the
+/// real public key P always and key B only when the flag is set, and counts the
+/// deletions an undo asks for.
 private final class SetupKeyMaker: KeyMaker, @unchecked Sendable {
     private let lock = NSLock()
+    private let proof: SetupProofKeys
     private let fails: Bool
     private let log: SetupEventLog?
     private var biometricFlags: [Bool] = []
     private var deletes = 0
 
-    init(fails: Bool = false, log: SetupEventLog? = nil) {
+    init(proof: SetupProofKeys, fails: Bool = false, log: SetupEventLog? = nil) {
+        self.proof = proof
         self.fails = fails
         self.log = log
     }
@@ -160,11 +205,7 @@ private final class SetupKeyMaker: KeyMaker, @unchecked Sendable {
         lock.unlock()
         log?.append("keys")
         if fails { throw SetupTestError.keysFailed }
-        var keys: [(KeyClass, [UInt8])] = [(.passcode, setupPasscodePoint)]
-        if biometric {
-            keys.append((.biometric, setupBiometricPoint))
-        }
-        return keys
+        return proof.publicKeys(biometricAvailable: biometric)
     }
 
     func deleteKeys() {
@@ -242,19 +283,42 @@ private actor SetupStateStore: StateStore {
     }
 }
 
+/// SetupGate holds the first request's answer until a test releases it, so a
+/// run can be observed mid-flight.
+private actor SetupGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func hold() async {
+        if released { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 private actor SetupTransport: Transport {
     private var responses: [HTTPResponse]
     private let log: SetupEventLog?
+    private let gate: SetupGate?
     private var requests: [HTTPRequest] = []
 
-    init(_ responses: [HTTPResponse], log: SetupEventLog? = nil) {
+    init(_ responses: [HTTPResponse], log: SetupEventLog? = nil, gate: SetupGate? = nil) {
         self.responses = responses
         self.log = log
+        self.gate = gate
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         requests.append(request)
         log?.append("token")
+        if requests.count == 1, let gate {
+            await gate.hold()
+        }
         guard !responses.isEmpty else { throw SetupTestError.transportFailed }
         return responses.removeFirst()
     }
@@ -270,6 +334,12 @@ private func unconfiguredState() -> HelperState {
     return state
 }
 
+private func configuredState() -> HelperState {
+    var state = unconfiguredState()
+    state.configured = true
+    return state
+}
+
 private func setupTokenResponse(scope: String?) -> HTTPResponse {
     var text = "{\"access_token\":\"" + setupToken + "\""
     if let scope {
@@ -277,6 +347,13 @@ private func setupTokenResponse(scope: String?) -> HTTPResponse {
     }
     text += "}"
     return HTTPResponse(status: 200, headers: [:], body: Array(text.utf8))
+}
+
+private func probeThenGrantResponses() -> [HTTPResponse] {
+    [
+        setupTokenResponse(scope: TailscaleClient.writeScope),
+        setupTokenResponse(scope: TailscaleClient.writeScope),
+    ]
 }
 
 private func setupBody(epoch: Int = 1) -> SetupBody {
@@ -287,16 +364,17 @@ private func makeSetupSession(
     transport: SetupTransport,
     owner: SetupOwner = SetupOwner(),
     auth: SetupAuthenticator = SetupAuthenticator(touchIDAvailable: true),
-    signer: SetupSigner = SetupSigner(),
-    keys: SetupKeyMaker = SetupKeyMaker(),
+    signer: (SetupSigner)? = nil,
+    keys: (SetupKeyMaker)? = nil,
     secrets: SetupSecrets = SetupSecrets(),
-    state: SetupStateStore = SetupStateStore(unconfiguredState())
+    state: SetupStateStore = SetupStateStore(unconfiguredState()),
+    proof: SetupProofKeys = SetupProofKeys()
 ) -> SetupSession {
     SetupSession(
         owner: owner,
         auth: auth,
-        signer: signer,
-        keys: keys,
+        signer: signer ?? proof.signer(),
+        keys: keys ?? SetupKeyMaker(proof: proof),
         secrets: secrets,
         state: state,
         tailscale: TailscaleClient(transport: transport)
@@ -317,10 +395,16 @@ private func runSetup(
     }
 }
 
+/// bodyText is the request body as text, for substring checks on the two token
+/// requests the flow sends.
+private func bodyText(_ request: HTTPRequest) -> String {
+    String(decoding: request.body, as: UTF8.self)
+}
+
 final class SetupTests: XCTestCase {
     func testPasteTrimmedAndValidated() async throws {
         let secrets = SetupSecrets()
-        let transport = SetupTransport([setupTokenResponse(scope: "devices:core")])
+        let transport = SetupTransport(probeThenGrantResponses())
         let session = makeSetupSession(transport: transport, secrets: secrets)
         let refusal = await runSetup(
             session,
@@ -334,29 +418,69 @@ final class SetupTests: XCTestCase {
         XCTAssertEqual(stored.first?.secret, setupSecret)
 
         let innerSpace = await runSetup(
-            makeSetupSession(transport: SetupTransport([setupTokenResponse(scope: "devices:core")])),
+            makeSetupSession(transport: SetupTransport(probeThenGrantResponses())),
             clientID: "kTest Client01"
         )
         XCTAssertEqual(innerSpace, .badPaste, "a client ID with an inner space was accepted")
 
         let longSecret = await runSetup(
-            makeSetupSession(transport: SetupTransport([setupTokenResponse(scope: "devices:core")])),
+            makeSetupSession(transport: SetupTransport(probeThenGrantResponses())),
             secret: String(repeating: "a", count: 257)
         )
         XCTAssertEqual(longSecret, .badPaste, "a 257-character secret was accepted")
 
         let empty = await runSetup(
-            makeSetupSession(transport: SetupTransport([setupTokenResponse(scope: "devices:core")])),
+            makeSetupSession(transport: SetupTransport(probeThenGrantResponses())),
             clientID: "   "
         )
         XCTAssertEqual(empty, .badPaste, "a blank client ID was accepted")
     }
 
+    func testClientIDOf129Refused() async throws {
+        let longID = String(repeating: "k", count: 129)
+        let log = SetupEventLog()
+        let session = makeSetupSession(
+            transport: SetupTransport([]),
+            owner: SetupOwner(log: log),
+            state: SetupStateStore(unconfiguredState(), log: log)
+        )
+        let refusal = await runSetup(session, clientID: longID)
+        XCTAssertEqual(refusal, .badPaste, "a 129-character client ID was accepted")
+        XCTAssertEqual(log.recorded(), [], "a bad paste still asked the owner or reached Tailscale")
+
+        // Paste bounds are checked before the configured gate: the same paste
+        // on a configured helper is still a paste refusal, and a valid paste on
+        // that helper is refused as configured, not as a paste problem.
+        let onConfigured = makeSetupSession(transport: SetupTransport([]), state: SetupStateStore(configuredState()))
+        let configuredRefusal = await runSetup(onConfigured, clientID: longID)
+        XCTAssertEqual(configuredRefusal, .badPaste, "a configured helper answered a bad paste with something else")
+        let validOnConfigured = await runSetup(onConfigured)
+        XCTAssertEqual(validOnConfigured, .alreadyConfigured, "a configured helper answered a valid paste with something else")
+    }
+
+    func testDELRefused() async throws {
+        let log = SetupEventLog()
+        let session = makeSetupSession(
+            transport: SetupTransport([]),
+            owner: SetupOwner(log: log),
+            state: SetupStateStore(unconfiguredState(), log: log)
+        )
+        let refusal = await runSetup(session, secret: setupSecretWithDEL)
+        XCTAssertEqual(refusal, .badPaste, "a secret containing DEL was accepted")
+        XCTAssertEqual(log.recorded(), [], "a bad paste still asked the owner or reached Tailscale")
+
+        let onConfigured = makeSetupSession(transport: SetupTransport([]), state: SetupStateStore(configuredState()))
+        let configuredRefusal = await runSetup(onConfigured, secret: setupSecretWithDEL)
+        XCTAssertEqual(configuredRefusal, .badPaste, "a configured helper answered a bad paste with something else")
+        let validOnConfigured = await runSetup(onConfigured)
+        XCTAssertEqual(validOnConfigured, .alreadyConfigured, "a configured helper answered a valid paste with something else")
+    }
+
     func testOwnerAskedBeforeAnyRequest() async throws {
         let log = SetupEventLog()
-        let transport = SetupTransport([setupTokenResponse(scope: "devices:core")], log: log)
+        let transport = SetupTransport(probeThenGrantResponses(), log: log)
         let secrets = SetupSecrets(log: log)
-        let keys = SetupKeyMaker(log: log)
+        let keys = SetupKeyMaker(proof: SetupProofKeys(), log: log)
         let session = makeSetupSession(
             transport: transport,
             owner: SetupOwner(log: log, denies: true),
@@ -377,7 +501,7 @@ final class SetupTests: XCTestCase {
     func testOverScopedRefusesAndStoresNothing() async throws {
         for scope in ["devices:core devices:routes", nil, "devices:core:read"] {
             let secrets = SetupSecrets()
-            let keys = SetupKeyMaker()
+            let keys = SetupKeyMaker(proof: SetupProofKeys())
             let session = makeSetupSession(
                 transport: SetupTransport([setupTokenResponse(scope: scope)]),
                 keys: keys,
@@ -391,15 +515,49 @@ final class SetupTests: XCTestCase {
         }
     }
 
+    /// The probe goes out first with no scope and no tags, and only a client
+    /// whose own grant is exactly devices:core reaches the narrowed request
+    /// that carries the setup tags (review 2, I3).
+    func testSetupRequestsProbeBeforeNarrowed() async throws {
+        let secrets = SetupSecrets()
+        let log = SetupEventLog()
+        let transport = SetupTransport(probeThenGrantResponses(), log: log)
+        let session = makeSetupSession(transport: transport, secrets: secrets)
+        let refusal = await runSetup(session)
+        XCTAssertNil(refusal)
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 2, "setup did not send a probe and a narrowed request")
+        let probe = bodyText(requests[0])
+        XCTAssertFalse(probe.contains("scope="), "the probe asked for a scope: \(probe)")
+        XCTAssertFalse(probe.contains("tags="), "the probe carried tags: \(probe)")
+        XCTAssertTrue(probe.contains("client_secret=EXAMPLE-not-a-real-credential"), probe)
+        let narrowed = bodyText(requests[1])
+        XCTAssertTrue(narrowed.contains("scope=devices%3Acore"), narrowed)
+        XCTAssertTrue(narrowed.contains("tags=tag%3Aci"), narrowed)
+        XCTAssertEqual(log.recorded()[1], "token", "the narrowed request did not go out second")
+
+        // A probe whose own grant is missing or wider refuses before the
+        // narrowed request is built.
+        for probeScope in [nil, "devices:core devices:routes"] {
+            let refused = SetupTransport([setupTokenResponse(scope: probeScope)])
+            let refusedSession = makeSetupSession(transport: refused, secrets: SetupSecrets())
+            let refusedRefusal = await runSetup(refusedSession)
+            XCTAssertEqual(refusedRefusal, .overScoped)
+            let refusedRequests = await refused.recorded()
+            XCTAssertEqual(refusedRequests.count, 1, "a refused probe still sent the narrowed request")
+        }
+    }
+
     func testExactScopeStoresSecretThenKeys() async throws {
         let log = SetupEventLog()
-        let transport = SetupTransport([setupTokenResponse(scope: "devices:core")], log: log)
+        let proof = SetupProofKeys()
+        let transport = SetupTransport(probeThenGrantResponses(), log: log)
         let session = makeSetupSession(
             transport: transport,
             owner: SetupOwner(log: log),
             auth: SetupAuthenticator(touchIDAvailable: true, log: log),
-            signer: SetupSigner(log: log),
-            keys: SetupKeyMaker(log: log),
+            signer: proof.signer(log: log),
+            keys: SetupKeyMaker(proof: proof, log: log),
             secrets: SetupSecrets(log: log),
             state: SetupStateStore(unconfiguredState(), log: log)
         )
@@ -407,16 +565,18 @@ final class SetupTests: XCTestCase {
         XCTAssertNil(refusal)
         XCTAssertEqual(
             log.recorded(),
-            ["owner", "token", "store", "keys", "approve", "sign", "configure"],
+            ["owner", "token", "token", "store", "keys", "approve", "sign", "approve", "sign", "configure"],
             "the setup ran its steps out of order"
         )
     }
 
     func testBiometricKeyOnlyWithBiometry() async throws {
-        let withoutKeys = SetupKeyMaker()
+        let proofWithout = SetupProofKeys()
+        let withoutKeys = SetupKeyMaker(proof: proofWithout)
         let without = makeSetupSession(
-            transport: SetupTransport([setupTokenResponse(scope: "devices:core")]),
+            transport: SetupTransport(probeThenGrantResponses()),
             auth: SetupAuthenticator(touchIDAvailable: false),
+            signer: proofWithout.signer(),
             keys: withoutKeys
         )
         do {
@@ -427,10 +587,12 @@ final class SetupTests: XCTestCase {
         }
         XCTAssertEqual(withoutKeys.recordedBiometricFlags(), [false])
 
-        let withKeys = SetupKeyMaker()
+        let proofWith = SetupProofKeys()
+        let withKeys = SetupKeyMaker(proof: proofWith)
         let with = makeSetupSession(
-            transport: SetupTransport([setupTokenResponse(scope: "devices:core")]),
+            transport: SetupTransport(probeThenGrantResponses()),
             auth: SetupAuthenticator(touchIDAvailable: true),
+            signer: proofWith.signer(),
             keys: withKeys
         )
         do {
@@ -442,13 +604,17 @@ final class SetupTests: XCTestCase {
         XCTAssertEqual(withKeys.recordedBiometricFlags(), [true])
     }
 
+    /// The test approval signs the setup message once per created key class,
+    /// each behind its own sheet, and the signature verifies (review 2, M1).
     func testTestApprovalSignsSetupMessage() async throws {
-        let signer = SetupSigner()
-        let auth = SetupAuthenticator(touchIDAvailable: true, answer: .passcode)
+        let proof = SetupProofKeys()
+        let signer = proof.signer()
+        let auth = SetupAuthenticator(touchIDAvailable: false)
         let session = makeSetupSession(
-            transport: SetupTransport([setupTokenResponse(scope: "devices:core")]),
+            transport: SetupTransport(probeThenGrantResponses()),
             auth: auth,
-            signer: signer
+            signer: signer,
+            proof: proof
         )
         let refusal = await runSetup(session)
         XCTAssertNil(refusal)
@@ -462,15 +628,88 @@ final class SetupTests: XCTestCase {
         let reasons = await auth.recordedReasons()
         XCTAssertEqual(reasons, [SetupSession.setupReason])
         let requirements = await auth.recordedRequirements()
-        XCTAssertEqual(requirements, [.either])
+        XCTAssertEqual(requirements, [.passcodeOnly])
+    }
+
+    func testProofSignsEachCreatedKeyClassAndVerifies() async throws {
+        let log = SetupEventLog()
+        let proof = SetupProofKeys()
+        let signer = proof.signer(log: log)
+        let auth = SetupAuthenticator(touchIDAvailable: true, log: log)
+        let transport = SetupTransport(probeThenGrantResponses(), log: log)
+        let session = makeSetupSession(
+            transport: transport,
+            owner: SetupOwner(log: log),
+            auth: auth,
+            signer: signer,
+            keys: SetupKeyMaker(proof: proof, log: log),
+            secrets: SetupSecrets(log: log),
+            state: SetupStateStore(unconfiguredState(), log: log)
+        )
+        let refusal = await runSetup(session)
+        XCTAssertNil(refusal, "real P-256 signatures did not verify: \(String(describing: refusal))")
+        let expected = Array(("tailkeeper-setup-v1\n" + setupTailnetID).utf8)
+        let messages = await signer.recordedMessages()
+        XCTAssertEqual(messages, [expected, expected], "the proof did not sign the setup message once per key")
+        let classes = await signer.recordedKeyClasses()
+        XCTAssertEqual(classes, [.passcode, .biometric])
+        let requirements = await auth.recordedRequirements()
+        XCTAssertEqual(requirements, [.passcodeOnly, .biometricOnly], "the proofs did not use each key's own sheet")
+        let reasons = await auth.recordedReasons()
+        XCTAssertEqual(reasons, [SetupSession.setupReason, SetupSession.setupReason])
+        XCTAssertEqual(
+            log.recorded(),
+            ["owner", "token", "token", "store", "keys", "approve", "sign", "approve", "sign", "configure"]
+        )
+    }
+
+    func testBadProofSignatureRefusesAndUndoes() async throws {
+        let proof = SetupProofKeys()
+        let secrets = SetupSecrets()
+        let keys = SetupKeyMaker(proof: proof)
+        let state = SetupStateStore(unconfiguredState())
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            signer: proof.signer(garbage: true),
+            keys: keys,
+            secrets: secrets,
+            state: state
+        )
+        let refusal = await runSetup(session)
+        XCTAssertEqual(refusal, .proofFailed, "a signature that does not verify was accepted")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "a bad proof left the secret behind")
+        XCTAssertEqual(keys.deleteCount(), 1, "a bad proof left the keys behind")
+        let configured = await state.snapshot().configured
+        XCTAssertFalse(configured, "a bad proof left the helper configured")
+    }
+
+    func testAnsweredClassMustMatchTheRequestedKey() async throws {
+        let proof = SetupProofKeys()
+        let secrets = SetupSecrets()
+        let keys = SetupKeyMaker(proof: proof)
+        let state = SetupStateStore(unconfiguredState())
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            auth: SetupAuthenticator(touchIDAvailable: true, answer: .biometric, fixedAnswer: true),
+            signer: proof.signer(),
+            keys: keys,
+            secrets: secrets,
+            state: state
+        )
+        let refusal = await runSetup(session)
+        XCTAssertEqual(refusal, .proofFailed, "a passcode-only proof answered by key B was accepted")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID])
+        XCTAssertEqual(keys.deleteCount(), 1)
     }
 
     func testDeniedTestRemovesSecretAndKeys() async throws {
         let secrets = SetupSecrets()
-        let keys = SetupKeyMaker()
+        let keys = SetupKeyMaker(proof: SetupProofKeys())
         let state = SetupStateStore(unconfiguredState())
         let session = makeSetupSession(
-            transport: SetupTransport([setupTokenResponse(scope: "devices:core")]),
+            transport: SetupTransport(probeThenGrantResponses()),
             auth: SetupAuthenticator(touchIDAvailable: true, denies: true),
             keys: keys,
             secrets: secrets,
@@ -487,10 +726,10 @@ final class SetupTests: XCTestCase {
 
     func testKeysFailureRemovesSecret() async throws {
         let secrets = SetupSecrets()
-        let keys = SetupKeyMaker(fails: true)
+        let keys = SetupKeyMaker(proof: SetupProofKeys(), fails: true)
         let auth = SetupAuthenticator(touchIDAvailable: true)
         let session = makeSetupSession(
-            transport: SetupTransport([setupTokenResponse(scope: "devices:core")]),
+            transport: SetupTransport(probeThenGrantResponses()),
             auth: auth,
             keys: keys,
             secrets: secrets
@@ -512,7 +751,7 @@ final class SetupTests: XCTestCase {
             saw.set(configured)
         })
         let session = makeSetupSession(
-            transport: SetupTransport([setupTokenResponse(scope: "devices:core")]),
+            transport: SetupTransport(probeThenGrantResponses()),
             auth: auth,
             state: state
         )
@@ -529,7 +768,7 @@ final class SetupTests: XCTestCase {
         var stored = unconfiguredState()
         stored.highestEpoch = 2
         let log = SetupEventLog()
-        let transport = SetupTransport([setupTokenResponse(scope: "devices:core")], log: log)
+        let transport = SetupTransport(probeThenGrantResponses(), log: log)
         let session = makeSetupSession(
             transport: transport,
             owner: SetupOwner(log: log),
@@ -540,5 +779,103 @@ final class SetupTests: XCTestCase {
         let requests = await transport.recorded()
         XCTAssertTrue(requests.isEmpty, "an old epoch reached Tailscale")
         XCTAssertEqual(log.recorded(), [], "an old epoch asked the owner or changed the state")
+    }
+
+    func testSetupRefusedWhileConfigured() async throws {
+        let log = SetupEventLog()
+        let secrets = SetupSecrets()
+        let keys = SetupKeyMaker(proof: SetupProofKeys())
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses(), log: log),
+            owner: SetupOwner(log: log),
+            keys: keys,
+            secrets: secrets,
+            state: SetupStateStore(configuredState(), log: log)
+        )
+        let refusal = await runSetup(session)
+        XCTAssertEqual(refusal, .alreadyConfigured, "a configured helper accepted a second setup")
+        XCTAssertEqual(log.recorded(), [], "a configured helper asked the owner or reached Tailscale")
+        let stored = await secrets.storedCredentials()
+        XCTAssertTrue(stored.isEmpty, "a second setup stored over the working one")
+        XCTAssertEqual(keys.recordedBiometricFlags().count, 0, "a second setup created keys")
+    }
+
+    func testSecondSetupRunWhileOneIsRunningRefuses() async throws {
+        let gate = SetupGate()
+        let transport = SetupTransport(probeThenGrantResponses(), gate: gate)
+        let session = makeSetupSession(transport: transport)
+        let first = Task { try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret) }
+        let deadline = Date().addingTimeInterval(5)
+        while await transport.recorded().isEmpty, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let second = await runSetup(session)
+        XCTAssertEqual(second, .inProgress, "a second setup ran while the first was still running")
+        await gate.release()
+        var firstFailure: SetupRefusal?
+        do {
+            _ = try await first.value
+        } catch {
+            firstFailure = error as? SetupRefusal
+        }
+        XCTAssertNil(firstFailure, "the first setup failed while a second refused")
+    }
+
+    func testStateSaveFailureUndoes() async throws {
+        let secrets = SetupSecrets()
+        let proof = SetupProofKeys()
+        let keys = SetupKeyMaker(proof: proof)
+        let log = SetupEventLog()
+        let transport = SetupTransport(probeThenGrantResponses(), log: log)
+        let state = SetupStateStore(unconfiguredState(), failingSave: true, log: log)
+        let session = makeSetupSession(
+            transport: transport,
+            signer: proof.signer(),
+            keys: keys,
+            secrets: secrets,
+            state: state
+        )
+        let refusal = await runSetup(session)
+        XCTAssertEqual(refusal, .stateUnsaved, "a state save that failed did not refuse")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "a failed state save left the secret behind")
+        XCTAssertEqual(keys.deleteCount(), 1, "a failed state save left the keys behind")
+        let configured = await state.snapshot().configured
+        XCTAssertFalse(configured, "a failed state save left the helper configured")
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 2, "the save failed before both token requests ran")
+    }
+
+    func testHighestEpochRecorded() async throws {
+        let state = SetupStateStore(unconfiguredState())
+        let transport = SetupTransport(probeThenGrantResponses())
+        let session = makeSetupSession(transport: transport, state: state)
+        let refusal = await runSetup(session, body: setupBody(epoch: securityEpoch))
+        XCTAssertNil(refusal)
+        let helper = await state.snapshot()
+        XCTAssertEqual(helper.highestEpoch, securityEpoch, "setup did not record the epoch it ran")
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 2, "setup did not probe the client's own scope first")
+    }
+
+    func testSecretStoredUnderBodyTailnetID() async throws {
+        let secrets = SetupSecrets()
+        let proof = SetupProofKeys()
+        let keys = SetupKeyMaker(proof: proof)
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            signer: proof.signer(garbage: true),
+            keys: keys,
+            secrets: secrets
+        )
+        let refusal = await runSetup(session)
+        XCTAssertEqual(refusal, .proofFailed, "the bad proof did not refuse")
+        let stored = await secrets.storedCredentials()
+        XCTAssertEqual(stored.count, 1)
+        XCTAssertEqual(stored.first?.tailnetID, setupTailnetID, "the secret was not stored under the body's tailnet ID")
+        XCTAssertEqual(stored.first?.clientID, setupClientID)
+        XCTAssertEqual(stored.first?.secret, setupSecret)
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "the undo removed another tailnet's secret")
     }
 }

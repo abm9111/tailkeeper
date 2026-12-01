@@ -29,6 +29,7 @@ public enum SetupMessage {
     public static let allRefusals: [SetupRefusal] = [
         .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .storeFailed,
         .keysFailed, .testDenied, .stateUnsaved, .epochTooOld,
+        .alreadyConfigured, .proofFailed, .inProgress,
     ]
 
     public static func text(for refusal: SetupRefusal) -> String {
@@ -51,6 +52,12 @@ public enum SetupMessage {
             return "tailkeeper could not save that setup finished. The stored credential and keys were removed; try setup again."
         case .epochTooOld:
             return "This copy of the helper is older than the one this Mac last used. Get a current tailkeeper."
+        case .alreadyConfigured:
+            return "tailkeeper is already set up on this Mac. Remove it first, then set it up again."
+        case .proofFailed:
+            return "The new approval keys did not pass their test. The stored credential and keys were removed; try setup again."
+        case .inProgress:
+            return "A setup is already running on this Mac."
         }
     }
 }

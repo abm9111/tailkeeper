@@ -147,6 +147,22 @@ public struct TailscaleClient: Sendable {
         try await tokenGrant(clientID: clientID, secret: secret, scope: scope, tags: tags).token
     }
 
+    /// scopeProbe asks the endpoint what the client itself may do: an OAuth
+    /// client-credentials request with no scope member and no tags (review 2,
+    /// I3). A narrowed request only proves what the caller asked for, so setup
+    /// first reads this answer's scope member, which must name the client's own
+    /// grant exactly. The answer shape of an un-narrowed request is unverified
+    /// against the live endpoint until slice 3's live item 6; until then a
+    /// missing scope member arrives as a nil scope and setup refuses it, which
+    /// fails closed.
+    public func scopeProbe(clientID: String, secret: String) async throws -> TokenGrant {
+        try await tokenRequest(fields: [
+            "grant_type=client_credentials",
+            "client_id=" + Self.formEncode(clientID),
+            "client_secret=" + Self.formEncode(secret),
+        ])
+    }
+
     /// tokenGrant asks for one OAuth token and keeps the scope the answer
     /// reports (B7). scope is readScope, which takes no tags and only reads, or
     /// writeScope, which carries the plan's tags. The body is
@@ -174,6 +190,13 @@ public struct TailscaleClient: Sendable {
         if !tags.isEmpty {
             fields.append("tags=" + Self.formEncode(tags.joined(separator: " ")))
         }
+        return try await tokenRequest(fields: fields)
+    }
+
+    /// tokenRequest posts one OAuth client-credentials request and reads the
+    /// grant out of the answer. Both token shapes build their fields where the
+    /// scope rules live; this is the one place a token request is sent.
+    private func tokenRequest(fields: [String]) async throws -> TokenGrant {
         let request = HTTPRequest(
             method: "POST",
             url: try Self.url(path: "/api/v2/oauth/token"),

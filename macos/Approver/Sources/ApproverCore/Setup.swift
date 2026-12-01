@@ -2,10 +2,11 @@
 // the helper stores a write credential, so every step that can fail is ordered
 // and every failure after the secret is stored undoes it: no Mac is left with a
 // working write secret whose owner saw an error. The paste comes from the
-// helper's own window, never from Go; the token that proves the client's scope
-// is discarded unused; and the helper is configured only after the keys have
-// signed one test message.
+// helper's own window, never from Go; both tokens the client proves are
+// discarded unused; and the helper is configured only after the keys have
+// signed one test message per created key class and every signature verified.
 
+import CryptoKit
 import Foundation
 
 /// The keys setup creates. The live value is SecureEnclaveSigner, wired by the
@@ -34,16 +35,23 @@ public enum SetupRefusal: Error, Equatable {
     case storeFailed
     case keysFailed
     case testDenied
+    case proofFailed
     case stateUnsaved
     case epochTooOld
+    case alreadyConfigured
+    case inProgress
 }
 
-/// One setup run: validate the paste, ask the owner, prove the client's scope,
-/// store the secret, create the keys, sign one test message, then mark the
-/// helper configured. Any failure after the store removes the secret and the
-/// keys it created. It is an actor so two setup runs cannot interleave.
+/// One setup run: validate the paste, check the epoch, refuse a helper that is
+/// already configured, ask the owner, prove the client's own scope with an
+/// un-narrowed request, prove the narrowed grant, store the secret, create the
+/// keys, sign one test message per created key class, then mark the helper
+/// configured. Any failure after the store removes the secret and the keys it
+/// created. It is an actor, and the inProgress flag makes the claim true even
+/// across the awaits (review 2, M2): a second run while one is running refuses
+/// instead of interleaving.
 public actor SetupSession {
-    /// The owner authentication and the test approval both carry this reason.
+    /// The owner authentication and the test approvals all carry this reason.
     public static let setupReason = "set up tailkeeper changes on this Mac"
     /// The paste bounds B7 gives: a client ID of at most 128 printable ASCII
     /// bytes and a secret of at most 256, neither containing a space.
@@ -57,6 +65,8 @@ public actor SetupSession {
     private let secrets: SecretWriter
     private let state: StateStore
     private let tailscale: TailscaleClient
+
+    private var inProgress = false
 
     public init(
         owner: OwnerAuthenticator,
@@ -76,45 +86,63 @@ public actor SetupSession {
         self.tailscale = tailscale
     }
 
-    /// testMessage is the exact byte string the test approval signs (B7):
+    /// testMessage is the exact byte string the test approvals sign (B7):
     /// "tailkeeper-setup-v1", a newline, and the tailnet ID, with no trailing
     /// newline.
     public static func testMessage(tailnetID: String) -> [UInt8] {
         Array("tailkeeper-setup-v1\n".utf8) + Array(tailnetID.utf8)
     }
 
-    /// run is B7's order. The paste is validated before the owner is asked, the
-    /// epoch is checked before either, and the token's scope is checked before
-    /// the secret is stored, so an over-scoped client never leaves a credential
-    /// behind.
+    /// run is B7's order. The paste is validated before anything else runs, the
+    /// epoch and the configured gate are checked before the owner is asked, and
+    /// the client's own scope is checked before the secret is stored, so an
+    /// over-scoped client never leaves a credential behind.
     public func run(
         body: SetupBody,
         clientID: String,
         secret: String
     ) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
+        guard !inProgress else { throw .inProgress }
+        inProgress = true
+        defer { inProgress = false }
         let paste = try Self.paste(clientID: clientID, secret: secret)
-        try await checkEpoch(body.epoch)
+        let helper = try await currentState()
+        try checkEpoch(body.epoch, helper: helper)
+        guard !helper.configured else { throw .alreadyConfigured }
+
         try await authenticateOwner()
 
+        // Review 2, I3: two token requests. The probe asks the endpoint what
+        // the client itself may do, with no scope and no tags; only a client
+        // whose own grant is exactly devices:core goes on to the narrowed
+        // request that carries the setup tags. Both tokens are discarded
+        // unused, and the probe's response shape is unverified against the
+        // live endpoint until slice 3's live item 6, so a missing scope member
+        // refuses here and fails closed.
+        let probe = try await requestScopeProbe(paste)
+        guard probe.scope == TailscaleClient.writeScope else { throw .overScoped }
         let grant = try await requestGrant(body: body, paste: paste)
         guard grant.scope == TailscaleClient.writeScope else { throw .overScoped }
 
         try await storeSecret(paste, tailnetID: body.tailnetID)
         let created = try await createKeys(tailnetID: body.tailnetID)
-        try await proveKeys(tailnetID: body.tailnetID)
+        try await proveKeys(tailnetID: body.tailnetID, created: created)
         try await markConfigured(epoch: body.epoch, tailnetID: body.tailnetID)
         return created
     }
 
-    /// checkEpoch refuses a peer below this helper's epoch or below the highest
-    /// epoch it has already recorded, before any side effect.
-    private func checkEpoch(_ peerEpoch: Int) async throws(SetupRefusal) {
-        let helper: HelperState
+    /// currentState loads the state the epoch and the configured gate read.
+    private func currentState() async throws(SetupRefusal) -> HelperState {
         do {
-            helper = try await state.load()
+            return try await state.load()
         } catch {
             throw .stateUnsaved
         }
+    }
+
+    /// checkEpoch refuses a peer below this helper's epoch or below the highest
+    /// epoch it has already recorded, before any side effect.
+    private func checkEpoch(_ peerEpoch: Int, helper: HelperState) throws(SetupRefusal) {
         let floor = max(securityEpoch, helper.highestEpoch)
         guard peerEpoch >= floor else { throw .epochTooOld }
     }
@@ -124,6 +152,14 @@ public actor SetupSession {
             try await owner.authenticateOwner(reason: Self.setupReason)
         } catch {
             throw .notAuthenticated
+        }
+    }
+
+    private func requestScopeProbe(_ paste: Paste) async throws(SetupRefusal) -> TokenGrant {
+        do {
+            return try await tailscale.scopeProbe(clientID: paste.clientID, secret: paste.secret)
+        } catch {
+            throw .tokenFailed
         }
     }
 
@@ -157,21 +193,48 @@ public actor SetupSession {
         }
     }
 
-    /// proveKeys signs one message with a key the helper just created, through
-    /// the real authenticator and signer. A denied sheet, a failed signature and
-    /// a key class no created key matches all undo the setup.
-    private func proveKeys(tailnetID: String) async throws(SetupRefusal) {
+    /// proveKeys signs the test message once per created key class, through the
+    /// real authenticator and signer, and verifies every signature with
+    /// CryptoKit against the public key createKeys returned (review 2, M1).
+    /// Key B signs behind the biometric-only sheet it was created with; key P
+    /// behind the passcode-only one. A denied sheet, an answered class that is
+    /// not the one asked for, a signature that does not verify and any other
+    /// failure all undo the setup.
+    private func proveKeys(tailnetID: String, created: [(KeyClass, [UInt8])]) async throws(SetupRefusal) {
+        let message = Self.testMessage(tailnetID: tailnetID)
         do {
-            let keyClass = try await auth.approve(reason: Self.setupReason, requirement: .either)
-            _ = try await signer.sign(Self.testMessage(tailnetID: tailnetID), keyClass: keyClass)
+            for (keyClass, publicKey) in created {
+                let requirement: Requirement = keyClass == .biometric ? .biometricOnly : .passcodeOnly
+                let answered = try await auth.approve(reason: Self.setupReason, requirement: requirement)
+                guard answered == keyClass else { throw SetupRefusal.proofFailed }
+                let signature = try await signer.sign(message, keyClass: answered)
+                guard Self.verifies(signature, message: message, publicKey: publicKey) else {
+                    throw SetupRefusal.proofFailed
+                }
+            }
+        } catch let refusal as SetupRefusal {
+            await undo(tailnetID: tailnetID)
+            throw refusal
         } catch {
             await undo(tailnetID: tailnetID)
             throw .testDenied
         }
     }
 
+    /// verifies checks an X9.62 DER signature over SHA-256 of the message —
+    /// the shape SecKeyCreateSignature's .ecdsaSignatureMessageX962SHA256 and
+    /// CryptoKit both use — against the 65-byte X9.63 point createKeys
+    /// returned.
+    private static func verifies(_ signature: [UInt8], message: [UInt8], publicKey: [UInt8]) -> Bool {
+        guard let key = try? P256.Signing.PublicKey(x963Representation: Data(publicKey)),
+              let answer = try? P256.Signing.ECDSASignature(derRepresentation: Data(signature)) else {
+            return false
+        }
+        return key.isValidSignature(answer, for: Data(message))
+    }
+
     /// markConfigured is the last step: the helper becomes configured only after
-    /// the test approval succeeded, and a state that cannot be saved undoes the
+    /// the test approvals succeeded, and a state that cannot be saved undoes the
     /// secret and the keys rather than leaving a configured-looking failure.
     private func markConfigured(epoch: Int, tailnetID: String) async throws(SetupRefusal) {
         do {
