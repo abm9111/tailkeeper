@@ -340,11 +340,19 @@ public struct SecureEnclaveSigner: Signer, Sendable {
     /// deletes what this call created and rethrows the original error, so a
     /// partial set is never reported as a setup.
     public func createKeys() throws -> [(KeyClass, [UInt8])] {
+        try createKeys(biometryAvailable: biometricsAvailable())
+    }
+
+    /// createKeys(biometryAvailable:) is the same creation with the caller's
+    /// own answer (review 3, M9): the session's flag decides whether key B is
+    /// created, so the live biometry check and the wiring's flag cannot
+    /// silently disagree.
+    public func createKeys(biometryAvailable: Bool) throws -> [(KeyClass, [UInt8])] {
         let group = KeychainNames.accessGroup(teamID: teamID, epoch: securityEpoch)
         var created: [(KeyClass, [UInt8])] = []
         do {
             created.append((.passcode, try make(.passcode, group: group)))
-            if biometricsAvailable() {
+            if biometryAvailable {
                 created.append((.biometric, try make(.biometric, group: group)))
             }
             return created

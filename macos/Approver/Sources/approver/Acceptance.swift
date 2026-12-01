@@ -8,6 +8,7 @@
 #if APPROVER_ACCEPTANCE
 
 import AppKit
+import ApproverApp
 import ApproverCore
 import ApproverPlatform
 import ApproverUI
@@ -80,7 +81,7 @@ enum Acceptance {
 
     /// keychain: a state round trip in the acceptance service.
     static func keychain() throws {
-        let team = try TeamID.read()
+        let team = try TeamID.read(with: SecurityTaskEntitlements())
         let group = KeychainNames.accessGroup(teamID: team, epoch: securityEpoch)
         let api = KeychainAPI.live
         let payload = Data("{\"configured\":false}".utf8)
@@ -141,7 +142,7 @@ enum Acceptance {
 
     /// either: what a `either` requirement reports on this Mac (I5 run 1).
     static func either() async throws {
-        let team = try TeamID.read()
+        let team = try TeamID.read(with: SecurityTaskEntitlements())
         let api = KeyAPI.live
         _ = try createKey(.passcode, api: api)
         let box = ApprovalContextBox()
@@ -154,7 +155,7 @@ enum Acceptance {
     /// hands the token out once; a second take is nil, so a second signature
     /// is refused without ever showing a sheet.
     static func noSecondSheet() async throws {
-        let team = try TeamID.read()
+        let team = try TeamID.read(with: SecurityTaskEntitlements())
         let api = KeyAPI.live
         _ = try createKey(.passcode, api: api)
         let box = ApprovalContextBox()
@@ -228,7 +229,7 @@ enum Acceptance {
 
     /// cleanup: delete every acceptance item and key this build made.
     static func cleanup() throws {
-        let team = try TeamID.read()
+        let team = try TeamID.read(with: SecurityTaskEntitlements())
         let api = KeychainAPI.live
         let keys = KeyAPI.live
         _ = keys.delete(tag(.passcode), try group())
@@ -244,7 +245,7 @@ enum Acceptance {
     // MARK: shared probe parts
 
     private static func group() throws -> String {
-        KeychainNames.accessGroup(teamID: try TeamID.read(), epoch: securityEpoch)
+        KeychainNames.accessGroup(teamID: try TeamID.read(with: SecurityTaskEntitlements()), epoch: securityEpoch)
     }
 
     /// tag is the epoch tag with the acceptance suffix, so a probe key can

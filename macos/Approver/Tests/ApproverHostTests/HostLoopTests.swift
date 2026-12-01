@@ -95,6 +95,54 @@ private struct RefusingSetupRunner: SetupRunner {
     }
 }
 
+/// DelayedSetupRunner stands in for a finished setup whose public_keys write
+/// is still ahead of it: the delay lets the test close the peer first, so the
+/// write lands on a dead channel.
+private struct DelayedSetupRunner: SetupRunner {
+    let keys: [(KeyClass, [UInt8])]
+
+    func run(body: SetupBody) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
+        _ = body
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        return keys
+    }
+}
+
+/// BlockingSetupRunner stands in for the window-driven setup: it stays
+/// suspended until the host cancels its task, then answers the cancelled
+/// refusal the way the runner does.
+private actor BlockingSetupRunner: SetupRunner {
+    private var started = false
+    private var sawCancellation = false
+
+    func run(body: SetupBody) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
+        _ = body
+        started = true
+        let deadline = Date().addingTimeInterval(5)
+        while !Task.isCancelled, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        sawCancellation = Task.isCancelled
+        throw SetupRefusal.cancelled
+    }
+
+    func hasStarted() -> Bool {
+        started
+    }
+
+    func cancelled() -> Bool {
+        sawCancellation
+    }
+}
+
+private actor SetupUndoRecorder {
+    private(set) var undone: [String] = []
+
+    func record(_ tailnetID: String) {
+        undone.append(tailnetID)
+    }
+}
+
 private func waitUntilStarted(_ runner: BlockingRunner) async {
     let deadline = Date().addingTimeInterval(5)
     while !(await runner.hasStarted()), Date() < deadline {
@@ -103,6 +151,21 @@ private func waitUntilStarted(_ runner: BlockingRunner) async {
 }
 
 private func waitUntilCancelled(_ runner: BlockingRunner) async -> Bool {
+    let deadline = Date().addingTimeInterval(5)
+    while !(await runner.cancelled()), Date() < deadline {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return await runner.cancelled()
+}
+
+private func waitUntilSetupStarted(_ runner: BlockingSetupRunner) async {
+    let deadline = Date().addingTimeInterval(5)
+    while !(await runner.hasStarted()), Date() < deadline {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+}
+
+private func waitUntilSetupCancelled(_ runner: BlockingSetupRunner) async -> Bool {
     let deadline = Date().addingTimeInterval(5)
     while !(await runner.cancelled()), Date() < deadline {
         try? await Task.sleep(nanoseconds: 5_000_000)
@@ -141,7 +204,7 @@ final class HostLoopTests: XCTestCase {
         }
     }
 
-    func testOldEpochHelloRefused() async throws {
+    func testOldEpochHelloRefusedAndNeverAnswered() async throws {
         let (host, peer) = try hostPair()
         let loop = HostLoop(channel: host, epoch: 2, timeout: 1)
         async let code = loop.approve(with: StaticRunner(
@@ -150,6 +213,15 @@ final class HostLoopTests: XCTestCase {
         try peer.write(Messages.hello(epoch: 1), timeout: 1)
         let exitCode = await code
         XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
+        do {
+            let reply = try peer.read(timeout: 0.2)
+            XCTFail("the host answered an old peer's hello: \(reply)")
+        } catch let error as ChannelError {
+            XCTAssertTrue(
+                error == .closed || error == .timeout,
+                "an old peer's hello was answered with something other than silence: \(error)"
+            )
+        }
     }
 
     func testCancelCancelsRunnerAndReportsNotRun() async throws {
@@ -266,5 +338,114 @@ final class HostLoopTests: XCTestCase {
             let exitCode = await code
             XCTAssertEqual(exitCode, 0)
         }
+    }
+
+    /// The wire names of the state failures (review 2, I4 host side): both a
+    /// store failure and an unsaved state travel as state_unsaved.
+    func testStoreFailedAndStateUnsavedMapToStateUnsaved() async throws {
+        for refusal in [SetupRefusal.storeFailed, .stateUnsaved] {
+            let (host, peer) = try hostPair()
+            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
+
+            try handshake(peer)
+            try peer.write(Messages.setup(setupBody()), timeout: 1)
+            let reply = try peer.read(timeout: 1)
+            let decoded = try Messages.decodeResult(reply)
+            XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
+            XCTAssertEqual(decoded.refusal, "state_unsaved", "\(refusal) did not map to state_unsaved")
+            let exitCode = await code
+            XCTAssertEqual(exitCode, 0)
+        }
+    }
+
+    func testWireErrorExitCodeIsPinnedTo65() {
+        XCTAssertEqual(HostLoop.wireErrorExitCode, 65, "the wire error exit code moved")
+    }
+
+    /// Setup follows Go's cancel the way approve does (review 2, I4 host
+    /// side): the cancel frame cancels the runner's task and the one refused
+    /// result travels back.
+    func testSetupCancelCancelsTheRunnerAndWritesOneRefusedResult() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let runner = BlockingSetupRunner()
+        async let code = loop.setup(with: runner)
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        await waitUntilSetupStarted(runner)
+        try peer.write(Messages.cancel(), timeout: 1)
+
+        let reply = try peer.read(timeout: 3)
+        let decoded = try Messages.decodeResult(reply)
+        XCTAssertEqual(decoded.outcome, "refused", "a cancelled setup did not travel as a refusal")
+        XCTAssertEqual(decoded.refusal, "not_configured", "the cancelled refusal did not map to not_configured")
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        let cancelled = await waitUntilSetupCancelled(runner)
+        XCTAssertTrue(cancelled, "a cancel frame did not cancel the setup runner")
+    }
+
+    /// Go going away cancels the window's runner too; the channel is gone, so
+    /// no result is written and the launch ends with the wire error code.
+    func testSetupEOFCancelsTheRunner() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let runner = BlockingSetupRunner()
+        async let code = loop.setup(with: runner)
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        await waitUntilSetupStarted(runner)
+        peer.close()
+
+        let exitCode = await code
+        XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
+        let cancelled = await waitUntilSetupCancelled(runner)
+        XCTAssertTrue(cancelled, "EOF did not cancel the setup runner")
+    }
+
+    /// The window cannot stay open forever (review 2, I4 host side): the
+    /// bound cancels the runner and answers the one refused result.
+    func testTheSetupBoundCancelsAnOpenWindow() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1, setupBound: 0.1)
+        let runner = BlockingSetupRunner()
+        async let code = loop.setup(with: runner)
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+
+        let reply = try peer.read(timeout: 5)
+        let decoded = try Messages.decodeResult(reply)
+        XCTAssertEqual(decoded.outcome, "refused", "the setup bound did not answer refused")
+        XCTAssertEqual(decoded.refusal, "not_configured", "the bound refusal did not map to not_configured")
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        let cancelled = await waitUntilSetupCancelled(runner)
+        XCTAssertTrue(cancelled, "the setup bound did not cancel the runner")
+    }
+
+    /// A setup whose public_keys never reached Go (review 2, M8) is undone:
+    /// the secret and the keys go and the helper is not configured.
+    func testAPublicKeysWriteFailureUndoesTheSetup() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let undo = SetupUndoRecorder()
+        let passcodePoint = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        async let code = loop.setup(
+            with: DelayedSetupRunner(keys: [(.passcode, passcodePoint)]),
+            undo: { tailnetID in await undo.record(tailnetID) }
+        )
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        peer.close()
+
+        let exitCode = await code
+        XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
+        let undone = await undo.undone
+        XCTAssertEqual(undone, ["T1234CNTRL"], "the finished setup was not undone for its tailnet")
     }
 }

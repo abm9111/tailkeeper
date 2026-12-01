@@ -4,8 +4,10 @@ import XCTest
 final class NoListenTests: XCTestCase {
     /// testSourcesNeverListen guards ruling R8 and B4: the helper inherits its
     /// one socket and never accepts another, so no source file may name a
-    /// listening API. Comment lines are skipped: the Channel code explains in
-    /// prose why listen is never used, and the scan is for code.
+    /// listening API: a bind, listen or accept call, an NWListener, an
+    /// NSXPCListener or a CFSocketCreate (review 3, M5). Comment lines are
+    /// skipped: the Channel code explains in prose why listen is never used,
+    /// and the scan is for code.
     func testSourcesNeverListen() throws {
         let package = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -13,7 +15,8 @@ final class NoListenTests: XCTestCase {
             .deletingLastPathComponent()
         let sources = package.appendingPathComponent("Sources")
         let files = try FileManager.default.subpathsOfDirectory(atPath: sources.path)
-        let names = ["bind(", "listen(", "accept(", "NWListener"]
+        let names = ["NWListener", "NSXPCListener", "CFSocketCreate"]
+        let calls = "\\b(bind|listen|accept)\\s*\\("
         var offenders: [String] = []
         for file in files.sorted() where file.hasSuffix(".swift") {
             let url = sources.appendingPathComponent(file)
@@ -23,6 +26,9 @@ final class NoListenTests: XCTestCase {
                 if trimmed.hasPrefix("//") { continue }
                 for name in names where line.contains(name) {
                     offenders.append("\(file):\(number + 1): \(name)")
+                }
+                if line.range(of: calls, options: .regularExpression) != nil {
+                    offenders.append("\(file):\(number + 1): a bind, listen or accept call")
                 }
             }
         }

@@ -1,8 +1,9 @@
 // The host loop (ruling B5): one session per launch over the inherited socket.
 // Approve answers hello, reads one approve frame and runs it while watching for
 // cancel or EOF; setup reads one setup frame and answers public_keys or a
-// refused result. A cancel or an EOF cancels the session task, whose reviewer
-// answers .cancelled, and exactly one result frame goes back.
+// refused result, under the same cancel reader and a fifteen-minute bound. A
+// cancel or an EOF cancels the session task, whose reviewer answers
+// .cancelled, and exactly one result frame goes back.
 
 import ApproverCore
 import Foundation
@@ -33,15 +34,26 @@ public struct HostLoop: Sendable {
     public static let wireErrorExitCode: Int32 = 65
     /// How long one cancel watcher blocks before it checks the session again.
     private static let cancelSlice: TimeInterval = 0.05
+    /// The longest a setup window may stay open (review 2, I4 host side): the
+    /// person has fifteen minutes to finish before the helper cancels the run
+    /// and answers the one refused result.
+    public static let setupBound: TimeInterval = 15 * 60
 
     private let channel: FrameChannel
     private let epoch: Int
     private let timeout: TimeInterval
+    private let bound: TimeInterval
 
-    public init(channel: FrameChannel, epoch: Int, timeout: TimeInterval = 10) {
+    public init(
+        channel: FrameChannel,
+        epoch: Int,
+        timeout: TimeInterval = 10,
+        setupBound: TimeInterval = HostLoop.setupBound
+    ) {
         self.channel = channel
         self.epoch = epoch
         self.timeout = timeout
+        self.bound = setupBound
     }
 
     /// approve runs B5's approval shape: hello in and out, one approve frame,
@@ -67,25 +79,99 @@ public struct HostLoop: Sendable {
     }
 
     /// setup runs B5's setup shape: hello in and out, one setup frame, then
-    /// public_keys on success or a refused result. A refusal is a result the
-    /// peer reads, not a launch failure, so the launch still exits 0.
-    public func setup(with runner: SetupRunner) async -> Int32 {
+    /// public_keys on success or a refused result. The runner gets the same
+    /// reader as approve (review 2, I4 host side): a cancel frame, an EOF or
+    /// the setup bound cancels the runner's task, whose window answers the
+    /// cancelled refusal, and the one refused result travels back. A refusal
+    /// is a result the peer reads, not a launch failure, so the launch still
+    /// exits 0. The undo closure runs when the peer vanished after a finished
+    /// setup (review 2, M8): the secret and the keys go and the helper is not
+    /// configured, so no working write credential is left on a Mac whose
+    /// owner never saw the keys.
+    public func setup(
+        with runner: SetupRunner,
+        undo: (@Sendable (String) async -> Void)? = nil
+    ) async -> Int32 {
         do {
             try handshake()
             let frame = try channel.read(timeout: timeout)
             let body = try Messages.decodeSetup(frame)
-            let keys: [(KeyClass, [UInt8])]
-            do {
-                keys = try await runner.run(body: body)
-            } catch {
-                try writeResult(Self.setupResult(error))
-                return 0
+            let box = SetupBox()
+            let session = Task {
+                let outcome: SetupOutcome
+                do {
+                    outcome = .keys(try await runner.run(body: body))
+                } catch let refusal as SetupRefusal {
+                    outcome = .refusal(refusal)
+                }
+                await box.put(outcome)
+                return outcome
             }
-            try channel.write(Messages.publicKeys(keys), timeout: timeout)
-            return 0
+            let deadline = Self.monotonic() + bound
+            while true {
+                if let outcome = await box.take() {
+                    session.cancel()
+                    _ = try? await session.value
+                    return await finishSetup(outcome, body: body, undo: undo)
+                }
+                if Self.monotonic() >= deadline {
+                    session.cancel()
+                    _ = try? await session.value
+                    let outcome = await box.take() ?? .refusal(.cancelled)
+                    return await finishSetup(outcome, body: body, undo: undo)
+                }
+                switch watchForCancel() {
+                case .idle:
+                    continue
+                case .cancelled:
+                    session.cancel()
+                    _ = try? await session.value
+                    let outcome = await box.take() ?? .refusal(.cancelled)
+                    return await finishSetup(outcome, body: body, undo: undo)
+                case .wire:
+                    session.cancel()
+                    _ = try? await session.value
+                    let outcome = await box.take() ?? .refusal(.cancelled)
+                    if case .keys = outcome {
+                        await undo?(body.tailnetID)
+                    }
+                    channel.close()
+                    return Self.wireErrorExitCode
+                }
+            }
         } catch {
             channel.close()
             return Self.wireErrorExitCode
+        }
+    }
+
+    /// finishSetup ends one setup: public_keys on success, or the one refused
+    /// result for a refusal. A finished setup whose keys never reached Go is
+    /// undone (review 2, M8), and a launch that could not write its refusal
+    /// is a wire error.
+    private func finishSetup(
+        _ outcome: SetupOutcome,
+        body: SetupBody,
+        undo: (@Sendable (String) async -> Void)?
+    ) async -> Int32 {
+        switch outcome {
+        case let .keys(keys):
+            do {
+                try channel.write(Messages.publicKeys(keys), timeout: timeout)
+                return 0
+            } catch {
+                channel.close()
+                await undo?(body.tailnetID)
+                return Self.wireErrorExitCode
+            }
+        case let .refusal(refusal):
+            do {
+                try writeResult(Self.setupResult(refusal))
+                return 0
+            } catch {
+                channel.close()
+                return Self.wireErrorExitCode
+            }
         }
     }
 
@@ -170,6 +256,14 @@ public struct HostLoop: Sendable {
             return .notConfigured
         }
     }
+
+    /// monotonic is the clock the setup bound runs on: it never steps with
+    /// the wall clock, so a time change cannot stretch or cut the window.
+    private static func monotonic() -> Double {
+        var now = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &now)
+        return Double(now.tv_sec) + Double(now.tv_nsec) / 1_000_000_000
+    }
 }
 
 /// Why the loop stopped without writing a result.
@@ -198,5 +292,25 @@ private actor ResultBox {
 
     func take() -> ApprovalResult? {
         result
+    }
+}
+
+/// How one setup run ended: the keys the window collected, or the refusal it
+/// threw.
+enum SetupOutcome {
+    case keys([(KeyClass, [UInt8])])
+    case refusal(SetupRefusal)
+}
+
+/// The setup's outcome, handed from the child task to the loop's poll.
+private actor SetupBox {
+    private var outcome: SetupOutcome?
+
+    func put(_ value: SetupOutcome) {
+        outcome = value
+    }
+
+    func take() -> SetupOutcome? {
+        outcome
     }
 }

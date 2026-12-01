@@ -1,51 +1,27 @@
 // The live object graph (rulings B3, B5, B7 and B12): the executable wires
-// the platform adapters to the core sessions, reads this copy's Team ID from
-// its own entitlements, and runs one mode. Every window touch happens on the
-// main actor; the host loop calls in from a nonisolated task and hops.
+// the platform adapters to the core sessions and runs one mode under the
+// app's event loop. The testable wiring — the Team ID, the lock paths, the
+// session lock, the menu, the event loop, the launch order and the setup
+// window's runner — lives in ApproverApp; this file keeps only the live
+// adapters. Every window touch happens on the main actor; the host loop
+// calls in from a nonisolated task and hops.
 
 import AppKit
+import ApproverApp
 import ApproverCore
 import ApproverHost
 import ApproverPlatform
 import ApproverUI
 import Foundation
-import Security
-
-/// Why the executable refused to start. The error carries no value: the Team
-/// ID is never part of a message, a log line or an exit status.
-enum WiringError: Error {
-    case teamID
-    case lockPath
-}
-
-/// The Team ID the executable was signed with (ruling B12), read from its own
-/// entitlements through the security task. A build that carries none is not
-/// signed for use, and the caller exits 66.
-enum TeamID {
-    static let entitlementName = "com.apple.developer.team-identifier"
-
-    static func read() throws -> String {
-        guard let task = SecTaskCreateFromSelf(nil) else {
-            throw WiringError.teamID
-        }
-        guard let value = SecTaskCopyValueForEntitlement(task, entitlementName as CFString, nil) as? String,
-              !value.isEmpty else {
-            throw WiringError.teamID
-        }
-        return value
-    }
-}
 
 /// The Secure Enclave signer as setup's KeyMaker (ruling B7).
 extension SecureEnclaveSigner: KeyMaker {
-    /// createKeys creates key P always and key B when this Mac can evaluate
-    /// biometrics, which is the same check the session's flag is built from:
-    /// the signer refuses to create a key the Mac cannot use, whatever the
-    /// session believes, and creates key B the session did not expect when
-    /// biometry exists but key B was not there yet.
+    /// createKeys honours the session's flag (review 3, M9): key B is created
+    /// only when the session believes biometry is usable, and the signer
+    /// refuses to create a key the Mac cannot use, whatever the session
+    /// believes.
     public func createKeys(biometric: Bool) throws -> [(KeyClass, [UInt8])] {
-        _ = biometric
-        return try createKeys()
+        try createKeys(biometryAvailable: biometric)
     }
 
     /// deleteKeys is KeyMaker's removal, which reports nothing: the remover
@@ -75,27 +51,52 @@ final class ApproverAppDelegate: NSObject, NSApplicationDelegate {
 /// One session per launch, over the live adapters (rulings B5 and B12).
 @MainActor
 enum Wiring {
-    /// The lock file in the sandbox container's Application Support (ruling
-    /// B12); the state store creates it 0600 when it first locks it.
-    static func lockFilePath() throws -> String {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        guard let support else {
-            throw WiringError.lockPath
+    /// runApprove is the approve mode under the event loop (review 2, C1):
+    /// the popup lives only while NSApplication is running, and the loop's
+    /// finish ends the process with the session's code. It never returns.
+    static func runApprove(channel: FrameChannel?, teamID: String, paths: LockPaths) -> Never {
+        guard let channel else {
+            exit(Launch.exitCode(.noChannel))
         }
-        return support.appendingPathComponent("state.lock").path
+        AppLoop.run(
+            policy: .accessory,
+            delegate: nil,
+            background: {
+                await approveSession(channel: channel, teamID: teamID, paths: paths)
+            }
+        )
+        exit(Launch.exitCode(.noChannel))
     }
 
-    static func runApprove(channel: FrameChannel?, teamID: String) async -> Int32 {
+    /// runSetup is the setup mode under the event loop, and never returns
+    /// either. The undo closure runs when Go vanished after a finished setup
+    /// (review 2, M8): the secret and the keys go and the helper is not
+    /// configured.
+    static func runSetup(channel: FrameChannel?, teamID: String, paths: LockPaths) -> Never {
         guard let channel else {
-            return Launch.refusalExitCode
+            exit(Launch.exitCode(.noChannel))
         }
+        AppLoop.run(
+            policy: .accessory,
+            delegate: nil,
+            background: {
+                await setupSession(channel: channel, teamID: teamID, paths: paths)
+            }
+        )
+        exit(Launch.exitCode(.noChannel))
+    }
+
+    /// approveSession is one approve launch: the session lock, the live
+    /// adapters, the host loop, exit 0 or 65.
+    private static func approveSession(channel: FrameChannel, teamID: String, paths: LockPaths) async -> Int32 {
+        guard let lock = await SessionGate.admit(channel: channel, lockPath: paths.session) else {
+            return 0
+        }
+        defer { lock.release() }
         let box = ApprovalContextBox()
         let auth = LocalAuthenticator(teamID: teamID, box: box, evaluator: SystemPolicyEvaluator())
         let signer = SecureEnclaveSigner(teamID: teamID, box: box)
-        let state = try? KeychainStateStore(teamID: teamID, lockFile: lockFilePath())
-        guard let state else {
-            return Launch.refusalExitCode
-        }
+        let state = KeychainStateStore(teamID: teamID, lockFile: paths.state)
         let session = ApprovalSession(
             auth: auth,
             reviewer: ReviewWindowController(touchIDAvailable: auth.touchIDAvailable),
@@ -109,17 +110,19 @@ enum Wiring {
         return await loop.approve(with: session)
     }
 
-    static func runSetup(channel: FrameChannel?, teamID: String) async -> Int32 {
-        guard let channel else {
-            return Launch.refusalExitCode
+    /// setupSession is one setup launch, and its undo closure removes the
+    /// secret, deletes the keys it created and clears configured, so no
+    /// working write credential is left on a Mac whose owner never saw the
+    /// keys.
+    private static func setupSession(channel: FrameChannel, teamID: String, paths: LockPaths) async -> Int32 {
+        guard let lock = await SessionGate.admit(channel: channel, lockPath: paths.session) else {
+            return 0
         }
+        defer { lock.release() }
         let box = ApprovalContextBox()
         let auth = LocalAuthenticator(teamID: teamID, box: box, evaluator: SystemPolicyEvaluator())
         let signer = SecureEnclaveSigner(teamID: teamID, box: box)
-        let state = try? KeychainStateStore(teamID: teamID, lockFile: lockFilePath())
-        guard let state else {
-            return Launch.refusalExitCode
-        }
+        let state = KeychainStateStore(teamID: teamID, lockFile: paths.state)
         let secrets = KeychainSecretStore(teamID: teamID)
         let session = SetupSession(
             owner: auth,
@@ -130,23 +133,28 @@ enum Wiring {
             state: state,
             tailscale: TailscaleClient(transport: URLSessionTransport())
         )
+        let undo: @Sendable (String) async -> Void = { tailnetID in
+            try? await secrets.remove(tailnetID: tailnetID)
+            _ = signer.deleteKeys() as [KeyClass: OSStatus]
+            if var helper = try? await state.load() {
+                helper.configured = false
+                try? await state.save(helper)
+            }
+        }
         let loop = HostLoop(channel: channel, epoch: securityEpoch)
-        return await loop.setup(with: WindowSetupRunner(session: session))
+        return await loop.setup(with: WindowSetupRunner(session: session), undo: undo)
     }
 
     /// runSettings shows the settings window and runs the app until the person
     /// closes it. It never returns: the app's termination ends the process.
-    static func runSettings(teamID: String) -> Never {
+    static func runSettings(teamID: String, lockPath: String) -> Never {
         let app = NSApplication.shared
+        HelperMenu.install(in: app)
         // The delegate is held for the app's whole life: NSApplication's
         // delegate reference is weak.
         let delegate = ApproverAppDelegate()
         app.delegate = delegate
-        let state = try? KeychainStateStore(teamID: teamID, lockFile: lockFilePath())
-        guard let state else {
-            FileHandle.standardError.write(Data("approver: the saved settings are unavailable\n".utf8))
-            exit(Int32(1))
-        }
+        let state = KeychainStateStore(teamID: teamID, lockFile: lockPath)
         let box = ApprovalContextBox()
         let auth = LocalAuthenticator(teamID: teamID, box: box, evaluator: SystemPolicyEvaluator())
         let signer = SecureEnclaveSigner(teamID: teamID, box: box)
@@ -175,44 +183,5 @@ enum Wiring {
         alert.addButton(withTitle: "Cancel")
         alert.alertStyle = .warning
         return alert.runModal() == .alertFirstButtonReturn
-    }
-}
-
-/// The setup window's runner (ruling B5): the window collects the paste and
-/// drives the real SetupSession; the runner waits on the model's finished
-/// state — a recoverable refusal keeps the window up for a retry, so the
-/// message alone cannot say when the run is over (review 2, I4 window side)
-/// — and hands the loop the public keys or the refusal the run ended with.
-@MainActor
-final class WindowSetupRunner: SetupRunner {
-    /// How often the runner looks whether the window finished.
-    private static let pollNanoseconds: UInt64 = 50_000_000
-
-    private let session: SetupSession
-    private var controller: SetupWindowController?
-
-    init(session: SetupSession) {
-        self.session = session
-    }
-
-    func run(body: SetupBody) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
-        let model = SetupModel(session: session, body: body)
-        let controller = SetupWindowController(model: model)
-        self.controller = controller
-        controller.showWindow(nil)
-        NSApplication.shared.activate()
-        while !model.finished {
-            if Task.isCancelled {
-                // The run was cancelled before the window finished: the
-                // cancelled refusal travels, and the host loop writes the one
-                // refused result.
-                throw SetupRefusal.cancelled
-            }
-            try? await Task.sleep(nanoseconds: Self.pollNanoseconds)
-        }
-        if let refusal = model.refusal {
-            throw refusal
-        }
-        return model.publicKeys
     }
 }
