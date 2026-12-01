@@ -19,9 +19,46 @@ final class SigningTests: XCTestCase {
     // R6, and the same literal Go's TestMessageIsExactBytes checks.
     func testMessageBytesMatchGoLiteral() {
         let digest = Array(SHA256.hash(data: Data(goSealedPlan)))
-        let message = SignedMessage.bytes(id: "0123456789ab", sealedSHA256: digest)
+        let message = SignedMessage.bytes(
+            id: "0123456789ab",
+            sealedSHA256: digest,
+            passwordAsPresence: false
+        )
         let want = "tailkeeper-plan-v1\n0123456789ab\nsha256:3f22ac63cff41ad9f2054ff9262055fcd702d0e3325db17d00c47af5eda47b57"
         XCTAssertEqual(String(decoding: message, as: UTF8.self), want)
+    }
+
+    // The unflagged message is byte-identical to slice 1's R6 message: old
+    // signed messages and Go's existing verifier keep working.
+    func testUnflaggedMessageIsSliceOneBytes() {
+        let digest = Array(SHA256.hash(data: Data(goSealedPlan)))
+        let message = SignedMessage.bytes(
+            id: "0123456789ab",
+            sealedSHA256: digest,
+            passwordAsPresence: false
+        )
+        let want = Array(
+            "tailkeeper-plan-v1\n0123456789ab\nsha256:3f22ac63cff41ad9f2054ff9262055fcd702d0e3325db17d00c47af5eda47b57".utf8
+        )
+        XCTAssertEqual(message, want)
+        XCTAssertFalse(String(decoding: message, as: UTF8.self).hasSuffix("\n"))
+    }
+
+    // Ruling S3: the opt-in adds exactly one line and no trailing newline, so
+    // the flag is inside the signed bytes rather than beside them.
+    func testFlaggedMessageAddsOneLine() {
+        let digest = Array(SHA256.hash(data: Data(goSealedPlan)))
+        let message = SignedMessage.bytes(
+            id: "0123456789ab",
+            sealedSHA256: digest,
+            passwordAsPresence: true
+        )
+        let want = Array(
+            "tailkeeper-plan-v1\n0123456789ab\nsha256:3f22ac63cff41ad9f2054ff9262055fcd702d0e3325db17d00c47af5eda47b57\npassword-as-presence".utf8
+        )
+        XCTAssertEqual(message, want)
+        XCTAssertTrue(String(decoding: message, as: UTF8.self).hasSuffix("\npassword-as-presence"))
+        XCTAssertFalse(String(decoding: message, as: UTF8.self).hasSuffix("\n"))
     }
 
     func testSoftwareKeySignatureVerifies() async throws {
@@ -32,7 +69,8 @@ final class SigningTests: XCTestCase {
         let signer = SoftwareSigner(pair: pair)
         let message = SignedMessage.bytes(
             id: "0123456789ab",
-            sealedSHA256: Array(SHA256.hash(data: Data(goSealedPlan)))
+            sealedSHA256: Array(SHA256.hash(data: Data(goSealedPlan))),
+            passwordAsPresence: false
         )
         let der = try await signer.sign(message, keyClass: .biometric)
         let signature = try P256.Signing.ECDSASignature(derRepresentation: der)

@@ -52,6 +52,6 @@ func requireCoverPkgGate(t *testing.T) {
 // adds: an empty key set is a broken configuration, not an unsafe one.
 func TestApproverTestsAreCoverGated(t *testing.T) {
 	requireCoverPkgGate(t)
-	_, err := approver.Verify(nil, testPlanID, sealedPlan, nil, now)
+	_, err := approver.Verify(nil, testPlanID, sealedPlan, nil, false, now)
 	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }

@@ -14,13 +14,55 @@ public struct LedgerEntry: Codable, Equatable, Sendable {
     public let at: Date
     public let keyClass: KeyClass
     public let outcome: String
+    public let passwordAsPresence: Bool
 
-    public init(planID: String, sealedSHA256Hex: String, at: Date, keyClass: KeyClass, outcome: String) {
+    private enum CodingKeys: String, CodingKey {
+        case planID
+        case sealedSHA256Hex
+        case at
+        case keyClass
+        case outcome
+        case passwordAsPresence
+    }
+
+    public init(
+        planID: String,
+        sealedSHA256Hex: String,
+        at: Date,
+        keyClass: KeyClass,
+        outcome: String,
+        passwordAsPresence: Bool = false
+    ) {
         self.planID = planID
         self.sealedSHA256Hex = sealedSHA256Hex
         self.at = at
         self.keyClass = keyClass
         self.outcome = outcome
+        self.passwordAsPresence = passwordAsPresence
+    }
+
+    /// A blob written before ruling S4 has no passwordAsPresence key: it loads
+    /// as false, so an old Keychain entry keeps working.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        planID = try container.decode(String.self, forKey: .planID)
+        sealedSHA256Hex = try container.decode(String.self, forKey: .sealedSHA256Hex)
+        at = try container.decode(Date.self, forKey: .at)
+        keyClass = try container.decode(KeyClass.self, forKey: .keyClass)
+        outcome = try container.decode(String.self, forKey: .outcome)
+        passwordAsPresence = try container.decodeIfPresent(Bool.self, forKey: .passwordAsPresence) ?? false
+    }
+
+    /// The flag is always written, even when false, so a reader never has to
+    /// guess whether an absent key means "before the flag existed".
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(planID, forKey: .planID)
+        try container.encode(sealedSHA256Hex, forKey: .sealedSHA256Hex)
+        try container.encode(at, forKey: .at)
+        try container.encode(keyClass, forKey: .keyClass)
+        try container.encode(outcome, forKey: .outcome)
+        try container.encode(passwordAsPresence, forKey: .passwordAsPresence)
     }
 }
 
@@ -33,6 +75,18 @@ public struct HelperState: Codable, Equatable, Sendable {
     public var highestEpoch: Int
     public var killSwitch: Bool
     public var configured: Bool
+    /// The owner's opt-in (ruling R7): a Mac password may satisfy a presence
+    /// tier on this Mac. Off unless turned on in the helper's settings window.
+    public var passwordAsPresence: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case ledger
+        case limits
+        case highestEpoch
+        case killSwitch
+        case configured
+        case passwordAsPresence
+    }
 
     public init() {
         ledger = []
@@ -40,6 +94,31 @@ public struct HelperState: Codable, Equatable, Sendable {
         highestEpoch = 0
         killSwitch = false
         configured = true
+        passwordAsPresence = false
+    }
+
+    /// A blob written before ruling S4 has no passwordAsPresence key: it loads
+    /// as false, so an old Keychain entry keeps working.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ledger = try container.decode([LedgerEntry].self, forKey: .ledger)
+        limits = try container.decode(Limits.self, forKey: .limits)
+        highestEpoch = try container.decode(Int.self, forKey: .highestEpoch)
+        killSwitch = try container.decode(Bool.self, forKey: .killSwitch)
+        configured = try container.decode(Bool.self, forKey: .configured)
+        passwordAsPresence = try container.decodeIfPresent(Bool.self, forKey: .passwordAsPresence) ?? false
+    }
+
+    /// The flag is always written, even when false, so a reader never has to
+    /// guess whether an absent key means "before the flag existed".
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(ledger, forKey: .ledger)
+        try container.encode(limits, forKey: .limits)
+        try container.encode(highestEpoch, forKey: .highestEpoch)
+        try container.encode(killSwitch, forKey: .killSwitch)
+        try container.encode(configured, forKey: .configured)
+        try container.encode(passwordAsPresence, forKey: .passwordAsPresence)
     }
 
     /// used reports a plan that ran or may have run: it must never be approved
@@ -73,8 +152,11 @@ public struct HelperState: Codable, Equatable, Sendable {
     }
 
     /// tombstone is Remove: the helper forgets its configuration but remembers
-    /// what it ran, its epoch and its limits.
+    /// what it ran, its epoch and its limits. The opt-in is a weakening the
+    /// owner chose for the removed helper, so it resets too (review 1, M-7):
+    /// a new setup starts with the password-as-presence opt-in off.
     public mutating func tombstone() {
         configured = false
+        passwordAsPresence = false
     }
 }

@@ -62,87 +62,115 @@ private func policyFacts(tags: [String] = ["tag:a"], owned: Bool = false) -> Fac
     Facts(currentTags: tags, userOwned: owned, deviceName: "phone", deviceID: "nAAAA11CNTRL")
 }
 
+/// Every S1 test now goes through decide with the session tier: the assurance
+/// S1 always assumed. The decision's flag is asserted false in each test.
+private func sessionDecision(
+    plan: SealedPlan,
+    facts: Facts,
+    explainerModelled: Bool = true,
+    touchIDAvailable: Bool,
+    now: Date = policyBase.addingTimeInterval(60)
+) throws -> Decision {
+    try Policy.decide(
+        plan: plan,
+        facts: facts,
+        explainerModelled: explainerModelled,
+        touchIDAvailable: touchIDAvailable,
+        minAssurance: .session,
+        passwordAsPresence: false,
+        now: now
+    )
+}
+
+/// The literal expected table of the exhaustive decision test. It is typed
+/// from ruling S2, never computed by the code under test.
+private enum ExpectedDecision: Equatable {
+    case decided(Requirement, Bool)
+    case refused(Refusal)
+}
+
+private struct DecisionRow {
+    let touchID: Bool
+    let assurance: Assurance
+    let optIn: Bool
+    let expected: ExpectedDecision
+}
+
 final class PolicyTests: XCTestCase {
     func testAddedTagNeedsBiometric() throws {
         let plan = policyPlan(tier: "reversible", tags: ["tag:a", "tag:b"], preImage: ["tag:a"])
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(requirement, .biometricOnly)
+        XCTAssertEqual(decision.requirement, .biometricOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
     }
 
     func testUserOwnedNeedsBiometric() throws {
         let plan = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a"])
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:a"], owned: true),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(requirement, .biometricOnly)
+        XCTAssertEqual(decision.requirement, .biometricOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
     }
 
     func testUnmodelledNeedsBiometric() throws {
         let plan = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a"])
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:a"]),
             explainerModelled: false,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(requirement, .biometricOnly)
+        XCTAssertEqual(decision.requirement, .biometricOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
     }
 
     func testEscalationTierNeedsBiometricEvenIfFactsNarrow() throws {
         let plan = policyPlan(tier: "escalation", tags: ["tag:a"], preImage: ["tag:a"])
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(requirement, .biometricOnly)
+        XCTAssertEqual(decision.requirement, .biometricOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
     }
 
     func testNarrowingAcceptsEither() throws {
         let plan = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:a", "tag:b"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(requirement, .either)
+        XCTAssertEqual(decision.requirement, .either)
+        XCTAssertFalse(decision.passwordAsPresence)
     }
 
     func testNoTouchIDMeansPasscodeOnly() throws {
         let plan = policyPlan(tier: "irreversible", tags: ["tag:a", "tag:b"], preImage: ["tag:a"])
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:a"], owned: true),
             explainerModelled: false,
-            touchIDAvailable: false,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: false
         )
-        XCTAssertEqual(requirement, .passcodeOnly)
+        XCTAssertEqual(decision.requirement, .passcodeOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
     }
 
     func testRefusesLifetimeOver24h() {
         let plan = policyPlan(lifetime: 25 * 3600)
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: plan,
             facts: policyFacts(),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )) { error in
             XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
         }
@@ -150,10 +178,9 @@ final class PolicyTests: XCTestCase {
 
     func testRefusesExpired() {
         let plan = policyPlan(lifetime: 24 * 3600)
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: plan,
             facts: policyFacts(),
-            explainerModelled: true,
             touchIDAvailable: true,
             now: policyBase.addingTimeInterval(24 * 3600)
         )) { error in
@@ -163,12 +190,10 @@ final class PolicyTests: XCTestCase {
 
     func testRefusesPreconditionDrift() {
         let plan = policyPlan(preImage: ["tag:a"])
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:b"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )) { error in
             XCTAssertEqual(error as? Refusal, .preconditionDrift)
         }
@@ -181,14 +206,13 @@ final class PolicyTests: XCTestCase {
             tags: ["tag:a"],
             preImage: ["tag:a"]
         )
-        let narrowingRequirement = try Policy.requirement(
+        let narrowingDecision = try sessionDecision(
             plan: narrowing,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(narrowingRequirement, .biometricOnly)
+        XCTAssertEqual(narrowingDecision.requirement, .biometricOnly)
+        XCTAssertFalse(narrowingDecision.passwordAsPresence)
 
         // The step's tier is irreversible even though the plan's is reversible.
         let raised = policyPlan(
@@ -197,14 +221,13 @@ final class PolicyTests: XCTestCase {
             tags: ["tag:a"],
             preImage: ["tag:a"]
         )
-        let raisedRequirement = try Policy.requirement(
+        let raisedDecision = try sessionDecision(
             plan: raised,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(raisedRequirement, .biometricOnly)
+        XCTAssertEqual(raisedDecision.requirement, .biometricOnly)
+        XCTAssertFalse(raisedDecision.passwordAsPresence)
     }
 
     func testStepTierCanOnlyRaise() throws {
@@ -214,14 +237,13 @@ final class PolicyTests: XCTestCase {
             tags: ["tag:a"],
             preImage: ["tag:a"]
         )
-        let raisedRequirement = try Policy.requirement(
+        let raisedDecision = try sessionDecision(
             plan: raised,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(raisedRequirement, .biometricOnly)
+        XCTAssertEqual(raisedDecision.requirement, .biometricOnly)
+        XCTAssertFalse(raisedDecision.passwordAsPresence)
 
         let lowered = policyPlan(
             tier: "escalation",
@@ -229,14 +251,13 @@ final class PolicyTests: XCTestCase {
             tags: ["tag:a"],
             preImage: ["tag:a"]
         )
-        let loweredRequirement = try Policy.requirement(
+        let loweredDecision = try sessionDecision(
             plan: lowered,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(loweredRequirement, .biometricOnly)
+        XCTAssertEqual(loweredDecision.requirement, .biometricOnly)
+        XCTAssertFalse(loweredDecision.passwordAsPresence)
     }
 
     func testRefusalsComeBeforeNoTouchIDAnswer() {
@@ -248,21 +269,18 @@ final class PolicyTests: XCTestCase {
             lifetime: 24 * 3600,
             lifetimeNanos: dayNanos + 1
         )
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: tooLong,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: false,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: false
         )) { error in
             XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
         }
 
         let expired = policyPlan(tags: ["tag:a"], preImage: ["tag:a"])
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: expired,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
             touchIDAvailable: false,
             now: policyBase.addingTimeInterval(24 * 3600)
         )) { error in
@@ -270,12 +288,10 @@ final class PolicyTests: XCTestCase {
         }
 
         let drifted = policyPlan(tags: ["tag:a"], preImage: ["tag:a"])
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: drifted,
             facts: policyFacts(tags: ["tag:b"]),
-            explainerModelled: true,
-            touchIDAvailable: false,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: false
         )) { error in
             XCTAssertEqual(error as? Refusal, .preconditionDrift)
         }
@@ -288,12 +304,10 @@ final class PolicyTests: XCTestCase {
             lifetime: 24 * 3600,
             lifetimeNanos: dayNanos + 60 * 1_000_000_000
         )
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: overByNanoseconds,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )) { error in
             XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
         }
@@ -303,12 +317,10 @@ final class PolicyTests: XCTestCase {
             preImage: ["tag:a"],
             lifetime: 24 * 3600 + 60
         )
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: overByDates,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )) { error in
             XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
         }
@@ -323,18 +335,16 @@ final class PolicyTests: XCTestCase {
             lifetime: 25 * 3600,
             lifetimeNanos: dayNanos
         )
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
-            touchIDAvailable: true,
-            now: policyBase.addingTimeInterval(60)
+            touchIDAvailable: true
         )
-        XCTAssertEqual(requirement, .either, "a 24 h plan is not refused because its Dates look longer")
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertEqual(decision.requirement, .either, "a 24 h plan is not refused because its Dates look longer")
+        XCTAssertFalse(decision.passwordAsPresence)
+        XCTAssertThrowsError(try sessionDecision(
             plan: plan,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
             touchIDAvailable: true,
             now: policyBase.addingTimeInterval(24 * 3600)
         )) { error in
@@ -353,14 +363,14 @@ final class PolicyTests: XCTestCase {
             createdNanos: createdNanoseconds,
             lifetimeNanos: dayNanos
         )
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
             plan: exact,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
             touchIDAvailable: true,
             now: created.addingTimeInterval(60)
         )
-        XCTAssertEqual(requirement, .either)
+        XCTAssertEqual(decision.requirement, .either)
+        XCTAssertFalse(decision.passwordAsPresence)
 
         let oneNanoOver = policyPlan(
             tags: ["tag:a"],
@@ -370,10 +380,9 @@ final class PolicyTests: XCTestCase {
             createdNanos: createdNanoseconds,
             lifetimeNanos: dayNanos + 1
         )
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: oneNanoOver,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
             touchIDAvailable: true,
             now: created.addingTimeInterval(60)
         )) { error in
@@ -392,10 +401,9 @@ final class PolicyTests: XCTestCase {
             createdNanos: -86_340_000_000_000,
             expiresNanos: Int64.max - 1
         )
-        XCTAssertThrowsError(try Policy.requirement(
+        XCTAssertThrowsError(try sessionDecision(
             plan: overflowing,
             facts: policyFacts(tags: ["tag:a"]),
-            explainerModelled: true,
             touchIDAvailable: true,
             now: policyBase
         )) { error in
@@ -414,13 +422,279 @@ final class PolicyTests: XCTestCase {
             preImage: ["tag:a", "tag:b", "tag:c", "tag:d"],
             projectionTags: ["tag:a", "tag:b"]
         )
-        let requirement = try Policy.requirement(
+        let decision = try sessionDecision(
+            plan: plan,
+            facts: policyFacts(tags: ["tag:a", "tag:b"]),
+            touchIDAvailable: true
+        )
+        XCTAssertEqual(decision.requirement, .biometricOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
+    }
+
+    // SEC-001 and ruling S2: a presence tier on a Mac with usable biometry
+    // forces the biometric key even for a change S1 would let either key sign.
+    func testPresenceTierWithTouchIDNeedsBiometric() throws {
+        let plan = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
+        let decision = try Policy.decide(
             plan: plan,
             facts: policyFacts(tags: ["tag:a", "tag:b"]),
             explainerModelled: true,
             touchIDAvailable: true,
+            minAssurance: .presence,
+            passwordAsPresence: false,
             now: policyBase.addingTimeInterval(60)
         )
-        XCTAssertEqual(requirement, .biometricOnly)
+        XCTAssertEqual(decision.requirement, .biometricOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
+    }
+
+    func testPresenceTierWithoutBiometryRefusesWhenOptInOff() {
+        let plan = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
+        XCTAssertThrowsError(try Policy.decide(
+            plan: plan,
+            facts: policyFacts(tags: ["tag:a", "tag:b"]),
+            explainerModelled: true,
+            touchIDAvailable: false,
+            minAssurance: .presence,
+            passwordAsPresence: false,
+            now: policyBase.addingTimeInterval(60)
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .presenceUnavailable)
+        }
+    }
+
+    func testPresenceTierWithoutBiometryAcceptsPasscodeWhenOptInOn() throws {
+        let plan = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
+        let decision = try Policy.decide(
+            plan: plan,
+            facts: policyFacts(tags: ["tag:a", "tag:b"]),
+            explainerModelled: true,
+            touchIDAvailable: false,
+            minAssurance: .presence,
+            passwordAsPresence: true,
+            now: policyBase.addingTimeInterval(60)
+        )
+        XCTAssertEqual(decision.requirement, .passcodeOnly)
+        XCTAssertTrue(decision.passwordAsPresence)
+    }
+
+    func testOptInIgnoredWhenBiometryUsable() throws {
+        let plan = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
+        let decision = try Policy.decide(
+            plan: plan,
+            facts: policyFacts(tags: ["tag:a", "tag:b"]),
+            explainerModelled: true,
+            touchIDAvailable: true,
+            minAssurance: .presence,
+            passwordAsPresence: true,
+            now: policyBase.addingTimeInterval(60)
+        )
+        XCTAssertEqual(decision.requirement, .biometricOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
+    }
+
+    func testOptInDoesNotFlagSessionTier() throws {
+        let plan = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
+        let decision = try Policy.decide(
+            plan: plan,
+            facts: policyFacts(tags: ["tag:a", "tag:b"]),
+            explainerModelled: true,
+            touchIDAvailable: false,
+            minAssurance: .session,
+            passwordAsPresence: true,
+            now: policyBase.addingTimeInterval(60)
+        )
+        XCTAssertEqual(decision.requirement, .passcodeOnly)
+        XCTAssertFalse(decision.passwordAsPresence)
+    }
+
+    func testRefusalsComeBeforePresenceCheck() {
+        let expired = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
+        XCTAssertThrowsError(try Policy.decide(
+            plan: expired,
+            facts: policyFacts(tags: ["tag:a", "tag:b"]),
+            explainerModelled: true,
+            touchIDAvailable: false,
+            minAssurance: .presence,
+            passwordAsPresence: false,
+            now: policyBase.addingTimeInterval(24 * 3600)
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .expired)
+        }
+    }
+
+    func testPreconditionDriftComesBeforePresenceCheck() {
+        // Review 1, I-6 / plant D6: a drifted plan must be refused for the
+        // drift, not turned into a passcodeOnly decision the owner is prompted
+        // for. The plan's precondition no longer matches the fetched tags.
+        let drifted = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
+        XCTAssertThrowsError(try Policy.decide(
+            plan: drifted,
+            facts: policyFacts(tags: ["tag:a"]),
+            explainerModelled: true,
+            touchIDAvailable: false,
+            minAssurance: .presence,
+            passwordAsPresence: true,
+            now: policyBase.addingTimeInterval(60)
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .preconditionDrift)
+        }
+    }
+
+    func testLifetimeTooLongComesBeforePresenceCheck() {
+        // Review 1, I-6: an over-long lifetime is refused before the presence
+        // rule is consulted, even when the opt-in is on.
+        let longLived = policyPlan(
+            tier: "reversible",
+            tags: ["tag:a"],
+            preImage: ["tag:a", "tag:b"],
+            lifetime: 25 * 3600
+        )
+        XCTAssertThrowsError(try Policy.decide(
+            plan: longLived,
+            facts: policyFacts(tags: ["tag:a", "tag:b"]),
+            explainerModelled: true,
+            touchIDAvailable: false,
+            minAssurance: .presence,
+            passwordAsPresence: true,
+            now: policyBase.addingTimeInterval(60)
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
+        }
+    }
+
+    func testDecisionTableIsExhaustive() {
+        // Typed from ruling S2, never computed by the code under test: one
+        // narrowing, tagged, modelled, reversible plan (S1's "either") against
+        // every combination of usable biometry, minimum assurance and the opt-in.
+        // The same rows then run over the four plans whose session tier needs the
+        // biometric key, so a flag made to depend on a device fact (plant D9) or
+        // an opt-in honoured past the presence rule cannot hide (review 1, I-6).
+        let narrowing = policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"])
+        let facts = policyFacts(tags: ["tag:a", "tag:b"])
+        let rows: [DecisionRow] = [
+            DecisionRow(
+                touchID: true,
+                assurance: .presence,
+                optIn: false,
+                expected: .decided(.biometricOnly, false)
+            ),
+            DecisionRow(
+                touchID: true,
+                assurance: .presence,
+                optIn: true,
+                expected: .decided(.biometricOnly, false)
+            ),
+            DecisionRow(
+                touchID: true,
+                assurance: .session,
+                optIn: false,
+                expected: .decided(.either, false)
+            ),
+            DecisionRow(
+                touchID: true,
+                assurance: .session,
+                optIn: true,
+                expected: .decided(.either, false)
+            ),
+            DecisionRow(
+                touchID: false,
+                assurance: .presence,
+                optIn: false,
+                expected: .refused(.presenceUnavailable)
+            ),
+            DecisionRow(
+                touchID: false,
+                assurance: .presence,
+                optIn: true,
+                expected: .decided(.passcodeOnly, true)
+            ),
+            DecisionRow(
+                touchID: false,
+                assurance: .session,
+                optIn: false,
+                expected: .decided(.passcodeOnly, false)
+            ),
+            DecisionRow(
+                touchID: false,
+                assurance: .session,
+                optIn: true,
+                expected: .decided(.passcodeOnly, false)
+            ),
+        ]
+        XCTAssertEqual(rows.count, 8)
+        // A plan that adds a tag, is irreversible, touches a user-owned device
+        // or that the explainer did not model makes S1's session tier biometric
+        // too; every other row is unchanged.
+        let strictRows: [DecisionRow] = rows.map { row in
+            if row.touchID, row.assurance == .session {
+                return DecisionRow(
+                    touchID: row.touchID,
+                    assurance: row.assurance,
+                    optIn: row.optIn,
+                    expected: .decided(.biometricOnly, false)
+                )
+            }
+            return row
+        }
+        assertDecisionTable(plan: narrowing, facts: facts, modelled: true, rows: rows)
+        assertDecisionTable(
+            plan: policyPlan(tier: "reversible", tags: ["tag:a", "tag:b"], preImage: ["tag:a"]),
+            facts: policyFacts(tags: ["tag:a"]),
+            modelled: true,
+            rows: strictRows
+        )
+        assertDecisionTable(
+            plan: policyPlan(tier: "irreversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"]),
+            facts: facts,
+            modelled: true,
+            rows: strictRows
+        )
+        assertDecisionTable(
+            plan: policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"]),
+            facts: policyFacts(tags: ["tag:a", "tag:b"], owned: true),
+            modelled: true,
+            rows: strictRows
+        )
+        assertDecisionTable(
+            plan: policyPlan(tier: "reversible", tags: ["tag:a"], preImage: ["tag:a", "tag:b"]),
+            facts: facts,
+            modelled: false,
+            rows: strictRows
+        )
+    }
+
+    private func assertDecisionTable(
+        plan: SealedPlan,
+        facts: Facts,
+        modelled: Bool,
+        rows: [DecisionRow],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        for row in rows {
+            let actual: ExpectedDecision
+            do {
+                let decision = try Policy.decide(
+                    plan: plan,
+                    facts: facts,
+                    explainerModelled: modelled,
+                    touchIDAvailable: row.touchID,
+                    minAssurance: row.assurance,
+                    passwordAsPresence: row.optIn,
+                    now: policyBase.addingTimeInterval(60)
+                )
+                actual = .decided(decision.requirement, decision.passwordAsPresence)
+            } catch {
+                actual = .refused(error)
+            }
+            XCTAssertEqual(
+                actual,
+                row.expected,
+                "Touch ID \(row.touchID), \(row.assurance.rawValue), opt-in \(row.optIn), tier \(plan.effectiveTier), modelled \(modelled)",
+                file: file,
+                line: line
+            )
+        }
     }
 }

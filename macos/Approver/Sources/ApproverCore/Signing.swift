@@ -6,15 +6,20 @@ import Foundation
 
 /// The message both sides sign and verify (R6): "tailkeeper-plan-v1", a
 /// newline, the plan ID, a newline, and "sha256:" with the lowercase hex
-/// SHA-256 of the sealed plan bytes. There is no trailing newline.
+/// SHA-256 of the sealed plan bytes. When passwordAsPresence is true (ruling
+/// S3) a fourth line, "password-as-presence", follows. There is no trailing
+/// newline, so the unflagged message is byte-identical to slice 1's.
 public enum SignedMessage {
-    public static func bytes(id: String, sealedSHA256: [UInt8]) -> [UInt8] {
+    public static func bytes(id: String, sealedSHA256: [UInt8], passwordAsPresence: Bool) -> [UInt8] {
         var out = Array(("tailkeeper-plan-v1\n" + id + "\nsha256:").utf8)
         let digits = Array("0123456789abcdef".utf8)
         out.reserveCapacity(out.count + sealedSHA256.count * 2)
         for byte in sealedSHA256 {
             out.append(digits[Int(byte >> 4)])
             out.append(digits[Int(byte & 0x0F)])
+        }
+        if passwordAsPresence {
+            out.append(contentsOf: Array("\npassword-as-presence".utf8))
         }
         return out
     }

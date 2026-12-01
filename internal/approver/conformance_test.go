@@ -11,7 +11,9 @@ package approver_test
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -41,8 +43,8 @@ var corpusDir = filepath.Join("testdata", "conformance")
 const (
 	corpusDevice    = "nAAAA11CNTRL"
 	corpusTailnet   = "T1234CNTRL"
-	corpusVersion   = 2
-	minCorpusFiles  = 40
+	corpusVersion   = 3
+	minCorpusFiles  = 80
 	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
 	hostileCaseName = "plans/valid-hostile-controls.json"
 )
@@ -65,6 +67,7 @@ var corpusReasons = map[string]bool{
 	"trailing":         true,
 	"unknown_kind":     true,
 	"unsupported_tool": true,
+	"wrong_kind":       true,
 }
 
 // corpusCase is one file of the corpus and what both parsers must do with it.
@@ -214,13 +217,6 @@ func planCases(t *testing.T) map[string]corpusCase {
 			current: []string{"tag:a", "tag:b"}, desired: []string{"tag:a"},
 		},
 		{
-			name: "valid-widening", id: "000000000002", context: "prod",
-			summary: "Set tags on device " + corpusDevice + " to tag:a, tag:b",
-			undo:    "restore_pre_image", tier: "escalation",
-			effects: []string{"access_grant"},
-			current: []string{"tag:a"}, desired: []string{"tag:a", "tag:b"},
-		},
-		{
 			name: "valid-user-owned", id: "000000000003", context: "prod",
 			summary: "Set tags on device " + corpusDevice + " to tag:a",
 			undo:    "not_possible", tier: "irreversible",
@@ -287,7 +283,24 @@ func planCases(t *testing.T) map[string]corpusCase {
 			projection: p.Steps[0].Precondition.Value,
 		}
 	}
+	widening := corpusWidening(t)
+	cases["plans/valid-widening.json"] = corpusCase{
+		accept:     true,
+		data:       sealed(t, widening),
+		digest:     widening.Digest,
+		projection: widening.Steps[0].Precondition.Value,
+	}
 	return cases
+}
+
+// corpusWidening is the plan both the accepted plan file and the two signed
+// message files describe: one plan, one ID and one set of sealed bytes, so the
+// messages cannot quietly cover a different plan.
+func corpusWidening(t *testing.T) plan.Plan {
+	t.Helper()
+	return corpusPlan(t, "000000000002", "prod",
+		"Set tags on device "+corpusDevice+" to tag:a, tag:b", "restore_pre_image", "escalation",
+		[]string{"access_grant"}, []string{"tag:a"}, []string{"tag:a", "tag:b"}, nil)
 }
 
 // tamperedPlans derives the refused plan files from one sealed widening plan.
@@ -395,6 +408,8 @@ func frameCases(t *testing.T) map[string]corpusCase {
 		{"non-ascii-key", rawFrame([]byte(`{"body":{},"bödy":{},"kind":"hello"}`)), "not_canonical"},
 		{"control-key", rawFrame([]byte("{\"\\u0001kind\":\"hello\",\"body\":{}}")), "not_canonical"},
 		{"duplicate-kind", rawFrame([]byte(`{"body":{},"kind":"hello","kind":"result"}`)), "duplicate_key"},
+		{"hello-duplicate-member", rawFrame([]byte(`{"body":{"epoch":1,"epoch":2},"kind":"hello"}`)), "duplicate_key"},
+		{"hello-plus-one-epoch", rawFrame([]byte(`{"body":{"epoch":+1},"kind":"hello"}`)), "not_canonical"},
 		{"case-variant", rawFrame([]byte(`{"Body":{},"kind":"hello"}`)), "not_canonical"},
 		{"bom-key", rawFrame([]byte("{\"body\":{},\"\ufeffkind\":\"hello\"}")), "not_canonical"},
 		{"whitespace", rawFrame([]byte(`{"body":{}, "kind":"hello"}`)), "not_canonical"},
@@ -408,12 +423,244 @@ func frameCases(t *testing.T) map[string]corpusCase {
 	return cases
 }
 
+// keyClassPointer is a key class as the result body carries it, or null.
+func keyClassPointer(class approver.KeyClass) *approver.KeyClass {
+	return &class
+}
+
+// corpusPoint returns the 65-byte X9.63 point of a fixed P-256 scalar. The
+// scalar is public test material; no private key is written anywhere.
+func corpusPoint(t *testing.T, scalar byte) []byte {
+	t.Helper()
+	raw := make([]byte, 32)
+	raw[31] = scalar
+	private, err := ecdh.P256().NewPrivateKey(raw)
+	if err != nil {
+		t.Fatalf("derive a corpus point: %v", err)
+	}
+	return private.PublicKey().Bytes()
+}
+
+// addBody encodes one body file through approver.Encode: a typed body for a
+// valid case, a raw body for a malformed one. The file name's first token names
+// the decoder the case belongs to.
+func addBody(
+	t *testing.T,
+	cases map[string]corpusCase,
+	name string,
+	kind approver.Kind,
+	body any,
+	accept bool,
+	reason string,
+) {
+	t.Helper()
+	raw, ok := body.(json.RawMessage)
+	if !ok {
+		data, err := plan.Canonical(body)
+		if err != nil {
+			t.Fatalf("encode the %s body: %v", name, err)
+		}
+		raw = data
+	}
+	frame, err := approver.Encode(approver.Frame{Kind: kind, Body: raw})
+	if err != nil {
+		t.Fatalf("encode the %s frame: %v", name, err)
+	}
+	cases["bodies/"+name+".bin"] = corpusCase{accept: accept, data: frame, reason: reason}
+}
+
+// bodyCases builds the typed-body corpus: one valid body for each kind, and one
+// refused body for every refusal rule the Go decoders apply. The typed bodies
+// are the production structs, so an accepted file is exactly what Go writes.
+func bodyCases(t *testing.T) map[string]corpusCase {
+	t.Helper()
+	cases := make(map[string]corpusCase)
+
+	addBody(t, cases, "hello-valid", approver.KindHello, approver.HelloBody{Epoch: 1}, true, "")
+	addBody(t, cases, "hello-zero-epoch", approver.KindHello, approver.HelloBody{Epoch: 0}, false, "bad_field")
+	addBody(t, cases, "hello-negative-epoch", approver.KindHello, approver.HelloBody{Epoch: -1}, false, "bad_field")
+	addBody(t, cases, "hello-unknown-member", approver.KindHello,
+		json.RawMessage(`{"epoch":1,"extra":true}`), false, "not_canonical")
+	addBody(t, cases, "hello-case-variant", approver.KindHello,
+		json.RawMessage(`{"Epoch":1}`), false, "not_canonical")
+	addBody(t, cases, "hello-not-object", approver.KindHello,
+		json.RawMessage(`null`), false, "not_canonical")
+	addBody(t, cases, "hello-negative-zero", approver.KindHello,
+		json.RawMessage(`{"epoch":-0}`), false, "not_canonical")
+	addBody(t, cases, "hello-wrong-kind", approver.KindApprove,
+		approver.HelloBody{Epoch: 1}, false, "wrong_kind")
+
+	validApprove := approver.ApproveBody{
+		Epoch: 1, ExplainerModelled: true, MinAssurance: "presence", Sealed: []byte("sealed"),
+	}
+	addBody(t, cases, "approve-valid", approver.KindApprove, validApprove, true, "")
+	addBody(t, cases, "approve-zero-epoch", approver.KindApprove,
+		approver.ApproveBody{Epoch: 0, MinAssurance: "session", Sealed: []byte("sealed")}, false, "bad_field")
+	addBody(t, cases, "approve-unknown-assurance", approver.KindApprove,
+		approver.ApproveBody{Epoch: 1, MinAssurance: "admin", Sealed: []byte("sealed")}, false, "bad_field")
+	addBody(t, cases, "approve-empty-sealed", approver.KindApprove,
+		approver.ApproveBody{Epoch: 1, MinAssurance: "session", Sealed: []byte{}}, false, "bad_field")
+	addBody(t, cases, "approve-non-canonical-base64", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":"YR=="}`),
+		false, "not_canonical")
+	addBody(t, cases, "approve-unknown-member", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"explainer_modelled":false,"extra":true,"min_assurance":"session","sealed":"c2VhbGVk"}`),
+		false, "not_canonical")
+	addBody(t, cases, "approve-missing-member", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"min_assurance":"session","sealed":"c2VhbGVk"}`), false, "not_canonical")
+	addBody(t, cases, "approve-case-variant", approver.KindApprove,
+		json.RawMessage(`{"Epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":"c2VhbGVk"}`),
+		false, "not_canonical")
+	addBody(t, cases, "approve-unpadded-base64", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":"c2VhbGVkLXBsYW4tYnl0ZXM"}`),
+		false, "not_canonical")
+	addBody(t, cases, "approve-url-safe-base64", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":"-_8="}`),
+		false, "not_canonical")
+	addBody(t, cases, "approve-null-sealed", approver.KindApprove,
+		json.RawMessage(`{"epoch":1,"explainer_modelled":false,"min_assurance":"session","sealed":null}`),
+		false, "bad_field")
+	addBody(t, cases, "approve-wrong-kind", approver.KindHello, validApprove, false, "wrong_kind")
+
+	validResult := approver.ResultBody{
+		KeyClass: keyClassPointer(approver.Biometric),
+		Outcome:  "applied", Refusal: "", Signature: []byte("sig"), Status: 200,
+	}
+	addBody(t, cases, "result-valid", approver.KindResult, validResult, true, "")
+	addBody(t, cases, "result-valid-refused", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "busy"}, true, "")
+	addBody(t, cases, "result-not-run-signed", approver.KindResult,
+		approver.ResultBody{KeyClass: keyClassPointer(approver.Biometric), Outcome: "not_run", Signature: []byte("sig")},
+		true, "")
+	addBody(t, cases, "result-unknown-outcome", approver.KindResult,
+		approver.ResultBody{Outcome: "mystery"}, false, "bad_field")
+	addBody(t, cases, "result-refusal-on-applied", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Refusal: "busy"}, false, "bad_field")
+	addBody(t, cases, "result-refused-without-refusal", approver.KindResult,
+		approver.ResultBody{Outcome: "refused"}, false, "bad_field")
+	addBody(t, cases, "result-unknown-refusal", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "mystery"}, false, "bad_field")
+	addBody(t, cases, "result-negative-status", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: -1}, false, "bad_field")
+	addBody(t, cases, "result-status-below-http", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: 99}, false, "bad_field")
+	addBody(t, cases, "result-status-above-http", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: 600}, false, "bad_field")
+	addBody(t, cases, "result-status-at-minimum", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: 100}, true, "")
+	addBody(t, cases, "result-status-at-maximum", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Status: 599}, true, "")
+	addBody(t, cases, "result-negative-retry", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "rate_limited", RetryAfterSeconds: -1}, false, "bad_field")
+	addBody(t, cases, "result-unknown-key-class", approver.KindResult,
+		approver.ResultBody{KeyClass: keyClassPointer(approver.KeyClass("webauthn")), Outcome: "applied"},
+		false, "bad_field")
+	addBody(t, cases, "result-non-canonical-base64", approver.KindResult,
+		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":"YR==","status":0}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-unknown-member", approver.KindResult,
+		json.RawMessage(`{"extra":true,"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":null,"status":0}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-missing-member", approver.KindResult,
+		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":null}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-case-variant", approver.KindResult,
+		json.RawMessage(`{"Key_Class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":null,"status":0}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-unpadded-base64", approver.KindResult,
+		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":"c2lncw","status":0}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-url-safe-base64", approver.KindResult,
+		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":"-_8=","status":0}`),
+		false, "not_canonical")
+	addBody(t, cases, "result-empty-signature", approver.KindResult,
+		json.RawMessage(`{"key_class":null,"outcome":"applied","password_as_presence":false,"refusal":"","retry_after_seconds":0,"signature":"","status":0}`),
+		true, "")
+	addBody(t, cases, "result-flagged-valid", approver.KindResult,
+		approver.ResultBody{KeyClass: keyClassPointer(approver.Passcode), Outcome: "applied", PasswordAsPresence: true, Signature: []byte("sig")},
+		true, "")
+	addBody(t, cases, "result-signature-without-key-class", approver.KindResult,
+		approver.ResultBody{Outcome: "applied", Signature: []byte("sig")}, true, "")
+	addBody(t, cases, "result-signature-on-denied", approver.KindResult,
+		approver.ResultBody{Outcome: "denied", Signature: []byte("sig")}, false, "bad_field")
+	addBody(t, cases, "result-signature-on-refused", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "busy", Signature: []byte("sig")}, false, "bad_field")
+	addBody(t, cases, "result-retry-over-limit", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "rate_limited", RetryAfterSeconds: 86401},
+		false, "bad_field")
+	addBody(t, cases, "result-retry-at-limit", approver.KindResult,
+		approver.ResultBody{Outcome: "refused", Refusal: "rate_limited", RetryAfterSeconds: 86400},
+		true, "")
+	addBody(t, cases, "result-wrong-kind", approver.KindApprove, validResult, false, "wrong_kind")
+
+	first := corpusPoint(t, 1)
+	second := corpusPoint(t, 2)
+	validKeys := []approver.PublicKeyBody{
+		{Class: approver.Biometric, X963: first},
+		{Class: approver.Passcode, X963: second},
+	}
+	addBody(t, cases, "public-keys-valid", approver.KindPublicKeys, validKeys, true, "")
+	addBody(t, cases, "public-keys-empty", approver.KindPublicKeys, []approver.PublicKeyBody{}, false, "bad_field")
+	addBody(t, cases, "public-keys-unknown-class", approver.KindPublicKeys,
+		[]approver.PublicKeyBody{{Class: approver.KeyClass("webauthn"), X963: first}}, false, "bad_field")
+	addBody(t, cases, "public-keys-short-point", approver.KindPublicKeys,
+		[]approver.PublicKeyBody{{Class: approver.Biometric, X963: first[:64]}}, false, "bad_field")
+	addBody(t, cases, "public-keys-wrong-prefix", approver.KindPublicKeys,
+		[]approver.PublicKeyBody{{Class: approver.Biometric, X963: append([]byte{3}, first[1:]...)}}, false, "bad_field")
+	notAPoint := make([]byte, 65)
+	notAPoint[0] = 4
+	addBody(t, cases, "public-keys-not-a-point", approver.KindPublicKeys,
+		[]approver.PublicKeyBody{{Class: approver.Biometric, X963: notAPoint}}, false, "bad_field")
+	addBody(t, cases, "public-keys-duplicate-point", approver.KindPublicKeys,
+		[]approver.PublicKeyBody{
+			{Class: approver.Biometric, X963: first},
+			{Class: approver.Passcode, X963: first},
+		}, false, "bad_field")
+	addBody(t, cases, "public-keys-non-canonical-base64", approver.KindPublicKeys,
+		json.RawMessage(`[{"class":"biometric","x963":"YR=="}]`), false, "not_canonical")
+	unknownMember, err := plan.Canonical([]map[string]any{{
+		"class": "biometric", "extra": true, "x963": first,
+	}})
+	if err != nil {
+		t.Fatalf("encode the public-keys unknown-member body: %v", err)
+	}
+	addBody(t, cases, "public-keys-unknown-member", approver.KindPublicKeys,
+		json.RawMessage(unknownMember), false, "not_canonical")
+	addBody(t, cases, "public-keys-not-array", approver.KindPublicKeys,
+		json.RawMessage(`{}`), false, "not_canonical")
+	addBody(t, cases, "public-keys-case-variant", approver.KindPublicKeys,
+		json.RawMessage(`[{"Class":"biometric","x963":"`+base64.StdEncoding.EncodeToString(first)+`"}]`),
+		false, "not_canonical")
+	addBody(t, cases, "public-keys-wrong-kind", approver.KindHello, validKeys, false, "wrong_kind")
+
+	return cases
+}
+
+// messageCases writes the exact signed-message bytes for the one plan the two
+// messages cover, flag off and flag on. Go writes them from approver.Message;
+// Swift must produce the same bytes from SignedMessage.
+func messageCases(t *testing.T) map[string]corpusCase {
+	t.Helper()
+	p := corpusWidening(t)
+	data := sealed(t, p)
+	return map[string]corpusCase{
+		"messages/plain.txt":   {accept: true, data: approver.Message(p.ID, data, false)},
+		"messages/flagged.txt": {accept: true, data: approver.Message(p.ID, data, true)},
+	}
+}
+
 // corpusCases builds every file except the manifest.
 func corpusCases(t *testing.T) map[string]corpusCase {
 	t.Helper()
 	cases := planCases(t)
 	tamperedPlans(t, cases)
 	for name, c := range frameCases(t) {
+		cases[name] = c
+	}
+	for name, c := range bodyCases(t) {
+		cases[name] = c
+	}
+	for name, c := range messageCases(t) {
 		cases[name] = c
 	}
 	return cases
@@ -540,7 +787,7 @@ func readCorpusFile(t *testing.T, name string) []byte {
 func TestConformanceCorpus(t *testing.T) {
 	generated := generateCorpus(t)
 	if *updateCorpus {
-		for _, dir := range []string{"plans", "frames"} {
+		for _, dir := range []string{"plans", "frames", "bodies", "messages"} {
 			if err := os.RemoveAll(filepath.Join(corpusDir, dir)); err != nil {
 				t.Fatalf("clear %s: %v", dir, err)
 			}
@@ -639,6 +886,35 @@ func TestConformanceCorpus(t *testing.T) {
 			if entry.Digest != "" || entry.Projection != "" {
 				t.Errorf("%s is a frame but the manifest carries a digest or projection", entry.File)
 			}
+		case strings.HasPrefix(entry.File, "bodies/"):
+			if entry.Digest != "" || entry.Projection != "" {
+				t.Errorf("%s is a body but the manifest carries a digest or projection", entry.File)
+			}
+			if !entry.Accept {
+				// TestConformanceBodies maps every refusal; this arm only
+				// proves an accepted body decodes.
+				continue
+			}
+			frame, err := approver.Decode(data)
+			if err != nil {
+				t.Errorf("%s is not a frame: %v", entry.File, err)
+				continue
+			}
+			kind, ok := bodyKind(entry.File)
+			if !ok {
+				t.Errorf("%s names no body kind", entry.File)
+				continue
+			}
+			if accept, reason := decodeBodyCase(kind, frame); !accept {
+				t.Errorf("%s is refused by Go for %s, want an accepted body", entry.File, reason)
+			}
+		case strings.HasPrefix(entry.File, "messages/"):
+			if !entry.Accept {
+				t.Errorf("%s is a signed message and is refused", entry.File)
+			}
+			if entry.Digest != "" || entry.Projection != "" {
+				t.Errorf("%s is a message but the manifest carries a digest or projection", entry.File)
+			}
 		default:
 			t.Errorf("%s is in no corpus directory", entry.File)
 		}
@@ -717,12 +993,231 @@ func TestCorpusReasonsAreSpecific(t *testing.T) {
 	}
 }
 
+// TestConformanceBodies holds the typed-body corpus to Go: every file is a
+// frame, the decoder its name selects accepts exactly the files the manifest
+// accepts, and every refusal carries the manifest's reason. The required names
+// keep one case per body kind and per refusal rule from disappearing.
+func TestConformanceBodies(t *testing.T) {
+	manifest := readManifest(t)
+	required := map[string]bool{
+		"bodies/hello-valid.bin":                        false,
+		"bodies/hello-zero-epoch.bin":                   false,
+		"bodies/hello-unknown-member.bin":               false,
+		"bodies/hello-negative-zero.bin":                false,
+		"bodies/hello-wrong-kind.bin":                   false,
+		"bodies/approve-valid.bin":                      false,
+		"bodies/approve-unknown-assurance.bin":          false,
+		"bodies/approve-empty-sealed.bin":               false,
+		"bodies/approve-non-canonical-base64.bin":       false,
+		"bodies/approve-case-variant.bin":               false,
+		"bodies/approve-unpadded-base64.bin":            false,
+		"bodies/approve-url-safe-base64.bin":            false,
+		"bodies/approve-null-sealed.bin":                false,
+		"bodies/approve-wrong-kind.bin":                 false,
+		"bodies/result-valid.bin":                       false,
+		"bodies/result-valid-refused.bin":               false,
+		"bodies/result-unknown-outcome.bin":             false,
+		"bodies/result-refusal-on-applied.bin":          false,
+		"bodies/result-refused-without-refusal.bin":     false,
+		"bodies/result-unknown-refusal.bin":             false,
+		"bodies/result-negative-status.bin":             false,
+		"bodies/result-negative-retry.bin":              false,
+		"bodies/result-not-run-signed.bin":              false,
+		"bodies/result-status-below-http.bin":           false,
+		"bodies/result-status-above-http.bin":           false,
+		"bodies/result-status-at-minimum.bin":           false,
+		"bodies/result-status-at-maximum.bin":           false,
+		"bodies/result-unknown-key-class.bin":           false,
+		"bodies/result-non-canonical-base64.bin":        false,
+		"bodies/result-case-variant.bin":                false,
+		"bodies/result-unpadded-base64.bin":             false,
+		"bodies/result-url-safe-base64.bin":             false,
+		"bodies/result-empty-signature.bin":             false,
+		"bodies/result-flagged-valid.bin":               false,
+		"bodies/result-signature-without-key-class.bin": false,
+		"bodies/result-signature-on-denied.bin":         false,
+		"bodies/result-signature-on-refused.bin":        false,
+		"bodies/result-retry-over-limit.bin":            false,
+		"bodies/result-retry-at-limit.bin":              false,
+		"bodies/result-wrong-kind.bin":                  false,
+		"bodies/public-keys-valid.bin":                  false,
+		"bodies/public-keys-empty.bin":                  false,
+		"bodies/public-keys-unknown-class.bin":          false,
+		"bodies/public-keys-short-point.bin":            false,
+		"bodies/public-keys-wrong-prefix.bin":           false,
+		"bodies/public-keys-not-a-point.bin":            false,
+		"bodies/public-keys-duplicate-point.bin":        false,
+		"bodies/public-keys-non-canonical-base64.bin":   false,
+		"bodies/public-keys-unknown-member.bin":         false,
+		"bodies/public-keys-not-array.bin":              false,
+		"bodies/public-keys-case-variant.bin":           false,
+		"bodies/public-keys-wrong-kind.bin":             false,
+	}
+	checked := 0
+	for _, entry := range manifest.Files {
+		if !strings.HasPrefix(entry.File, "bodies/") {
+			continue
+		}
+		data := readCorpusFile(t, entry.File)
+		frame, err := approver.Decode(data)
+		if err != nil {
+			t.Errorf("%s is not a frame: %v", entry.File, err)
+			continue
+		}
+		kind, ok := bodyKind(entry.File)
+		if !ok {
+			t.Errorf("%s names no body kind", entry.File)
+			continue
+		}
+		accept, reason := decodeBodyCase(kind, frame)
+		if accept != entry.Accept {
+			t.Errorf("%s is accepted %v by Go, manifest says %v", entry.File, accept, entry.Accept)
+		}
+		if !entry.Accept && reason != entry.Reason {
+			t.Errorf("%s is refused by Go for %s, manifest says %s", entry.File, reason, entry.Reason)
+		}
+		if _, ok := required[entry.File]; ok {
+			required[entry.File] = true
+		}
+		checked++
+	}
+	for file, present := range required {
+		if !present {
+			t.Errorf("the corpus manifest does not list %s", file)
+		}
+	}
+	if checked < len(required) {
+		t.Errorf("the corpus holds %d body files, want at least %d", checked, len(required))
+	}
+}
+
+// TestConformanceMessages proves the two signed-message files are exactly the
+// bytes approver.Message writes for the plan plans/valid-widening.json: flag
+// off, then the same bytes with the flag line appended.
+func TestConformanceMessages(t *testing.T) {
+	p := corpusWidening(t)
+	data := sealed(t, p)
+	if got := readCorpusFile(t, "plans/valid-widening.json"); !bytes.Equal(got, data) {
+		t.Fatalf("plans/valid-widening.json is not the plan the messages cover")
+	}
+	plain := approver.Message(p.ID, data, false)
+	flagged := approver.Message(p.ID, data, true)
+	for _, c := range []struct {
+		file string
+		want []byte
+	}{
+		{"messages/plain.txt", plain},
+		{"messages/flagged.txt", flagged},
+	} {
+		if got := readCorpusFile(t, c.file); !bytes.Equal(got, c.want) {
+			t.Errorf("%s is not the signed message Go writes", c.file)
+		}
+	}
+	if !bytes.HasPrefix(flagged, plain) {
+		t.Fatal("the flagged message does not begin with the plain one")
+	}
+	if got := string(flagged[len(plain):]); got != "\n"+approver.PasswordAsPresenceLine {
+		t.Errorf("the flag adds %q, want the password-as-presence line", got)
+	}
+	listed := map[string]bool{}
+	for _, entry := range readManifest(t).Files {
+		if !strings.HasPrefix(entry.File, "messages/") {
+			continue
+		}
+		listed[entry.File] = true
+		if !entry.Accept || entry.Reason != "" {
+			t.Errorf("%s is a signed message and must be accepted with no reason", entry.File)
+		}
+	}
+	for _, file := range []string{"messages/plain.txt", "messages/flagged.txt"} {
+		if !listed[file] {
+			t.Errorf("the corpus manifest does not list %s", file)
+		}
+	}
+}
+
 // reasonHolds reports whether data shows the defect reason names.
 func reasonHolds(file string, data []byte, reason string) bool {
-	if strings.HasPrefix(file, "frames/") {
+	switch {
+	case strings.HasPrefix(file, "frames/"):
 		return frameReasonHolds(data, reason)
+	case strings.HasPrefix(file, "bodies/"):
+		return bodyReasonHolds(file, data, reason)
+	case strings.HasPrefix(file, "messages/"):
+		return false
 	}
 	return planReasonHolds(data, reason)
+}
+
+// bodyKind names the decoder a bodies/ file is for, from the first token of its
+// file name, so a file cannot be read by the wrong decoder.
+func bodyKind(file string) (approver.Kind, bool) {
+	name := strings.TrimPrefix(file, "bodies/")
+	switch {
+	case strings.HasPrefix(name, "hello-"):
+		return approver.KindHello, true
+	case strings.HasPrefix(name, "approve-"):
+		return approver.KindApprove, true
+	case strings.HasPrefix(name, "result-"):
+		return approver.KindResult, true
+	case strings.HasPrefix(name, "public-keys-"):
+		return approver.KindPublicKeys, true
+	}
+	return "", false
+}
+
+// decodeBodyCase decodes one body file with the decoder its name selects and
+// reports whether it is accepted and, when not, the manifest reason its refusal
+// carries.
+func decodeBodyCase(kind approver.Kind, frame approver.Frame) (bool, string) {
+	var err error
+	switch kind {
+	case approver.KindHello:
+		_, err = approver.DecodeHello(frame)
+	case approver.KindApprove:
+		_, err = approver.DecodeApprove(frame)
+	case approver.KindResult:
+		_, err = approver.DecodeResult(frame)
+	case approver.KindPublicKeys:
+		_, err = approver.DecodePublicKeys(frame)
+	default:
+		return false, "unknown_kind"
+	}
+	if err == nil {
+		return true, ""
+	}
+	return false, goBodyReason(err)
+}
+
+// goBodyReason maps a typed-body refusal onto the manifest's vocabulary: a
+// frame read by the wrong decoder, bytes that are not the canonical encoding of
+// the body they claim, and a decoded body whose value breaks a closed set or a
+// range.
+func goBodyReason(err error) string {
+	message := tkerr.From(err).Message
+	switch {
+	case strings.Contains(message, "was expected"):
+		return "wrong_kind"
+	case strings.Contains(message, "is not valid:"),
+		strings.Contains(message, "more than one JSON value"),
+		strings.Contains(message, "is not its canonical encoding"):
+		return "not_canonical"
+	}
+	return "bad_field"
+}
+
+// bodyReasonHolds reports whether a bodies/ file shows the named defect.
+func bodyReasonHolds(file string, data []byte, reason string) bool {
+	frame, err := approver.Decode(data)
+	if err != nil {
+		return false
+	}
+	kind, ok := bodyKind(file)
+	if !ok {
+		return false
+	}
+	_, got := decodeBodyCase(kind, frame)
+	return got == reason
 }
 
 // planReasonHolds reports whether a plan file shows the named defect.

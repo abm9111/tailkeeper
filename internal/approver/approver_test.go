@@ -45,10 +45,17 @@ func pinned(t *testing.T, class approver.KeyClass, key *ecdsa.PrivateKey) approv
 	return approver.PinnedKey{Class: class, X963: x963}
 }
 
-// sign signs the exact message R6 defines for id and sealed.
+// sign signs the exact unflagged message R6 defines for id and sealed.
 func sign(t *testing.T, key *ecdsa.PrivateKey, id string, sealed []byte) []byte {
 	t.Helper()
-	digest := sha256.Sum256(approver.Message(id, sealed))
+	return signFlagged(t, key, id, sealed, false)
+}
+
+// signFlagged signs the message R6 defines, with the fourth line when the
+// password-as-presence opt-in is reported (R7).
+func signFlagged(t *testing.T, key *ecdsa.PrivateKey, id string, sealed []byte, passwordAsPresence bool) []byte {
+	t.Helper()
+	digest := sha256.Sum256(approver.Message(id, sealed, passwordAsPresence))
 	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
 	if err != nil {
 		t.Fatalf("sign: %v", err)
@@ -72,8 +79,88 @@ func wantCode(t *testing.T, err error, code tkerr.Code) *tkerr.Error {
 // "sha256:" with the hex SHA-256 of the sealed bytes, with no trailing newline.
 func TestMessageIsExactBytes(t *testing.T) {
 	want := "tailkeeper-plan-v1\n0123456789ab\nsha256:3f22ac63cff41ad9f2054ff9262055fcd702d0e3325db17d00c47af5eda47b57"
-	if got := string(approver.Message(testPlanID, sealedPlan)); got != want {
+	if got := string(approver.Message(testPlanID, sealedPlan, false)); got != want {
 		t.Fatalf("Message = %q, want %q", got, want)
+	}
+}
+
+// R7: when the helper reports password-as-presence, the signed message gains
+// exactly one line and nothing else, so the flag is covered by the signature.
+func TestMessageFlaggedAddsOneLine(t *testing.T) {
+	base := approver.Message(testPlanID, sealedPlan, false)
+	flagged := approver.Message(testPlanID, sealedPlan, true)
+	want := string(base) + "\n" + approver.PasswordAsPresenceLine
+	if string(flagged) != want {
+		t.Fatalf("flagged Message = %q, want %q", flagged, want)
+	}
+	if strings.HasSuffix(string(flagged), "\n") {
+		t.Errorf("flagged Message ends with a newline: %q", flagged)
+	}
+	if string(base) == string(flagged) {
+		t.Error("the flag does not change the message")
+	}
+}
+
+// The unflagged message is slice 1's, byte for byte: adding the flag must not
+// change what every existing approval signs.
+func TestMessageUnflaggedUnchanged(t *testing.T) {
+	want := "tailkeeper-plan-v1\n0123456789ab\nsha256:3f22ac63cff41ad9f2054ff9262055fcd702d0e3325db17d00c47af5eda47b57"
+	if got := string(approver.Message(testPlanID, sealedPlan, false)); got != want {
+		t.Fatalf("unflagged Message = %q, want %q", got, want)
+	}
+}
+
+// R7: on a Mac without usable biometry the opt-in lets key P approve a presence
+// tier, and the approval records that the password counted as presence.
+func TestVerifyFlaggedPasscodeIsPresence(t *testing.T) {
+	key := newKey(t)
+	pk := pinned(t, approver.Passcode, key)
+	sig := signFlagged(t, key, testPlanID, sealedPlan, true)
+	got, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, true, now)
+	if err != nil {
+		t.Fatalf("Verify = %v, want an approval", err)
+	}
+	want := plan.Approval{
+		Approver:           "touchid",
+		Principal:          approver.Principal(pk.X963),
+		Assurance:          "presence",
+		At:                 now.UTC(),
+		PasswordAsPresence: true,
+	}
+	if got != want {
+		t.Fatalf("Verify = %+v, want %+v", got, want)
+	}
+}
+
+// A fingerprint approval never carries password-as-presence: key B exists to
+// prove a current fingerprint, so a flagged signature under it is refused.
+func TestVerifyFlaggedBiometricRefused(t *testing.T) {
+	key := newKey(t)
+	pk := pinned(t, approver.Biometric, key)
+	sig := signFlagged(t, key, testPlanID, sealedPlan, true)
+	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, true, now)
+	e := wantCode(t, err, tkerr.SignatureInvalid)
+	if !strings.Contains(e.Message, "password-as-presence") {
+		t.Errorf("message %q does not say a fingerprint approval never carries password-as-presence", e.Message)
+	}
+}
+
+// The flag is inside the signature: a signature over the unflagged bytes does
+// not verify with the flag reported, and the reverse holds too.
+func TestVerifyFlagMismatchRefused(t *testing.T) {
+	key := newKey(t)
+	pk := pinned(t, approver.Passcode, key)
+	unflagged := signFlagged(t, key, testPlanID, sealedPlan, false)
+	flagged := signFlagged(t, key, testPlanID, sealedPlan, true)
+	if _, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, unflagged, true, now); err == nil {
+		t.Error("Verify accepted an unflagged signature with the flag reported")
+	} else {
+		_ = wantCode(t, err, tkerr.SignatureInvalid)
+	}
+	if _, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, flagged, false, now); err == nil {
+		t.Error("Verify accepted a flagged signature without the flag")
+	} else {
+		_ = wantCode(t, err, tkerr.SignatureInvalid)
 	}
 }
 
@@ -82,7 +169,7 @@ func TestVerifyAcceptsBiometricAsPresence(t *testing.T) {
 	key := newKey(t)
 	pk := pinned(t, approver.Biometric, key)
 	sig := sign(t, key, testPlanID, sealedPlan)
-	got, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, now)
+	got, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, false, now)
 	if err != nil {
 		t.Fatalf("Verify = %v, want an approval", err)
 	}
@@ -102,7 +189,7 @@ func TestVerifyAcceptsPasscodeAsSession(t *testing.T) {
 	key := newKey(t)
 	pk := pinned(t, approver.Passcode, key)
 	sig := sign(t, key, testPlanID, sealedPlan)
-	got, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, now)
+	got, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, false, now)
 	if err != nil {
 		t.Fatalf("Verify = %v, want an approval", err)
 	}
@@ -124,7 +211,7 @@ func TestVerifyRefusesOtherPlanBytes(t *testing.T) {
 	pk := pinned(t, approver.Biometric, key)
 	sig := sign(t, key, testPlanID, sealedPlan)
 	other := []byte(`{"digest":"sha256:01","id":"0123456789ab","version":2}`)
-	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, other, sig, now)
+	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, other, sig, false, now)
 	_ = wantCode(t, err, tkerr.SignatureInvalid)
 }
 
@@ -134,7 +221,7 @@ func TestVerifyRefusesOtherID(t *testing.T) {
 	key := newKey(t)
 	pk := pinned(t, approver.Biometric, key)
 	sig := sign(t, key, testPlanID, sealedPlan)
-	_, err := approver.Verify([]approver.PinnedKey{pk}, "0123456789ac", sealedPlan, sig, now)
+	_, err := approver.Verify([]approver.PinnedKey{pk}, "0123456789ac", sealedPlan, sig, false, now)
 	_ = wantCode(t, err, tkerr.SignatureInvalid)
 }
 
@@ -143,7 +230,7 @@ func TestVerifyRefusesUnpinnedKey(t *testing.T) {
 	other := newKey(t)
 	sig := sign(t, signer, testPlanID, sealedPlan)
 	_, err := approver.Verify([]approver.PinnedKey{pinned(t, approver.Biometric, other)},
-		testPlanID, sealedPlan, sig, now)
+		testPlanID, sealedPlan, sig, false, now)
 	_ = wantCode(t, err, tkerr.SignatureInvalid)
 }
 
@@ -152,7 +239,7 @@ func TestVerifyRefusesUnpinnedKey(t *testing.T) {
 func TestVerifyRefusesEmptySignature(t *testing.T) {
 	key := newKey(t)
 	pk := pinned(t, approver.Biometric, key)
-	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, nil, now)
+	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, nil, false, now)
 	e := wantCode(t, err, tkerr.SignatureInvalid)
 	if !strings.Contains(e.Message, "empty") {
 		t.Errorf("message %q does not say the signature is empty", e.Message)
@@ -171,7 +258,7 @@ func TestVerifyRefusesGarbageAndTruncatedSignatures(t *testing.T) {
 		"truncated":         good[:len(good)-1],
 		"an empty sequence": {0x30, 0x00},
 	} {
-		_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, now)
+		_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, false, now)
 		e := wantCode(t, err, tkerr.SignatureInvalid)
 		if !strings.Contains(e.Message, "DER") {
 			t.Errorf("%s: message %q does not say the signature is not DER", name, e.Message)
@@ -185,7 +272,7 @@ func TestVerifyRefusesTrailingBytes(t *testing.T) {
 	key := newKey(t)
 	pk := pinned(t, approver.Passcode, key)
 	sig := append(sign(t, key, testPlanID, sealedPlan), 0x00)
-	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, now)
+	_, err := approver.Verify([]approver.PinnedKey{pk}, testPlanID, sealedPlan, sig, false, now)
 	e := wantCode(t, err, tkerr.SignatureInvalid)
 	if !strings.Contains(e.Message, "DER") {
 		t.Errorf("message %q does not say the signature is not DER", e.Message)
@@ -200,7 +287,7 @@ func TestVerifyTwoKeySetUsesTheSigningKeysClass(t *testing.T) {
 	one := pinned(t, approver.Biometric, first)
 	two := pinned(t, approver.Passcode, second)
 	sig := sign(t, second, testPlanID, sealedPlan)
-	got, err := approver.Verify([]approver.PinnedKey{one, two}, testPlanID, sealedPlan, sig, now)
+	got, err := approver.Verify([]approver.PinnedKey{one, two}, testPlanID, sealedPlan, sig, false, now)
 	if err != nil {
 		t.Fatalf("Verify with the second key signing = %v, want an approval", err)
 	}
@@ -208,7 +295,7 @@ func TestVerifyTwoKeySetUsesTheSigningKeysClass(t *testing.T) {
 		t.Fatalf("Verify = %+v, want the second key's session approval", got)
 	}
 	unknown := pinned(t, approver.KeyClass("webauthn"), newKey(t))
-	_, err = approver.Verify([]approver.PinnedKey{unknown, two}, testPlanID, sealedPlan, sig, now)
+	_, err = approver.Verify([]approver.PinnedKey{unknown, two}, testPlanID, sealedPlan, sig, false, now)
 	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }
 
@@ -218,7 +305,7 @@ func TestVerifyRefusesDuplicatePoint(t *testing.T) {
 	key := newKey(t)
 	pk := pinned(t, approver.Biometric, key)
 	sig := sign(t, key, testPlanID, sealedPlan)
-	_, err := approver.Verify([]approver.PinnedKey{pk, pk}, testPlanID, sealedPlan, sig, now)
+	_, err := approver.Verify([]approver.PinnedKey{pk, pk}, testPlanID, sealedPlan, sig, false, now)
 	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }
 
@@ -228,13 +315,13 @@ func TestVerifyRefusesUnknownClass(t *testing.T) {
 	key := newKey(t)
 	sig := sign(t, key, testPlanID, sealedPlan)
 	bad := pinned(t, approver.KeyClass("webauthn"), key)
-	_, err := approver.Verify([]approver.PinnedKey{bad}, testPlanID, sealedPlan, sig, now)
+	_, err := approver.Verify([]approver.PinnedKey{bad}, testPlanID, sealedPlan, sig, false, now)
 	e := wantCode(t, err, tkerr.ConfigInvalid)
 	if !strings.Contains(e.Message, "webauthn") {
 		t.Errorf("message %q does not name the unknown class", e.Message)
 	}
 	empty := pinned(t, approver.KeyClass(""), key)
-	_, err = approver.Verify([]approver.PinnedKey{empty}, testPlanID, sealedPlan, sig, now)
+	_, err = approver.Verify([]approver.PinnedKey{empty}, testPlanID, sealedPlan, sig, false, now)
 	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }
 
@@ -252,7 +339,7 @@ func TestPrincipalKnownAnswer(t *testing.T) {
 	_, err = approver.Verify([]approver.PinnedKey{
 		{Class: approver.Biometric, X963: generator},
 		{Class: approver.Passcode, X963: generator},
-	}, testPlanID, sealedPlan, nil, now)
+	}, testPlanID, sealedPlan, nil, false, now)
 	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }
 
@@ -264,7 +351,7 @@ func TestVerifyRefusesBadPoint(t *testing.T) {
 	bad := make([]byte, 65)
 	bad[0] = 4
 	_, err := approver.Verify([]approver.PinnedKey{{Class: approver.Biometric, X963: bad}},
-		testPlanID, sealedPlan, sig, now)
+		testPlanID, sealedPlan, sig, false, now)
 	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }
 
@@ -273,7 +360,7 @@ func TestVerifyRefusesBadPoint(t *testing.T) {
 func TestVerifyRefusesAnEmptyKeySet(t *testing.T) {
 	key := newKey(t)
 	sig := sign(t, key, testPlanID, sealedPlan)
-	_, err := approver.Verify(nil, testPlanID, sealedPlan, sig, now)
+	_, err := approver.Verify(nil, testPlanID, sealedPlan, sig, false, now)
 	_ = wantCode(t, err, tkerr.ConfigInvalid)
 }
 
