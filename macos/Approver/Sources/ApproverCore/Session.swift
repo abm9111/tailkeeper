@@ -2,9 +2,10 @@
 // over protocols with in-memory fakes: the authenticator, the key, the secret
 // store, the state store, the clock and the HTTP transport. The order is fixed:
 // parse the bytes, admit the peer, check the limits, read the facts with a
-// read-only token, decide the key class, take the popup slot, ask, check the
-// answered key class, sign, re-read, request the write token, write the
-// in-flight ledger entry, write once, read back, settle and save. The token is a
+// read-only token, decide the key class, take the popup slot, show the helper's
+// own review sheet, ask the system sheet, check the answered key class, sign,
+// re-read, request the write token, write the in-flight ledger entry, write
+// once, read back, settle and save. The token is a
 // local value: it is never stored, logged or returned. The session is an actor,
 // so two runs cannot interleave and a second run is refused as busy.
 //
@@ -115,13 +116,15 @@ private struct FetchedFacts: Sendable {
     let facts: Facts
 }
 
-/// What the helper decided to ask for, and the sheet's reason (S2, R7).
+/// What the helper decided to ask for, the sheet it shows first and the system
+/// sheet's reason (S2, R7, B1).
 private struct PreparedApproval: Sendable {
     let admitted: AdmittedPlan
     let fetched: FetchedFacts
     let requirement: Requirement
     let passwordAsPresence: Bool
     let reason: String
+    let sheet: ReviewSheet
 
     var plan: SealedPlan { admitted.plan }
 }
@@ -164,6 +167,7 @@ private enum Stage<Value: Sendable>: Sendable {
 /// the whole flow (review 4, CODE-001).
 public actor ApprovalSession {
     private let auth: Authenticator
+    private let reviewer: ChangeReviewer
     private let signer: Signer
     private let secrets: SecretStore
     private let state: StateStore
@@ -173,6 +177,7 @@ public actor ApprovalSession {
 
     public init(
         auth: Authenticator,
+        reviewer: ChangeReviewer,
         signer: Signer,
         secrets: SecretStore,
         state: StateStore,
@@ -180,6 +185,7 @@ public actor ApprovalSession {
         clock: Clock
     ) {
         self.auth = auth
+        self.reviewer = reviewer
         self.signer = signer
         self.secrets = secrets
         self.state = state
@@ -370,12 +376,20 @@ public actor ApprovalSession {
             await persistAdmission(peerEpoch: peerEpoch)
             return .result(Self.refusedResult(.unsupportedTool))
         }
+        let sheet = ReviewSheet.build(
+            plan: plan,
+            facts: fetched.facts,
+            requirement: decision.requirement,
+            explainerModelled: explainerModelled,
+            passwordAsPresence: decision.passwordAsPresence
+        )
         return .proceed(PreparedApproval(
             admitted: admitted,
             fetched: fetched,
             requirement: decision.requirement,
             passwordAsPresence: decision.passwordAsPresence,
-            reason: reason
+            reason: reason,
+            sheet: sheet
         ))
     }
 
@@ -421,13 +435,39 @@ public actor ApprovalSession {
         return .proceed(())
     }
 
-    /// promptStage takes the slot, asks the person, and checks what came back:
-    /// the answered class, the plan's expiry and the owner's fresh settings. A
-    /// deny records itself and starts the ten-minute silence.
+    /// promptStage takes the slot, shows the helper's own review sheet, then
+    /// asks the person through the system sheet, and checks what came back: the
+    /// answered class, the plan's expiry and the owner's fresh settings. A deny
+    /// on either sheet records itself and starts the ten-minute silence; a
+    /// cancel records nothing and leaves the slot spent (ruling B2).
     private func promptStage(_ prepared: PreparedApproval, peerEpoch: Int) async -> Stage<ApprovedApproval> {
         let slot = await takeSlot(prepared, peerEpoch: peerEpoch)
         if case let .result(result) = slot {
             return .result(result)
+        }
+
+        switch await reviewer.review(prepared.sheet) {
+        case .deny:
+            return .result(await recordDenial(prepared))
+        case .cancelled:
+            return .result(ApprovalResult(
+                outcome: .notRun,
+                keyClass: nil,
+                signature: nil,
+                passwordAsPresence: false
+            ))
+        case .approve:
+            break
+        }
+        // The sheet can be up when the caller cancels: an approve that lands
+        // after the cancellation is not an approval, and nothing is recorded.
+        if Task.isCancelled {
+            return .result(ApprovalResult(
+                outcome: .notRun,
+                keyClass: nil,
+                signature: nil,
+                passwordAsPresence: false
+            ))
         }
 
         let keyClass: KeyClass

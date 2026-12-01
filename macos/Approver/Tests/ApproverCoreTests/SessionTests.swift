@@ -303,6 +303,83 @@ private actor SessionAuthenticator: Authenticator {
     }
 }
 
+/// SessionReviewer is the helper's own popup in the tests: it records the sheet
+/// it was shown and answers what the test chose.
+private actor SessionReviewer: ChangeReviewer {
+    private let answer: ReviewAnswer
+    private let log: SessionEventLog?
+    private var sheets: [ReviewSheet] = []
+
+    init(answer: ReviewAnswer = .approve, log: SessionEventLog? = nil) {
+        self.answer = answer
+        self.log = log
+    }
+
+    func review(_ sheet: ReviewSheet) async -> ReviewAnswer {
+        sheets.append(sheet)
+        if let log { await log.append("review") }
+        return answer
+    }
+
+    func reviewCount() -> Int {
+        sheets.count
+    }
+
+    func recordedSheets() -> [ReviewSheet] {
+        sheets
+    }
+}
+
+/// ReviewWaiter holds the reviewer's answer until the test releases it, so the
+/// test can cancel the session's task while the popup is up.
+private actor ReviewWaiter {
+    private var reviewing = false
+    private var answered = false
+    private var reviewingWaiters: [CheckedContinuation<Void, Never>] = []
+    private var answerWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func markReviewing() {
+        reviewing = true
+        let waiters = reviewingWaiters
+        reviewingWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func waitUntilReviewing() async {
+        if reviewing { return }
+        await withCheckedContinuation { reviewingWaiters.append($0) }
+    }
+
+    func waitUntilAnswered() async {
+        if answered { return }
+        await withCheckedContinuation { answerWaiters.append($0) }
+    }
+
+    func answer() {
+        answered = true
+        let waiters = answerWaiters
+        answerWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+}
+
+/// BlockingReviewer answers only when the test says so.
+private actor BlockingReviewer: ChangeReviewer {
+    private let waiter: ReviewWaiter
+    private let answer: ReviewAnswer
+
+    init(waiter: ReviewWaiter, answer: ReviewAnswer) {
+        self.waiter = waiter
+        self.answer = answer
+    }
+
+    func review(_ sheet: ReviewSheet) async -> ReviewAnswer {
+        await waiter.markReviewing()
+        await waiter.waitUntilAnswered()
+        return answer
+    }
+}
+
 private actor SessionStateStore: StateStore {
     private var stored: HelperState
     private let failSaveAt: Int?
@@ -411,10 +488,12 @@ private func makeSession(
     authenticator: SessionAuthenticator,
     signer: SessionSigner,
     stateStore: SessionStateStore,
-    clock: ApproverCore.Clock = SessionClock(date: sessionNow)
+    clock: ApproverCore.Clock = SessionClock(date: sessionNow),
+    reviewer: ChangeReviewer = SessionReviewer()
 ) -> ApprovalSession {
     ApprovalSession(
         auth: authenticator,
+        reviewer: reviewer,
         signer: signer,
         secrets: SessionSecrets(clientID: testClientID, clientCredential: testClientCredential),
         state: stateStore,
@@ -2249,5 +2328,216 @@ final class SessionTests: XCTestCase {
         )
         XCTAssertEqual(optedOut.outcome, .refused(.presenceUnavailable))
         XCTAssertNil(optedOut.signature, "a refused in-flight opt-in check carried a signature")
+    }
+
+    // Ruling B1: the helper's own sheet comes first, and the system sheet is
+    // still the only path to a signature. The call order is recorded by fakes.
+    func testReviewerSeesSheetBeforeSystemSheet() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let log = SessionEventLog()
+        let transport = SessionTransport(happyResponses())
+        let reviewer = SessionReviewer(log: log)
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode, log: log)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .applied)
+        let events = await log.recorded()
+        let reviewIndex = events.firstIndex(of: "review")
+        let promptIndex = events.firstIndex(of: "prompt")
+        XCTAssertNotNil(reviewIndex, "the helper's own sheet was never shown")
+        XCTAssertNotNil(promptIndex)
+        if let reviewIndex, let promptIndex {
+            XCTAssertLessThan(reviewIndex, promptIndex, "the system sheet came before the helper's own sheet")
+        }
+        let sheets = await reviewer.recordedSheets()
+        XCTAssertEqual(sheets.count, 1)
+        XCTAssertEqual(sheets.first?.deviceName, "build-box")
+        XCTAssertEqual(sheets.first?.removed, ["tag:ci"])
+        XCTAssertEqual(sheets.first?.added, [])
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 1)
+    }
+
+    // Ruling B2: a deny on the helper's own sheet records "denied" and starts
+    // the ten-minute silence without asking for the system sheet.
+    func testReviewerDenyRecordsDeniedAndSilences() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let reviewer = SessionReviewer(answer: .deny)
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .denied)
+        XCTAssertNil(result.keyClass)
+        XCTAssertNil(result.signature)
+        XCTAssertFalse(result.passwordAsPresence)
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.outcome), ["denied"])
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0, "a deny on the helper's sheet still opened the system sheet")
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty)
+
+        let second = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        XCTAssertEqual(
+            second.outcome,
+            .refused(.suppressedAfterDeny(until: sessionNow.addingTimeInterval(Limits.suppression)))
+        )
+        let reviewCount = await reviewer.reviewCount()
+        XCTAssertEqual(reviewCount, 1, "a suppressed run showed the helper's own sheet")
+    }
+
+    // Ruling B2: a cancel is not a deny: the run ends notRun with nothing in
+    // the ledger and no silence, and the popup slot stays spent.
+    func testReviewerCancelledIsNotRunAndRecordsNothing() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let reviewer = SessionReviewer(answer: .cancelled)
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let spent = try stateWithLimits(popups: [
+            sessionNow.addingTimeInterval(-2),
+            sessionNow.addingTimeInterval(-1),
+        ])
+        let stateStore = SessionStateStore(spent)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .notRun)
+        XCTAssertNil(result.keyClass)
+        XCTAssertNil(result.signature)
+        XCTAssertFalse(result.passwordAsPresence)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "a cancel recorded a ledger entry")
+        // The in-flight mark is per process and is never saved, so the limits a
+        // later launch reads are the ones a JSON round trip produces.
+        let reloaded = try JSONDecoder().decode(
+            HelperState.self,
+            from: JSONEncoder().encode(snapshot)
+        )
+        var limits = reloaded.limits
+        XCTAssertThrowsError(try limits.check(now: sessionNow)) { error in
+            XCTAssertEqual(
+                error as? Refusal,
+                .rateLimited(until: sessionNow.addingTimeInterval(598)),
+                "the slot was refunded"
+            )
+        }
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0)
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty)
+        assertResultRoundTrips(result, now: sessionNow)
+    }
+
+    // Ruling B2: an approve that lands after the caller cancelled is not an
+    // approval, and the system sheet is never opened for it.
+    func testCancelAfterApproveIsNotRun() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let waiter = ReviewWaiter()
+        let reviewer = BlockingReviewer(waiter: waiter, answer: .approve)
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let task = Task {
+            await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        }
+        await waiter.waitUntilReviewing()
+        task.cancel()
+        await waiter.answer()
+        let result = await task.value
+
+        XCTAssertEqual(result.outcome, .notRun)
+        XCTAssertNil(result.keyClass)
+        XCTAssertNil(result.signature)
+        XCTAssertFalse(result.passwordAsPresence)
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0, "a cancelled task opened the system sheet")
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "a cancelled task recorded a ledger entry")
+    }
+
+    // A refusal before the popup spends no slot and never shows the helper's
+    // own sheet either.
+    func testRefusalsBeforeSlotNeverShowReviewer() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        var state = HelperState()
+        try? state.record(LedgerEntry(
+            planID: testPlanID,
+            sealedSHA256Hex: String(repeating: "ab", count: 32),
+            at: sessionNow,
+            keyClass: .biometric,
+            outcome: "applied"
+        ))
+        let transport = SessionTransport([])
+        let reviewer = SessionReviewer()
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(state)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.alreadyUsed))
+        let reviewCount = await reviewer.reviewCount()
+        XCTAssertEqual(reviewCount, 0)
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0)
     }
 }
