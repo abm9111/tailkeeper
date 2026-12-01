@@ -55,8 +55,9 @@ Run each probe and record its printed line and exit status in the owner's notes:
 | `clamshell` | what setup reports with the lid closed | `clamshell: biometrics=yes` or `=no`, exit 0 |
 | `popup` | Approve disabled 1.5 s, Esc denies, Return never approves | close with Esc: `popup: denied`, exit 0 |
 | `cleanup` | every acceptance item and key deleted | `cleanup: ok` |
+| `cancel-sheet` | a cancel while the sheet is up ends the evaluation within a second of the cancel (the context invalidation the approval and setup cancels rely on) | leave the sheet alone: `cancel-sheet: ok`, the sheet gone about a second after the probe cancels itself |
 
-A failing probe stops the release. The only statuses that do not are the ones this Mac's hardware cannot produce, listed here: on a Mac without usable Touch ID, `sign-b` and `biometric-only` are expected to fail with `fail (status -25293)` — record the status and move on, and on a Mac with Touch ID those two must pass like every other row. A probe failing with any other status, or any other probe failing, stops the release.
+A failing probe stops the release. A probe that cannot reach ok prints `<probe>: fail (status N)`, where N is the OSStatus or LAError code the platform returned — a missing keychain entitlement (-34018), no usable biometry (-25293), a duplicate item (-25299) — or the helper's own named refusal; a probe never prints a key, an identifier or the Team ID. The only statuses that do not stop the release are the ones this Mac's hardware cannot produce, listed here: on a Mac without usable Touch ID, `sign-b` and `biometric-only` are expected to fail with `fail (status -25293)` — record the status and move on, and on a Mac with Touch ID those two must pass like every other row. A probe failing with any other status, or any other probe failing, stops the release.
 
 ## Manual items (spec §6)
 
@@ -68,8 +69,8 @@ A failing probe stops the release. The only statuses that do not are the ones th
 | 3b | The popup answers a real click: Approve stays disabled for 1.5 s, then approves; Esc denies; Return never approves | Slice 2b: run it against the `popup` probe with a real click and an Esc keypress |
 | 3c | Paste works in setup's window (the Edit menu routes ⌘V/⌘A/⌘C), and the clipboard is cleared after the paste | S3: setup's window is not reachable until Go sends the setup frame |
 | 4 | An older signed helper cannot read the current items after an epoch change; Remove keeps the tombstone | Slice 2b: Remove through the settings window (the ledger, the epoch and the limits survive); the epoch move itself is covered by the migration tests, and a manual epoch swap is the row below |
-| 4b | Two tailnets, then Remove through the settings window: both stored clients and both epochs' keys are gone, the tombstone keeps the ledger, the epoch, the kill switch and the limits | Slice 2b: run it by setting up a second tailnet's client in the settings window before Remove |
-| 4c | Two tailnets, then a security-epoch swap (an owner-built helper one epoch higher): the launch move copies both secrets into the new group and cleans the old one, and both work after re-setup | Slice 2b: the owner builds the higher-epoch helper by hand and swaps; record what the move printed |
+| 4b | Two tailnets, then Remove through the settings window: both stored clients and both epochs' keys are gone, the tombstone keeps the ledger, the epoch, the kill switch and the limits | S3: a second tailnet's client can only be set up from Go's setup session (the settings window has no setup of its own, and setup refuses while configured); with two tailnets set up, Remove runs in slice 2b and both go |
+| 4c | Two tailnets, then a security-epoch swap (an owner-built helper one epoch higher): the launch move copies both secrets into the new group and cleans the old one, and both work after re-setup | S3: the second tailnet needs Go's setup side first; the owner then builds the higher-epoch helper by hand, swaps, and records what the move printed |
 | 5 | Claude Desktop: the window comes to the front from an extension; the pending path and cancellation | S3 |
 | 6 | Tailscale: the write client cannot tag outside its owners; the token response's scope; audit-log attribution | S3; the scope check is unverified until S3 probes the live token endpoint |
 

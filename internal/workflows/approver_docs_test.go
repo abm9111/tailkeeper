@@ -21,6 +21,7 @@ func TestTheApproverAcceptanceRunbookIsCommitted(t *testing.T) {
 	for _, probe := range []string{
 		"keychain", "keys", "sign-p", "sign-b", "either", "no-second-sheet",
 		"biometric-only", "exists-uiskip", "clamshell", "popup", "cleanup",
+		"cancel-sheet",
 	} {
 		if !strings.Contains(doc, "`"+probe+"`") {
 			t.Errorf("the runbook does not name the acceptance probe %s", probe)
@@ -87,7 +88,12 @@ func TestTheDocsMarkSliceTwoB(t *testing.T) {
 // expected statuses are listed per Mac kind instead of contradicting the
 // rule that a failing probe stops the release, the rows that need Go's setup
 // side are marked S3, and the new rows — a real click into the popup, paste
-// in setup, and the two-tailnet Remove and epoch swap — are present.
+// in setup, and the two-tailnet Remove and epoch swap — are present. The
+// second fix round (review 4, D-I3 and D-I4) adds: the two-tailnet rows 4b
+// and 4c are among the S3 rows, because nothing in slice 2b can set up a
+// second tailnet (setup runs only from Go and refuses while configured); the
+// cancel-sheet probe is named with what it proves; and the failing probe's
+// line is described as `<probe>: fail (status N)`.
 func TestTheRunbookCommandsWorkAsWritten(t *testing.T) {
 	data, err := os.ReadFile("../../docs/approver-acceptance.md")
 	if err != nil {
@@ -114,8 +120,14 @@ func TestTheRunbookCommandsWorkAsWritten(t *testing.T) {
 			t.Errorf("the runbook does not say %q when listing the expected statuses per Mac kind", want)
 		}
 	}
-	if strings.Count(doc, "| S3") < 4 {
-		t.Error("the runbook does not mark the rows that need Go's setup side as S3")
+	if strings.Count(doc, "| S3") < 6 {
+		t.Error("the runbook does not mark the rows that need Go's setup side as S3, including the two-tailnet rows 4b and 4c")
+	}
+	if !strings.Contains(doc, "<probe>: fail (status N)") {
+		t.Error("the runbook does not describe the fail (status N) form a failing probe prints")
+	}
+	if !strings.Contains(doc, "`cancel-sheet`") {
+		t.Error("the runbook does not name the cancel-sheet probe in the probe table")
 	}
 	lower := strings.ToLower(doc)
 	for _, want := range []string{

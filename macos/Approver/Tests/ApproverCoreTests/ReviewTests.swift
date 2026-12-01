@@ -309,6 +309,44 @@ final class ReviewTests: XCTestCase {
         XCTAssertEqual(sheet.removed, ["tag:api"])
     }
 
+    // The added and removed lists are sanitised at the 80-character tag limit
+    // and sorted after the sanitising, so the sheet's lines are the sanitised
+    // order: an escape ("\\u{7F}") sorts before the letter the raw control
+    // byte sorted after, and the person sees one consistent order on every
+    // row (review 4, D-I5 — the sort-before-sanitise shape survived). The
+    // before and after lists differ, so both lists carry entries, and they
+    // carry a bidi override and a control byte.
+    func testAddedAndRemovedAreSanitised() {
+        let before = ["tag:ma", "tag:m\u{7F}ore", "tag:w\u{202E}atch"]
+        let after = ["tag:m\u{7F}ew", "tag:mz"]
+        let sheet = ReviewSheet.build(
+            plan: reviewPlan(tags: after),
+            facts: reviewFacts(tags: before),
+            requirement: .either,
+            explainerModelled: true,
+            passwordAsPresence: false
+        )
+
+        XCTAssertEqual(sheet.tagsNow, [
+            "tag:m\\u{7F}ore",
+            "tag:ma",
+            "tag:w\\u{202E}atch",
+        ])
+        XCTAssertEqual(sheet.tagsAfter, ["tag:m\\u{7F}ew", "tag:mz"])
+        XCTAssertEqual(sheet.added, ["tag:m\\u{7F}ew", "tag:mz"], "the added list is sorted after sanitising")
+        XCTAssertEqual(sheet.removed, [
+            "tag:m\\u{7F}ore",
+            "tag:ma",
+            "tag:w\\u{202E}atch",
+        ], "the removed list is sorted after sanitising")
+        for shown in sheet.added + sheet.removed {
+            XCTAssertTrue(
+                shown.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E },
+                "a control byte or a bidi override reached the sheet raw"
+            )
+        }
+    }
+
     // Two 68-character tags differing only in their last character: the old
     // 64-character cap cut both to the same "..." line (review 1, M-3), so
     // the person could not tell which tag was being removed.

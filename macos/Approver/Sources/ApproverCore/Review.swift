@@ -69,8 +69,11 @@ public struct ReviewSheet: Equatable, Sendable {
             personalDevice: facts.userOwned,
             tagsNow: facts.currentTags.map { Display.sanitise($0, limit: Self.tagLimit) }.sorted(),
             tagsAfter: plan.step.tags.map { Display.sanitise($0, limit: Self.tagLimit) }.sorted(),
-            added: change.added.map { Display.sanitise($0, limit: Self.tagLimit) },
-            removed: change.removed.map { Display.sanitise($0, limit: Self.tagLimit) },
+            // The lists sort after the sanitising, so the sheet's order is the
+            // sanitised order: an escape sorts before the letter the raw
+            // control byte sorted after (review 4, D-I5).
+            added: change.added.map { Display.sanitise($0, limit: Self.tagLimit) }.sorted(),
+            removed: change.removed.map { Display.sanitise($0, limit: Self.tagLimit) }.sorted(),
             unmodelled: !explainerModelled,
             expires: plan.expires,
             requester: requesterText(plan.requester.client),

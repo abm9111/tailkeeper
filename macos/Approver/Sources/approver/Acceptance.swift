@@ -14,6 +14,7 @@ import ApproverPlatform
 import ApproverUI
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import Security
 
 enum Acceptance {
@@ -22,6 +23,7 @@ enum Acceptance {
     static let probeNames = [
         "keychain", "keys", "sign-p", "sign-b", "either", "no-second-sheet",
         "biometric-only", "exists-uiskip", "clamshell", "popup", "cleanup",
+        "cancel-sheet",
     ]
     static let service = "dev.shadow.tailkeeper.approver.acceptance"
     /// The message the signature probes sign: the setup test message over the
@@ -72,6 +74,8 @@ enum Acceptance {
                 try await popup()
             case "cleanup":
                 try cleanup()
+            case "cancel-sheet":
+                try await cancelSheet()
             default:
                 throw ProbeFailure()
             }
@@ -83,26 +87,37 @@ enum Acceptance {
         }
     }
 
-    /// Why a probe did not reach its ok status. It carries no value.
-    struct ProbeFailure: Error {}
+    /// Why a probe did not reach its ok status. It carries no value; status
+    /// holds the OSStatus a Security call returned, so the failure line names
+    /// it instead of "unknown" (review 4, D-I3).
+    struct ProbeFailure: Error {
+        var status: OSStatus?
+    }
 
-    /// The failure a probe's status line names (review 3, I6): the enclave
-    /// error's case, or the OSStatus a status case carries, so the first
-    /// signed run can tell a missing entitlement (-34018) from no usable
-    /// biometry (-25293) or a duplicate item (-25299). Never a key, an
-    /// identifier or the Team ID.
+    /// The failure a probe's status line names (review 3, I6; review 4,
+    /// D-I3): `fail (status N)` where N is the OSStatus a Security call
+    /// returned or the LAError code LocalAuthentication returned, or the
+    /// enclave error's own case, so the first signed run can tell a missing
+    /// entitlement (-34018) from no usable biometry (-25293) or a duplicate
+    /// item (-25299). Never a key, an identifier or the Team ID.
     static func describe(_ error: Error) -> String {
-        guard let failure = error as? EnclaveError else {
-            return "unknown"
-        }
-        switch failure {
-        case .noFreshAuthentication:
-            return "noFreshAuthentication"
-        case .keyMissing:
-            return "keyMissing"
-        case .status(let status):
+        if let failure = error as? ProbeFailure, let status = failure.status {
             return "status \(status)"
         }
+        if let failure = error as? EnclaveError {
+            switch failure {
+            case .noFreshAuthentication:
+                return "noFreshAuthentication"
+            case .keyMissing:
+                return "keyMissing"
+            case .status(let status):
+                return "status \(status)"
+            }
+        }
+        if let laError = error as? LAError {
+            return "status \(laError.errorCode)"
+        }
+        return "unknown"
     }
 
     // MARK: the probes
@@ -124,8 +139,9 @@ enum Acceptance {
         var add = base
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
         add[kSecValueData as String] = payload
-        guard api.add(add) == errSecSuccess else {
-            throw ProbeFailure()
+        let addStatus = api.add(add)
+        guard addStatus == errSecSuccess else {
+            throw ProbeFailure(status: addStatus)
         }
         var read = base
         read[kSecReturnData as String] = true
@@ -133,10 +149,11 @@ enum Acceptance {
         let (status, data) = api.copyMatching(read)
         guard status == errSecSuccess, data == payload else {
             _ = api.delete(base)
-            throw ProbeFailure()
+            throw ProbeFailure(status: status)
         }
-        guard api.delete(base) == errSecSuccess else {
-            throw ProbeFailure()
+        let deleteStatus = api.delete(base)
+        guard deleteStatus == errSecSuccess else {
+            throw ProbeFailure(status: deleteStatus)
         }
     }
 
@@ -224,8 +241,9 @@ enum Acceptance {
         guard api.exists(tag(.passcode), try group()) else {
             throw ProbeFailure()
         }
-        guard api.delete(tag(.passcode), try group()) == errSecSuccess else {
-            throw ProbeFailure()
+        let deleted = api.delete(tag(.passcode), try group())
+        guard deleted == errSecSuccess else {
+            throw ProbeFailure(status: deleted)
         }
         guard !api.exists(tag(.passcode), try group()) else {
             throw ProbeFailure()
@@ -245,7 +263,11 @@ enum Acceptance {
     /// inside this probe's own task would hang the launch. The probe is the
     /// body under main's loop, so it just awaits the answer. The person
     /// watches that Approve stays disabled for 1.5 s, that Esc denies and
-    /// that Return does not approve; the probe reports the answer.
+    /// that Return does not approve; the probe reports the answer. It is
+    /// @MainActor because the controller it builds is (review 4's fix round:
+    /// the main-actor isolation of the review window), and the body it runs
+    /// under is main's loop, so the hop costs nothing.
+    @MainActor
     static func popup() async throws {
         let reviewer = ReviewWindowController()
         let answer = await reviewer.review(Self.sheet())
@@ -272,6 +294,38 @@ enum Acceptance {
             kSecAttrAccessGroup as String: KeychainNames.accessGroup(teamID: team, epoch: securityEpoch),
             kSecUseDataProtectionKeychain as String: true,
         ])
+    }
+
+    /// cancel-sheet: a cancel while the sheet is up ends the evaluation
+    /// (review 4, D-I5). The probe starts a `.deviceOwnerAuthentication`
+    /// evaluation, cancels its task after one second, and passes only when
+    /// the evaluation ends with appCancel within one second of the cancel:
+    /// without the context invalidation in SystemPolicyEvaluator.evaluate
+    /// the sheet would stay up and the evaluation would not return. The
+    /// person leaves the sheet up; the probe brings it down itself.
+    static func cancelSheet() async throws {
+        let evaluator = SystemPolicyEvaluator()
+        let evaluation = Task {
+            try await evaluator.evaluate(
+                biometricOnly: false,
+                reason: "acceptance probe: the sheet closes when this task cancels"
+            )
+        }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        evaluation.cancel()
+        let cancelledAt = Date()
+        do {
+            _ = try await evaluation.value
+            throw ProbeFailure()
+        } catch {
+            let endedAt = Date()
+            guard endedAt.timeIntervalSince(cancelledAt) <= 1.0,
+                let laError = error as? LAError,
+                laError.code == .appCancel
+            else {
+                throw ProbeFailure()
+            }
+        }
     }
 
     // MARK: shared probe parts
