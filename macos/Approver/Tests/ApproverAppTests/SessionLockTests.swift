@@ -69,8 +69,11 @@ final class SessionLockTests: XCTestCase {
         let peer = FrameChannel(fd: descriptors[1])
         defer { peer.close() }
 
-        let lock = await SessionGate.admit(channel: channel, lockPath: path)
-        XCTAssertNil(lock, "a busy gate admitted a second session")
+        let outcome = await SessionGate.admit(channel: channel, lockPath: path)
+        guard case .busy = outcome else {
+            XCTFail("a busy gate returned \(outcome), not busy")
+            return
+        }
 
         let reply = try peer.read(timeout: 1)
         let decoded = try Messages.decodeResult(reply)
@@ -100,9 +103,12 @@ final class SessionLockTests: XCTestCase {
         let peer = FrameChannel(fd: descriptors[1])
         defer { peer.close() }
 
-        let lock = await SessionGate.admit(channel: channel, lockPath: path)
-        XCTAssertNotNil(lock, "a free gate refused the launch")
-        lock?.release()
+        let outcome = await SessionGate.admit(channel: channel, lockPath: path)
+        guard case .admitted(let lock) = outcome else {
+            XCTFail("a free gate refused the launch: \(outcome)")
+            return
+        }
+        lock.release()
     }
     /// The lock file's directory is created 0700 when it is missing —
     /// nothing else makes Application Support (review 4, N-2).
@@ -125,10 +131,12 @@ final class SessionLockTests: XCTestCase {
         lock.release()
     }
 
-    /// An open failure is not busy (review 4, N-2): busy means another
-    /// session holds the lock, an open failure means this Mac could not
-    /// provide one — so the gate answers no refused busy result at all.
-    func testOpenFailureIsNotBusy() async throws {
+    /// An open failure is not busy (review 4, N-2) and never silent (task
+    /// 25): busy means another session holds the lock, an open failure means
+    /// this Mac could not provide one — the gate answers no refused busy
+    /// result, prints the one line, and reports lockFailed so the launch
+    /// ends 70, never 0.
+    func testAnOpenFailureReportsLockFailedAndAnswersNothing() async throws {
         let directory = try lockDirectory()
         let path = directory.appendingPathComponent("held-by-a-directory").path
         try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
@@ -141,8 +149,16 @@ final class SessionLockTests: XCTestCase {
         let peer = FrameChannel(fd: descriptors[1])
         defer { peer.close() }
 
-        let lock = await SessionGate.admit(channel: channel, lockPath: path)
-        XCTAssertNil(lock, "a failed open admitted the session")
+        var notes: [String] = []
+        let outcome = await SessionGate.admit(channel: channel, lockPath: path, note: { notes.append($0) })
+        guard case .lockFailed = outcome else {
+            XCTFail("a failed open returned \(outcome), not lockFailed")
+            return
+        }
+        XCTAssertEqual(
+            notes, [LockFiles.openFailedLine],
+            "the open failure did not print exactly the one line on standard error"
+        )
         do {
             let reply = try peer.read(timeout: 0.5)
             XCTFail("a failed open answered a frame instead of staying quiet: \(reply)")
@@ -152,6 +168,25 @@ final class SessionLockTests: XCTestCase {
                 "the peer saw \(error); a failed open must answer nothing"
             )
         }
+    }
+
+    /// The launch probe (task 25): a lock file the helper can open passes,
+    /// and the probe creates the file 0600 when it is missing, the way every
+    /// lock opens it.
+    func testCanOpenCreatesAMissingLockFile0600AndPasses() throws {
+        let path = try lockDirectory().appendingPathComponent("state.lock").path
+        XCTAssertTrue(LockFiles.canOpen(path), "a lock file in a fresh directory did not open")
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        let permissions = (attributes[.posixPermissions] as? NSNumber)?.int16Value ?? 0
+        XCTAssertEqual(permissions, 0o600, "the probe's lock file is not 0600")
+    }
+
+    /// A lock file that cannot be opened — a directory is in its place —
+    /// fails the probe, so the launch can end 70 with its line instead of 0.
+    func testCanOpenRefusesAPathADirectoryBlocks() throws {
+        let path = try lockDirectory().appendingPathComponent("blocked.lock").path
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        XCTAssertFalse(LockFiles.canOpen(path), "a directory in the lock file's place opened anyway")
     }
 
     /// The session lock descriptor is close-on-exec (review 4, N-4): a

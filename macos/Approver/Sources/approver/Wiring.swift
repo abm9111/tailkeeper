@@ -95,8 +95,15 @@ enum Wiring {
     /// approveSession is one approve launch: the session lock, the live
     /// adapters, the host loop, exit 0 or 65.
     private static func approveSession(channel: FrameChannel, teamID: String, paths: LockPaths) async -> Int32 {
-        guard let lock = await SessionGate.admit(channel: channel, lockPath: paths.session) else {
-            return 0
+        let outcome = await SessionGate.admit(channel: channel, lockPath: paths.session)
+        guard case .admitted(let lock) = outcome else {
+            // A held lock answers its one busy result and the launch ends 0
+            // (review 2, I2); a lock that cannot open is not busy: the launch
+            // ends 70 with a line on standard error (task 25) — never 0.
+            if case .busy = outcome {
+                return 0
+            }
+            return SessionGate.openFailedExitCode
         }
         defer { lock.release() }
         let box = ApprovalContextBox()
@@ -121,8 +128,15 @@ enum Wiring {
     /// working write credential is left on a Mac whose owner never saw the
     /// keys.
     private static func setupSession(channel: FrameChannel, teamID: String, paths: LockPaths) async -> Int32 {
-        guard let lock = await SessionGate.admit(channel: channel, lockPath: paths.session) else {
-            return 0
+        let outcome = await SessionGate.admit(channel: channel, lockPath: paths.session)
+        guard case .admitted(let lock) = outcome else {
+            // A held lock answers its one busy result and the launch ends 0
+            // (review 2, I2); a lock that cannot open is not busy: the launch
+            // ends 70 with a line on standard error (task 25) — never 0.
+            if case .busy = outcome {
+                return 0
+            }
+            return SessionGate.openFailedExitCode
         }
         defer { lock.release() }
         let box = ApprovalContextBox()

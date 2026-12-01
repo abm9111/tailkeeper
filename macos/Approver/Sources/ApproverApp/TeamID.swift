@@ -73,12 +73,20 @@ public struct LockPaths: Sendable {
         ).first else {
             throw WiringError.lockPath
         }
+        try self.init(creatingIn: support)
+    }
+
+    /// init places both locks under the given base directory, creating it
+    /// 0700 when it is missing. It is the injected form of the live init's
+    /// folder creation, so a test can watch the directory being made
+    /// (review 5, N-2 residue).
+    public init(creatingIn base: URL) throws {
         var isDirectory: ObjCBool = false
-        let present = FileManager.default.fileExists(atPath: support.path, isDirectory: &isDirectory)
+        let present = FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory)
         if !(present && isDirectory.boolValue) {
             do {
                 try FileManager.default.createDirectory(
-                    at: support,
+                    at: base,
                     withIntermediateDirectories: true,
                     attributes: [.posixPermissions: 0o700]
                 )
@@ -86,6 +94,6 @@ public struct LockPaths: Sendable {
                 throw WiringError.lockPath
             }
         }
-        self.init(support: support)
+        self.init(support: base)
     }
 }
