@@ -267,10 +267,14 @@ public struct KeyAPI: Sendable {
         return Array(signature as Data)
     }
 
-    /// key checks the CFTypeID before the cast, as the S0 spike did.
+    /// key checks the CFTypeID before the cast, as the S0 spike did, and then
+    /// downcasts the reference the check just proved is a SecKey: Swift treats
+    /// both `as!` and `as?` to a CoreFoundation type as a compile error, and the
+    /// lint ratchet refuses the force cast, so the guarded downcast is the one
+    /// spelling left.
     static func key(from result: CFTypeRef?) -> SecKey? {
         guard let result, CFGetTypeID(result) == SecKeyGetTypeID() else { return nil }
-        return (result as! SecKey)
+        return unsafeDowncast(result, to: SecKey.self)
     }
 
     /// mappedError keeps the OSStatus a Security failure carries instead of

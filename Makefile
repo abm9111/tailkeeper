@@ -10,7 +10,7 @@ GORELEASER  := github.com/goreleaser/goreleaser/v2@v2.18.2
 BINDIR      ?= $(HOME)/.local/bin
 TEST_TIMEOUT ?= 300s
 
-.PHONY: build install test swift-test cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
+.PHONY: build install test swift-test swift-lint cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
 
 # Every go command a recipe runs refuses to change go.mod or go.sum, whatever GOFLAGS the
 # environment or the command line carries (a stray -mod=mod) and even if a vendor/
@@ -71,6 +71,19 @@ ifeq ($(shell uname -s),Darwin)
 	swift test --package-path macos/Approver $(SWIFT_TEST_FLAGS)
 else
 	@echo "swift-test: skipped (macOS only)"
+endif
+
+# The helper's lint ratchet (ruling B10): force casts, tries and unwraps are
+# refused, and the complexity and length limits are the worst values Sources/
+# held when the ratchet was measured, so nothing can grow past them. --strict
+# makes a warning fail too. It runs from the package so it finds its own
+# configuration and the tests' narrower one. Other hosts skip, so
+# `make verify` stays portable.
+swift-lint:
+ifeq ($(shell uname -s),Darwin)
+	cd macos/Approver && swiftlint lint --strict
+else
+	@echo "swift-lint: skipped (macOS only)"
 endif
 
 # Statement coverage of every package by every test, the end-to-end runs of the

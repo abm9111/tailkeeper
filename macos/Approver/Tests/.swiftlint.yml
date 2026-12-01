@@ -1,0 +1,11 @@
+# Test code is long and force-unwraps on purpose (ruling B10). The rules that
+# still apply to it are the two force rules and the complexity limit: a test
+# that grows past the sources' worst complexity is a test to split.
+only_rules:
+  - force_cast
+  - force_try
+  - cyclomatic_complexity
+
+cyclomatic_complexity:
+  warning: 18
+  error: 18

@@ -299,7 +299,13 @@ private struct Reader {
                 case 0x75:
                     index += 1
                     let scalar = try unicodeEscape()
-                    out.append(contentsOf: String(UnicodeScalar(scalar)!).utf8)
+                    // unicodeEscape refuses a lone surrogate, so this cast is
+                    // the one place a scalar could still fail; the lint ratchet
+                    // refuses a force unwrap, and the failure is syntax anyway.
+                    guard let unicode = UnicodeScalar(scalar) else {
+                        throw .syntax(offset: index)
+                    }
+                    out.append(contentsOf: String(unicode).utf8)
                 default:
                     throw .syntax(offset: index)
                 }
