@@ -349,6 +349,34 @@ func TestTheSignedBuildChecksProfileKeysAsAppleWritesThem(t *testing.T) {
 	}
 }
 
+// TestTheReleaseModeTeamChecksHaveControls holds review 5's surviving plants
+// P8-P10: the three release-mode team refusals — an embedded profile whose
+// team differs from the entitlement team, the test team ABCDE12345's own
+// signature, and a signer whose TeamIdentifier differs from the entitlement
+// team — are exercised by faked-display and stub-decoded-profile controls in
+// check-bundle-test.sh. Release-only checks that no control can reach fail
+// nothing, as the review measured: each control must exist, must expect its
+// refusal fragment, and must treat a passing check as a broken control.
+func TestTheReleaseModeTeamChecksHaveControls(t *testing.T) {
+	data, err := os.ReadFile("../../macos/Approver/scripts/check-bundle-test.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controls := string(data)
+	for _, control := range [][2]string{
+		{"an embedded profile of another team passes the release check", "the embedded profile is for another team"},
+		{"a release bundle signed with the test team passes the release check", "the release bundle is signed with the test team identifier"},
+		{"a release bundle signed by another team passes the release check", "the signing team is not the entitlement team"},
+	} {
+		if !strings.Contains(controls, control[0]) {
+			t.Errorf("check-bundle-test.sh holds no control dying on %q: the release-mode team check is unproven", control[0])
+		}
+		if !strings.Contains(controls, control[1]) {
+			t.Errorf("check-bundle-test.sh holds no control expecting the refusal %q", control[1])
+		}
+	}
+}
+
 // TestTheOwnerBuildStaysInsideItsLane holds the review 3 findings the owner's
 // build and notarise scripts must keep: the build happens in a temporary
 // folder the EXIT trap removes with the decoded profile in it (G16), the

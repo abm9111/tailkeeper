@@ -287,8 +287,9 @@ Authority=Developer ID Application: Fixture (ZZZZZZZZZZ)
 TeamIdentifier=ZZZZZZZZZZ
 DISPLAY
 )
-run_release() { # run_release <display> <app>: the release check under the stub display
-	PATH="$release_bin:$PATH" STUB_CODESIGN_DISPLAY="$1" STUB_SECURITY_PROFILE="$release_profile" \
+run_release() { # run_release <display> <app> [profile]: the release check under the stub display, with the fixture's own stub-decoded profile unless a control hands over another
+	local profile=${3:-$release_profile}
+	PATH="$release_bin:$PATH" STUB_CODESIGN_DISPLAY="$1" STUB_SECURITY_PROFILE="$profile" \
 		bash "$here/check-bundle.sh" --release "$2" 2>&1
 }
 if ! out=$(run_release "$good_display" "$release_app"); then
@@ -319,5 +320,55 @@ case $out in
 *) die "the stray Mach-O was refused for the wrong reason: $out" ;;
 esac
 echo "check-bundle-test.sh: a Mach-O outside Contents/MacOS is refused, as it must be"
+
+# The three release-mode team checks (review 5, plants P8-P10): each had no
+# control, so a plant deleting the refusal survived every automated run. The
+# same faked display and stub-decoded profile feed the check the mismatches
+# the refusals exist to catch.
+other_signer=$(printf '%s\n' "$good_display" | sed 's/^TeamIdentifier=ZZZZZZZZZZ$/TeamIdentifier=YYYYYYYYYY/')
+if out=$(run_release "$other_signer" "$release_app"); then
+	die "a release bundle signed by another team passes the release check"
+fi
+case $out in
+*"the signing team is not the entitlement team"*) ;;
+*) die "the other-team signature was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a signature whose team differs from the entitlement team is refused, as it must be"
+
+other_profile="$work/release-profile-other-team.plist"
+write_stub_profile "$other_profile" YYYYYYYYYY YYYYYYYYYY YYYYYYYYYY
+if out=$(run_release "$good_display" "$release_app" "$other_profile"); then
+	die "an embedded profile of another team passes the release check"
+fi
+case $out in
+*"the embedded profile is for another team"*) ;;
+*) die "the other-team profile was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: an embedded profile of another team is refused, as it must be"
+
+test_team_app="$work/release-test-team.app"
+cp -R "$app" "$test_team_app"
+printf 'not a profile: the stub security decodes whatever the fixture carries\n' \
+	> "$test_team_app/Contents/embedded.provisionprofile"
+test_groups=""
+while IFS= read -r group; do
+	test_groups="$test_groups		<string>$group</string>
+"
+done < <(approver_epoch_groups ABCDE12345)
+APPROVER_TEAM=ABCDE12345 APPROVER_GROUPS="$test_groups" awk \
+	'{ gsub(/@TEAM@/, ENVIRON["APPROVER_TEAM"]); gsub(/@GROUPS@/, ENVIRON["APPROVER_GROUPS"]); print }' \
+	"$here/../app/approver.entitlements.in" > "$work/release-test-team.entitlements"
+codesign --force -s - --options runtime --entitlements "$work/release-test-team.entitlements" "$test_team_app" >/dev/null 2>&1
+test_profile="$work/release-profile-test-team.plist"
+write_stub_profile "$test_profile" ABCDE12345 ABCDE12345 ABCDE12345
+test_display=$(printf '%s\n' "$good_display" | sed 's/ZZZZZZZZZZ/ABCDE12345/g')
+if out=$(run_release "$test_display" "$test_team_app" "$test_profile"); then
+	die "a release bundle signed with the test team passes the release check"
+fi
+case $out in
+*"the release bundle is signed with the test team identifier"*) ;;
+*) die "the test-team bundle was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a release bundle with the test team identifier is refused, as it must be"
 
 echo "check-bundle-test.sh: every control behaved"

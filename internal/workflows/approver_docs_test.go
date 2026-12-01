@@ -142,6 +142,24 @@ func TestTheRunbookCommandsWorkAsWritten(t *testing.T) {
 	}
 }
 
+// TestTheRemoveRunbookRowWaitsForAConfiguredHelper holds review 5's last
+// runbook finding (D-I4 row 4): the Remove row is marked S3 like rows 4b and
+// 4c, because Remove needs a configured helper and only Go's setup configures
+// one — slice 2b has no way to reach a configured helper to Remove from.
+func TestTheRemoveRunbookRowWaitsForAConfiguredHelper(t *testing.T) {
+	data, err := os.ReadFile("../../docs/approver-acceptance.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	if !strings.Contains(doc, "Remove keeps the tombstone | S3") {
+		t.Error("the runbook's Remove row (item 4) is not marked S3")
+	}
+	if !strings.Contains(doc, "needs a configured helper") {
+		t.Error("the runbook's Remove row does not say why it waits for S3: only Go's setup makes a configured helper")
+	}
+}
+
 // TestAgentsNeverRunTheOwnerSigningSteps holds the AGENTS.md line the fix
 // round adds (review 3, M7): the signed build, the non-ad-hoc build script
 // and notarise.sh use the Developer ID certificate and the notary
