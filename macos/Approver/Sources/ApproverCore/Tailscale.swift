@@ -110,6 +110,19 @@ public enum TailscaleError: Error, Equatable {
     case badBody
 }
 
+/// One token the endpoint granted (B7): the bearer value and the scope the
+/// answer says it grants. A missing scope is nil, never "exactly what was
+/// asked": setup refuses a grant whose scope it cannot read.
+public struct TokenGrant: Equatable, Sendable {
+    public let token: String
+    public let scope: String?
+
+    public init(token: String, scope: String?) {
+        self.token = token
+        self.scope = scope
+    }
+}
+
 /// The pinned write client: the OAuth token request, one device read and one
 /// tag write, and nothing else (R12).
 public struct TailscaleClient: Sendable {
@@ -129,12 +142,23 @@ public struct TailscaleClient: Sendable {
         self.transport = transport
     }
 
-    /// token asks for one OAuth token. scope is readScope, which takes no tags
-    /// and only reads, or writeScope, which carries the plan's tags. The body is
+    /// token asks for one OAuth token and returns its bearer value.
+    public func token(clientID: String, secret: String, scope: String, tags: [String]) async throws -> String {
+        try await tokenGrant(clientID: clientID, secret: secret, scope: scope, tags: tags).token
+    }
+
+    /// tokenGrant asks for one OAuth token and keeps the scope the answer
+    /// reports (B7). scope is readScope, which takes no tags and only reads, or
+    /// writeScope, which carries the plan's tags. The body is
     /// application/x-www-form-urlencoded: space is "+", and "&", "=", "+" and
     /// "%" are escaped. A read scope with tags, or a scope this client does not
     /// know, is refused before anything is sent.
-    public func token(clientID: String, secret: String, scope: String, tags: [String]) async throws -> String {
+    public func tokenGrant(
+        clientID: String,
+        secret: String,
+        scope: String,
+        tags: [String]
+    ) async throws -> TokenGrant {
         guard scope == Self.readScope || scope == Self.writeScope else {
             throw TailscaleError.refusedRequest("the token scope is not one this client asks for")
         }
@@ -161,7 +185,7 @@ public struct TailscaleClient: Sendable {
         )
         let response = try await transport.send(request)
         try Self.check(response)
-        return try Self.accessToken(from: response.body)
+        return try Self.grant(from: response.body)
     }
 
     /// device reads the facts the key-class decision uses (R8). The ID must be
@@ -230,7 +254,10 @@ public struct TailscaleClient: Sendable {
         }
     }
 
-    private static func accessToken(from body: [UInt8]) throws(TailscaleError) -> String {
+    /// grant reads the token answer: an access token that is not empty, and the
+    /// optional scope member. A scope that is present but is not a string is a
+    /// body this client refuses rather than one whose scope is unknown.
+    private static func grant(from body: [UInt8]) throws(TailscaleError) -> TokenGrant {
         let value: JSONValue
         do {
             value = try StrictJSON.parse(body)
@@ -243,7 +270,14 @@ public struct TailscaleClient: Sendable {
               !token.isEmpty else {
             throw .badBody
         }
-        return token
+        let scope: String?
+        if let scopeValue = members.first(where: { $0.key == "scope" })?.value {
+            guard case let .string(text) = scopeValue else { throw .badBody }
+            scope = text
+        } else {
+            scope = nil
+        }
+        return TokenGrant(token: token, scope: scope)
     }
 
     private static func facts(from body: [UInt8], requestedID: String) throws(TailscaleError) -> Facts {

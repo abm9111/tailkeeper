@@ -211,6 +211,36 @@ final class TailscaleTests: XCTestCase {
         XCTAssertEqual(fields["grant_type"], "client_credentials")
     }
 
+    func testTokenGrantReadsScope() async throws {
+        let granted = Array(#"{"access_token":"EXAMPLE-issued-token","scope":"devices:core"}"#.utf8)
+        let transport = TailscaleFakeTransport([response(200, granted)])
+        let client = TailscaleClient(transport: transport)
+        let grant = try await client.tokenGrant(
+            clientID: testClientID,
+            secret: testClientCredential,
+            scope: TailscaleClient.writeScope,
+            tags: ["tag:ci"]
+        )
+        XCTAssertEqual(grant, TokenGrant(token: "EXAMPLE-issued-token", scope: "devices:core"))
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(formFields(requests[0].body)["scope"], "devices:core")
+        XCTAssertEqual(formFields(requests[0].body)["tags"], "tag:ci")
+    }
+
+    func testTokenGrantScopeMissingIsNil() async throws {
+        let transport = TailscaleFakeTransport([response(200, tokenBody)])
+        let client = TailscaleClient(transport: transport)
+        let grant = try await client.tokenGrant(
+            clientID: testClientID,
+            secret: testClientCredential,
+            scope: TailscaleClient.writeScope,
+            tags: ["tag:ci"]
+        )
+        XCTAssertEqual(grant.token, "EXAMPLE-issued-token")
+        XCTAssertNil(grant.scope, "a token answer without a scope reported one")
+    }
+
     func testRedirectRefused() async throws {
         let tokenTransport = TailscaleFakeTransport([response(302)])
         let tokenClient = TailscaleClient(transport: tokenTransport)
