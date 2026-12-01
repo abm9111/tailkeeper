@@ -289,8 +289,12 @@ func TestSetupRefusals(t *testing.T) {
 			rows = append(rows, row{file: entry.File, accept: entry.Accept, reason: entry.Reason})
 		}
 	}
-	if len(rows) != 13 {
-		t.Fatalf("the corpus lists %d setup bodies, want 13", len(rows))
+	// The counts come from the manifest: the boundary cases the corpus must
+	// keep are pinned by name in TestConformanceBodies and by the Swift
+	// conformance test's required names, so this test can grow with the corpus
+	// instead of naming a fixed size two editions in a row.
+	if len(rows) == 0 {
+		t.Fatal("the corpus lists no setup bodies")
 	}
 	accepted := 0
 	for _, c := range rows {
@@ -310,12 +314,19 @@ func TestSetupRefusals(t *testing.T) {
 			t.Errorf("%s is accepted by Go as %+v, want a refusal", c.file, body)
 			continue
 		}
-		if got := goBodyReason(err); got != c.reason {
+		got := goBodyReason(err)
+		if strings.Contains(tkerr.From(err).Message, "not canonical JSON") {
+			// The body was refused before any body decoder ran: a duplicate
+			// member makes the whole frame non-canonical, and the frame's
+			// reason is the manifest's.
+			got = goFrameReason(t, data, err)
+		}
+		if got != c.reason {
 			t.Errorf("%s is refused by Go for %s, manifest says %s", c.file, got, c.reason)
 		}
 	}
-	if accepted != 1 {
-		t.Errorf("the corpus holds %d accepted setup bodies, want 1", accepted)
+	if accepted == 0 {
+		t.Errorf("the corpus holds no accepted setup body")
 	}
 	if _, err := approver.ParseSetup([]byte("no")); err == nil {
 		t.Error("ParseSetup accepted a frame shorter than its length prefix")
@@ -347,6 +358,67 @@ func TestMarshalSetupRefusesInvalid(t *testing.T) {
 				t.Errorf("MarshalSetup returned bytes for an invalid body: %x", data)
 			}
 		})
+	}
+}
+
+// A tag of exactly 64 tag characters is inside the rule, not outside it
+// (review 1 I-7): the corpus holds the boundary as setup-tag-64, and the round
+// trip reads it back, so a parser that pushes the limit down fails a named
+// test and a corpus that lost the case fails before the parser ever runs.
+func TestSetupRoundTripsTagAtLimit(t *testing.T) {
+	body := approver.SetupBody{
+		Epoch:     1,
+		Tags:      []string{"tag:" + strings.Repeat("a", 64)},
+		TailnetID: "T1234CNTRL",
+	}
+	frame, err := approver.MarshalSetup(body)
+	if err != nil {
+		t.Fatalf("MarshalSetup = %v, want a frame", err)
+	}
+	got, err := approver.ParseSetup(frame)
+	if err != nil {
+		t.Fatalf("ParseSetup = %v, want the body", err)
+	}
+	if !reflect.DeepEqual(got, body) {
+		t.Errorf("ParseSetup = %+v, want %+v", got, body)
+	}
+	fromCorpus, err := approver.ParseSetup(readCorpusFile(t, "bodies/setup-tag-64.bin"))
+	if err != nil {
+		t.Fatalf("ParseSetup(setup-tag-64.bin) = %v, want the body", err)
+	}
+	if !reflect.DeepEqual(fromCorpus, body) {
+		t.Errorf("ParseSetup(setup-tag-64.bin) = %+v, want %+v", fromCorpus, body)
+	}
+}
+
+// Hyphens and digits are tag characters wherever they sit in the name, and the
+// prefix is what makes the name a tag (review 1 I-7): the corpus holds the
+// boundary as setup-tag-hyphen-digit, and the round trip reads it back, so a
+// parser that drops either character class from the alphabet fails a named
+// test and a corpus that lost the case fails before the parser ever runs.
+func TestSetupRoundTripsHyphenDigitTag(t *testing.T) {
+	body := approver.SetupBody{
+		Epoch:     1,
+		Tags:      []string{"tag:2nd-build"},
+		TailnetID: "T1234CNTRL",
+	}
+	frame, err := approver.MarshalSetup(body)
+	if err != nil {
+		t.Fatalf("MarshalSetup = %v, want a frame", err)
+	}
+	got, err := approver.ParseSetup(frame)
+	if err != nil {
+		t.Fatalf("ParseSetup = %v, want the body", err)
+	}
+	if !reflect.DeepEqual(got, body) {
+		t.Errorf("ParseSetup = %+v, want %+v", got, body)
+	}
+	fromCorpus, err := approver.ParseSetup(readCorpusFile(t, "bodies/setup-tag-hyphen-digit.bin"))
+	if err != nil {
+		t.Fatalf("ParseSetup(setup-tag-hyphen-digit.bin) = %v, want the body", err)
+	}
+	if !reflect.DeepEqual(fromCorpus, body) {
+		t.Errorf("ParseSetup(setup-tag-hyphen-digit.bin) = %+v, want %+v", fromCorpus, body)
 	}
 }
 

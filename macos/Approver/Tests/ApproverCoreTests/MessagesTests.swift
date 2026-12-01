@@ -234,6 +234,34 @@ final class MessagesTests: XCTestCase {
         }
     }
 
+    // DEL (0x7F) is one past printable ASCII, and a tailnet ID holding it is
+    // refused for the field's reason, not the shape's (review 1 I-7): the
+    // corpus holds the boundary as setup-tailnet-del, and this test reads it
+    // back, so a parser that lets the range drift to 0x7F fails a named test
+    // and a corpus that lost the case fails before the parser ever runs.
+    func testSetupTailnetDELIsRefused() throws {
+        let frame = Frame(kind: .setup, body: setupMembers(
+            SetupBody(epoch: 1, tags: ["tag:a"], tailnetID: "T1234CNTRL\u{7F}")
+        ))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(frame) }), .badField)
+        let corpus = try Wire.decode(try corpusBytes("bodies/setup-tailnet-del.bin"))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(corpus) }), .badField)
+    }
+
+    // The "tag:" prefix is what makes the name a tag (review 1 I-7): the
+    // corpus holds the rule as setup-tag-no-prefix, and this test reads it
+    // back, so a parser that validates the name without requiring the prefix
+    // fails a named test and a corpus that lost the case fails before the
+    // parser ever runs.
+    func testSetupTagPrefixIsRequired() throws {
+        let frame = Frame(kind: .setup, body: setupMembers(
+            SetupBody(epoch: 1, tags: ["ci-bot"], tailnetID: "T1234CNTRL")
+        ))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(frame) }), .badField)
+        let corpus = try Wire.decode(try corpusBytes("bodies/setup-tag-no-prefix.bin"))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(corpus) }), .badField)
+    }
+
     func testMessagesResultRoundTrip() throws {
         let applied = ApprovalResult(
             outcome: .applied,

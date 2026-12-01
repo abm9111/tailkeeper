@@ -43,7 +43,7 @@ var corpusDir = filepath.Join("testdata", "conformance")
 const (
 	corpusDevice    = "nAAAA11CNTRL"
 	corpusTailnet   = "T1234CNTRL"
-	corpusVersion   = 4
+	corpusVersion   = 5
 	minCorpusFiles  = 80
 	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
 	hostileCaseName = "plans/valid-hostile-controls.json"
@@ -676,6 +676,56 @@ func setupCases(t *testing.T) map[string]corpusCase {
 		json.RawMessage(`{"Epoch":1,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"}`),
 		false, "not_canonical")
 	addBody(t, cases, "setup-wrong-kind", approver.KindHello, valid, false, "wrong_kind")
+	// Review 1 I-7: the corpus holds an accepted body at every limit and a
+	// refused body for each character rule, so a parser that moves a boundary
+	// fails a named case on both sides instead of surviving a plant.
+	addBody(t, cases, "setup-tag-64", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:" + strings.Repeat("a", 64)}, TailnetID: corpusTailnet}, true, "")
+	addBody(t, cases, "setup-16-tags", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: setupTagList(16), TailnetID: corpusTailnet}, true, "")
+	addBody(t, cases, "setup-tailnet-64", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: strings.Repeat("a", 64)}, true, "")
+	addBody(t, cases, "setup-tag-hyphen-digit", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:2nd-build"}, TailnetID: corpusTailnet}, true, "")
+	addBody(t, cases, "setup-tailnet-65", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: strings.Repeat("a", 65)}, false, "bad_field")
+	addBody(t, cases, "setup-tailnet-del", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: "T1234CNTRL\x7f"}, false, "bad_field")
+	addBody(t, cases, "setup-tailnet-non-ascii", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: "T1234CNTRLé"}, false, "bad_field")
+	addBody(t, cases, "setup-tag-underscore", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:ci_bot"}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-tag-no-prefix", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"ci-bot"}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-tag-empty-name", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:"}, TailnetID: corpusTailnet}, false, "bad_field")
+	// A duplicate member in the body is refused before any body decoder runs:
+	// Go's canonical re-encode of the frame drops the duplicate and Swift's
+	// strict frame reader refuses the duplicate key, so both sides map the
+	// refusal to duplicate_key. The frame is written by hand: the codec's own
+	// encoder refuses a body with a duplicate member, as any strict writer
+	// must.
+	cases["bodies/setup-duplicate-member.bin"] = corpusCase{
+		accept: false,
+		data:   rawFrame([]byte(`{"body":{"epoch":1,"epoch":1,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"},"kind":"setup"}`)),
+		reason: "duplicate_key",
+	}
+	// A member the struct does not name, tags that are null and a negative
+	// zero epoch are canonical-shape refusals on both sides, so their reason
+	// is not_canonical. Null tags are written by hand with the members out of
+	// the canonical order: in the canonical order Go's canonical compare
+	// passes and its field check says bad_field, while Swift's shape check
+	// refuses the null before any field check, and one manifest reason cannot
+	// be both.
+	addBody(t, cases, "setup-missing-member", approver.KindSetup,
+		json.RawMessage(`{"epoch":1,"tailnet_id":"T1234CNTRL"}`), false, "not_canonical")
+	cases["bodies/setup-null-tags.bin"] = corpusCase{
+		accept: false,
+		data:   rawFrame([]byte(`{"body":{"epoch":1,"tailnet_id":"T1234CNTRL","tags":null},"kind":"setup"}`)),
+		reason: "not_canonical",
+	}
+	addBody(t, cases, "setup-epoch-negative-zero", approver.KindSetup,
+		json.RawMessage(`{"epoch":-0,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"}`), false, "not_canonical")
 	return cases
 }
 
@@ -1098,13 +1148,27 @@ func TestConformanceBodies(t *testing.T) {
 		"bodies/public-keys-not-array.bin":              false,
 		"bodies/public-keys-case-variant.bin":           false,
 		"bodies/public-keys-wrong-kind.bin":             false,
+		"bodies/setup-16-tags.bin":                      false,
 		"bodies/setup-17-tags.bin":                      false,
 		"bodies/setup-bad-tag-char.bin":                 false,
 		"bodies/setup-case-variant.bin":                 false,
+		"bodies/setup-duplicate-member.bin":             false,
 		"bodies/setup-duplicate-tag.bin":                false,
+		"bodies/setup-epoch-negative-zero.bin":          false,
+		"bodies/setup-missing-member.bin":               false,
 		"bodies/setup-no-tags.bin":                      false,
+		"bodies/setup-null-tags.bin":                    false,
+		"bodies/setup-tag-64.bin":                       false,
 		"bodies/setup-tag-65.bin":                       false,
+		"bodies/setup-tag-empty-name.bin":               false,
+		"bodies/setup-tag-hyphen-digit.bin":             false,
+		"bodies/setup-tag-no-prefix.bin":                false,
+		"bodies/setup-tag-underscore.bin":               false,
+		"bodies/setup-tailnet-64.bin":                   false,
+		"bodies/setup-tailnet-65.bin":                   false,
+		"bodies/setup-tailnet-del.bin":                  false,
 		"bodies/setup-tailnet-empty.bin":                false,
+		"bodies/setup-tailnet-non-ascii.bin":            false,
 		"bodies/setup-tailnet-space.bin":                false,
 		"bodies/setup-unknown-member.bin":               false,
 		"bodies/setup-unsorted-tags.bin":                false,
@@ -1120,7 +1184,17 @@ func TestConformanceBodies(t *testing.T) {
 		data := readCorpusFile(t, entry.File)
 		frame, err := approver.Decode(data)
 		if err != nil {
-			t.Errorf("%s is not a frame: %v", entry.File, err)
+			// A body file can be refused before any body decoder runs: a
+			// duplicate member in the body makes the whole frame non-canonical.
+			// The frame's reason is the manifest's, exactly as for frames/.
+			if got := goFrameReason(t, data, err); !entry.Accept && got == entry.Reason {
+				if _, ok := required[entry.File]; ok {
+					required[entry.File] = true
+				}
+				checked++
+				continue
+			}
+			t.Errorf("%s is not a frame Go decodes: %v", entry.File, err)
 			continue
 		}
 		kind, ok := bodyKind(entry.File)
@@ -1273,7 +1347,9 @@ func goBodyReason(err error) string {
 func bodyReasonHolds(file string, data []byte, reason string) bool {
 	frame, err := approver.Decode(data)
 	if err != nil {
-		return false
+		// A body refused before its body decoder runs shows a frame defect: a
+		// duplicate member in the body makes the whole frame non-canonical.
+		return frameReasonHolds(data, reason)
 	}
 	kind, ok := bodyKind(file)
 	if !ok {
