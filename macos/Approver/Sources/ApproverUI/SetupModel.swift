@@ -29,7 +29,7 @@ public enum SetupMessage {
     public static let allRefusals: [SetupRefusal] = [
         .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .storeFailed,
         .keysFailed, .testDenied, .stateUnsaved, .epochTooOld,
-        .alreadyConfigured, .proofFailed, .inProgress,
+        .alreadyConfigured, .proofFailed, .inProgress, .cancelled,
     ]
 
     public static func text(for refusal: SetupRefusal) -> String {
@@ -41,7 +41,7 @@ public enum SetupMessage {
         case .overScoped:
             return "This OAuth client can do more than tailkeeper allows. Create a client with only Devices: Core write."
         case .tokenFailed:
-            return "tailkeeper could not reach Tailscale to check the client. Nothing was stored. Check your connection and try again."
+            return "Tailscale did not give a token for these tags. Check the client's tags."
         case .storeFailed:
             return "The credential could not be stored in this Mac's Keychain. Nothing was stored."
         case .keysFailed:
@@ -53,11 +53,13 @@ public enum SetupMessage {
         case .epochTooOld:
             return "This copy of the helper is older than the one this Mac last used. Get a current tailkeeper."
         case .alreadyConfigured:
-            return "tailkeeper is already set up on this Mac. Remove it first, then set it up again."
+            return "Changes are already set up on this Mac. Remove them in settings first."
         case .proofFailed:
             return "The new approval keys did not pass their test. The stored credential and keys were removed; try setup again."
         case .inProgress:
             return "A setup is already running on this Mac."
+        case .cancelled:
+            return "Setup was cancelled. Nothing was stored."
         }
     }
 }
@@ -82,6 +84,11 @@ public final class SetupModel {
     /// succeeded: the host loop needs the refusal's name on the wire, and the
     /// message alone cannot carry it.
     public private(set) var refusal: SetupRefusal?
+    /// Whether the run is over and the window runner can stop waiting. A
+    /// recoverable refusal keeps the window up so the person can retry;
+    /// success and every other refusal finish the run (review 2, I4 window
+    /// side).
+    public private(set) var finished = false
     public private(set) var publicKeys: [(KeyClass, [UInt8])] = []
     /// How often the pasteboard was cleared: the window clears it as soon as a
     /// paste lands in either field (ruling R4).
@@ -90,6 +97,10 @@ public final class SetupModel {
     private let session: SetupSession
     private let body: SetupBody
     private let pasteboard: any PasteboardClearing
+    /// What each field held before the current edit: a paste adds more than
+    /// one character, a keystroke adds one (review 2, M3).
+    private var lastClientID = ""
+    private var lastSecret = ""
 
     public init(
         session: SetupSession,
@@ -101,23 +112,60 @@ public final class SetupModel {
         self.pasteboard = pasteboard
     }
 
-    /// didPaste runs as soon as a paste lands in a field: the pasteboard is
-    /// cleared before anything else can copy the same value again.
-    public func didPaste(_ field: Field) {
-        pasteboard.clearContents()
-        pasteClears += 1
+    /// didPaste runs as soon as an edit lands in a field: the pasteboard is
+    /// cleared when the edit added more than one character — a paste, not a
+    /// keystroke (review 2, M3) — before anything else can copy the same
+    /// value again.
+    public func didPaste(_ field: Field, text: String) {
+        let previous = field == .clientID ? lastClientID : lastSecret
+        if text.count > previous.count + 1 {
+            pasteboard.clearContents()
+            pasteClears += 1
+        }
+        if field == .clientID {
+            lastClientID = text
+        } else {
+            lastSecret = text
+        }
+    }
+
+    /// windowClosed is the close path (review 2, I4): the person abandoned
+    /// setup, so the run ends with the cancelled refusal and the runner stops
+    /// waiting.
+    public func windowClosed() {
+        guard !finished else { return }
+        refusal = SetupRefusal.cancelled
+        finished = true
+    }
+
+    /// isRecoverable tells a refusal the person can fix from the window — a
+    /// fresh paste, the client's tags or scope, the owner's confirmation or
+    /// the test approval — from one that ends the run.
+    public static func isRecoverable(_ refusal: SetupRefusal) -> Bool {
+        switch refusal {
+        case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .testDenied, .proofFailed:
+            return true
+        case .storeFailed, .keysFailed, .stateUnsaved, .epochTooOld, .alreadyConfigured,
+             .inProgress, .cancelled:
+            return false
+        }
     }
 
     /// setUp runs the real setup session. Every refusal after the secret is
     /// stored has already undone the secret and the keys; this only reports.
+    /// A recoverable refusal — a fresh paste, the client's tags or scope, the
+    /// owner's confirmation, the test approval — keeps the window up for a
+    /// retry; success and every other refusal finish the run (review 2, I4).
     public func setUp() async {
         refusal = nil
         do {
             let keys = try await session.run(body: body, clientID: clientID, secret: secret)
             publicKeys = keys
             message = Self.successMessage
+            finished = true
         } catch {
             refusal = error
+            finished = !Self.isRecoverable(error)
             message = SetupMessage.text(for: error)
         }
     }

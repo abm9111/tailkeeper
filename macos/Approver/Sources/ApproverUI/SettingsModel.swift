@@ -2,7 +2,9 @@
 // SettingsSession and the model re-reads the state after each change, so the
 // toggles always show what the session actually stored. A weakening change
 // shows its warning before the session is called, never after: the confirm
-// hook is the dialog the window injects.
+// hook is the dialog the window injects. The model keeps no log of the
+// session's steps — the order the session acted in is the fakes' business in
+// tests, never the model's (review 2, fix round).
 
 import ApproverCore
 import Foundation
@@ -23,7 +25,7 @@ public enum SettingsMessage {
         case .stateUnsaved:
             return "tailkeeper could not save the change. Nothing was changed."
         case .removeIncomplete:
-            return "Remove did not finish. Some of the stored credential or the approval keys may remain, and tailkeeper may stay configured. Try Remove again."
+            return "Remove did not finish. Run it again."
         }
     }
 }
@@ -36,18 +38,13 @@ public final class SettingsModel {
     public static let optInToggleTitle = "Mac password counts as presence"
     public static let changesToggleTitle = "Turn off changes"
     public static let removeTitle = "Remove tailkeeper changes from this Mac"
-    /// The Remove alert names what is deleted and what is kept (ruling B8).
-    public static let removeAlert = "Remove deletes the stored write credential and both approval keys. The approval history, the security epoch and the rate limits are kept."
-    public static let eventWarning = "warning"
-    public static let eventSession = "session"
-    public static let eventCancelled = "cancelled"
+    /// The Remove alert names what is deleted, what is kept, and what is
+    /// reset, before the session is called (ruling B8; review 1, M-5 text).
+    public static let removeAlert = "Remove deletes the stored write credential and both approval keys. The kill switch, the approval ledger, the security epoch and the rate limits are kept, and the password-counts-as-presence setting is reset."
 
     public private(set) var passwordAsPresence = false
     public private(set) var changesEnabled = false
     public private(set) var message = ""
-    /// The order the model acted in: the warning it showed, then the session
-    /// call it made. A declined warning never reaches the session.
-    public private(set) var events: [String] = []
 
     private let session: SettingsSession
     private let confirm: @MainActor (String) -> Bool
@@ -74,14 +71,11 @@ public final class SettingsModel {
 
     public func setPasswordAsPresence(_ on: Bool) async {
         if on {
-            events.append(Self.eventWarning)
             guard confirm(Settings.passwordAsPresenceWarning) else {
-                events.append(Self.eventCancelled)
                 await refresh()
                 return
             }
         }
-        events.append(Self.eventSession)
         do {
             try await session.setPasswordAsPresence(on)
             message = on ? Settings.passwordAsPresenceWarning : Self.optInOffMessage

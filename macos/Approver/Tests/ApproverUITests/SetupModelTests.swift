@@ -1,63 +1,193 @@
 // The setup window's model (ruling B7 and R4). Every SetupRefusal has one
-// plain message, and a paste landing in either field clears the pasteboard at
-// once through the injected pasteboard protocol.
+// plain message, a refusal and its finished state are one row per refusal in
+// the table test, a paste that lands is told apart from a keystroke by the
+// text it added, and closing the window finishes with the cancelled refusal.
 
 import ApproverCore
+import CryptoKit
 import Foundation
 import XCTest
 
 @testable import ApproverUI
 
+private let setupUIPlanID = "0123456789ab"
+private let setupUITailnetID = "T1234CNTRL"
+private let setupUIClientID = "k1234567890abcdef"
+private let setupUIPasteSecret = "not-a-real-client-secret"
+
+/// The key the success path proves with: createKeys returns its public point
+/// and the signer signs with it, so the session's CryptoKit check passes.
+private let setupUIProofKey = P256.Signing.PrivateKey()
+
+private enum SetupUIFailure: Error {
+    case refused
+}
+
+/// Where the fake session refuses. Every SetupRefusal the session can throw
+/// is reached through one of these switches.
+private enum SetupUIFault {
+    case none
+    case ownerRefuses
+    case probeFails
+    case grantFails
+    case probeOverScoped
+    case storeFails
+    case keysFail
+    case testDenied
+    case badSignature
+    case saveFails
+}
+
 private struct SetupUIOwner: OwnerAuthenticator {
-    func authenticateOwner(reason: String) async throws {}
+    let fault: SetupUIFault
+
+    func authenticateOwner(reason: String) async throws {
+        if case .ownerRefuses = fault {
+            throw SetupUIFailure.refused
+        }
+    }
 }
 
 private struct SetupUIAuthenticator: Authenticator {
     var touchIDAvailable: Bool { false }
 
     func approve(reason: String, requirement: Requirement) async throws -> KeyClass {
-        .passcode
+        if case .testDenied = setupFault {
+            throw SetupUIFailure.refused
+        }
+        return .passcode
     }
+
+    let setupFault: SetupUIFault
 }
 
 private struct SetupUISigner: Signer {
+    let fault: SetupUIFault
+
     func sign(_ message: [UInt8], keyClass: KeyClass) async throws -> [UInt8] {
-        [0x30, 0x01]
+        if case .badSignature = fault {
+            return [0x30, 0x01]
+        }
+        let signature = try setupUIProofKey.signature(for: Data(message))
+        return Array(signature.derRepresentation)
     }
 }
 
 private struct SetupUIKeyMaker: KeyMaker {
+    let fault: SetupUIFault
+
     func createKeys(biometric: Bool) throws -> [(KeyClass, [UInt8])] {
-        [(KeyClass.passcode, [UInt8](repeating: 0x04, count: 65))]
+        if case .keysFail = fault {
+            throw SetupUIFailure.refused
+        }
+        return [(KeyClass.passcode, Array(setupUIProofKey.publicKey.x963Representation))]
     }
 
     func deleteKeys() {}
 }
 
 private actor SetupUIWriter: SecretWriter {
-    func store(tailnetID: String, clientID: String, secret: String) async throws {}
-    func remove(tailnetID: String) async throws {}
+    let fault: SetupUIFault
+    private(set) var removed: [String] = []
+
+    init(fault: SetupUIFault) {
+        self.fault = fault
+    }
+
+    func store(tailnetID: String, clientID: String, secret: String) async throws {
+        if case .storeFails = fault {
+            throw SetupUIFailure.refused
+        }
+    }
+
+    func remove(tailnetID: String) async throws {
+        removed.append(tailnetID)
+    }
 }
 
 private actor SetupUIState: StateStore {
-    private var stored: HelperState
+    let fault: SetupUIFault
+    var configured: Bool
 
-    init() {
-        stored = HelperState()
+    init(fault: SetupUIFault, configured: Bool) {
+        self.fault = fault
+        self.configured = configured
     }
 
     func load() async throws -> HelperState {
-        stored
+        var helper = HelperState()
+        helper.configured = configured
+        return helper
     }
 
     func save(_ state: HelperState) async throws {
-        stored = state
+        if case .saveFails = fault {
+            throw SetupUIFailure.refused
+        }
+        configured = state.configured
     }
 }
 
-private struct SetupUITransport: Transport {
+private actor SetupUIGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func hold() async {
+        if released {
+            return
+        }
+        await withCheckedContinuation { hold in
+            continuation = hold
+        }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+/// The token endpoint fake: the first request is the scope probe, the second
+/// the narrowed grant. The gate holds the probe while a test starts a second
+/// run, so the second run meets the in-progress refusal.
+private actor SetupUIHTTP: Transport {
+    private let fault: SetupUIFault
+    private let gate: SetupUIGate?
+    private var calls = 0
+
+    init(fault: SetupUIFault, gate: SetupUIGate? = nil) {
+        self.fault = fault
+        self.gate = gate
+    }
+
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        throw TailscaleError.badBody
+        calls += 1
+        if calls == 1 {
+            await gate?.hold()
+            if case .probeFails = fault {
+                throw SetupUIFailure.refused
+            }
+            if case .probeOverScoped = fault {
+                return Self.tokenResponse(scope: "all")
+            }
+            return Self.tokenResponse(scope: TailscaleClient.writeScope)
+        }
+        if case .grantFails = fault {
+            throw SetupUIFailure.refused
+        }
+        return Self.tokenResponse(scope: TailscaleClient.writeScope)
+    }
+
+    /// Whether the first token request arrived: a test that needs the first
+    /// run inside the session waits for this before it starts a second run.
+    func sawProbe() -> Bool {
+        calls >= 1
+    }
+
+    private static func tokenResponse(scope: String) -> HTTPResponse {
+        let text = "{\"access_token\":\"fake-session-token\",\"scope\":\"" + scope + "\"}"
+        return HTTPResponse(status: 200, headers: [:], body: Array(text.utf8))
     }
 }
 
@@ -71,19 +201,34 @@ private final class RecordingPasteboard: PasteboardClearing {
 }
 
 @MainActor
-private func makeSetupModel(pasteboard: RecordingPasteboard) -> SetupModel {
+private func makeSetupModel(
+    fault: SetupUIFault = .none,
+    body: SetupBody,
+    pasteboard: RecordingPasteboard,
+    configured: Bool = false,
+    gate: SetupUIGate? = nil
+) -> SetupModel {
     let session = SetupSession(
-        owner: SetupUIOwner(),
-        auth: SetupUIAuthenticator(),
-        signer: SetupUISigner(),
-        keys: SetupUIKeyMaker(),
-        secrets: SetupUIWriter(),
-        state: SetupUIState(),
-        tailscale: TailscaleClient(transport: SetupUITransport())
+        owner: SetupUIOwner(fault: fault),
+        auth: SetupUIAuthenticator(setupFault: fault),
+        signer: SetupUISigner(fault: fault),
+        keys: SetupUIKeyMaker(fault: fault),
+        secrets: SetupUIWriter(fault: fault),
+        state: SetupUIState(fault: fault, configured: configured),
+        tailscale: TailscaleClient(transport: SetupUIHTTP(fault: fault, gate: gate))
     )
     return SetupModel(
         session: session,
-        body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: "T1234CNTRL"),
+        body: body,
+        pasteboard: pasteboard
+    )
+}
+
+@MainActor
+private func makeDefaultModel(pasteboard: RecordingPasteboard) -> SetupModel {
+    makeSetupModel(
+        fault: .none,
+        body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
         pasteboard: pasteboard
     )
 }
@@ -99,14 +244,159 @@ final class SetupModelTests: XCTestCase {
         XCTAssertEqual(seen.count, SetupMessage.allRefusals.count, "two setup refusals share one message")
     }
 
+    /// One row per refusal: the model records the refusal and the finished
+    /// state the window runner waits on. A recoverable refusal keeps the
+    /// window up (finished stays false) so the person can fix the paste, the
+    /// tags or the client and try again; every other refusal, and the window
+    /// close, finishes the run (review 2, I4 window side).
+    @MainActor
+    func testSetupRefusalTableSetsRefusalAndFinishedState() async {
+        let pasteboard = RecordingPasteboard()
+        let rows: [(fault: SetupUIFault, refusal: SetupRefusal, finished: Bool, configured: Bool)] = [
+            (fault: .none, refusal: .badPaste, finished: false, configured: false),
+            (fault: .ownerRefuses, refusal: .notAuthenticated, finished: false, configured: false),
+            (fault: .probeFails, refusal: .tokenFailed, finished: false, configured: false),
+            (fault: .probeOverScoped, refusal: .overScoped, finished: false, configured: false),
+            (fault: .storeFails, refusal: .storeFailed, finished: true, configured: false),
+            (fault: .keysFail, refusal: .keysFailed, finished: true, configured: false),
+            (fault: .testDenied, refusal: .testDenied, finished: false, configured: false),
+            (fault: .badSignature, refusal: .proofFailed, finished: false, configured: false),
+            (fault: .saveFails, refusal: .stateUnsaved, finished: true, configured: false),
+            (fault: .none, refusal: .epochTooOld, finished: true, configured: false),
+            (fault: .none, refusal: .alreadyConfigured, finished: true, configured: true),
+        ]
+        for row in rows {
+            let body = row.refusal == .epochTooOld
+                ? SetupBody(epoch: securityEpoch - 1, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID)
+                : SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID)
+            let model = makeSetupModel(
+                fault: row.fault,
+                body: body,
+                pasteboard: pasteboard,
+                configured: row.configured
+            )
+            model.clientID = row.refusal == .badPaste ? "" : setupUIClientID
+            model.secret = row.refusal == .badPaste ? "" : setupUIPasteSecret
+
+            await model.setUp()
+
+            XCTAssertEqual(model.refusal, row.refusal, "\(row.refusal): the model did not record the refusal")
+            XCTAssertEqual(
+                model.finished,
+                row.finished,
+                "\(row.refusal): the finished state is wrong for this refusal"
+            )
+        }
+    }
+
+    /// A second setUp while the first is still inside the session meets the
+    /// in-progress refusal, and it finishes the second run (review 2, M2).
+    /// The first run is parked in the transport's gate before the second one
+    /// starts, so the in-progress flag is already set.
+    @MainActor
+    func testConcurrentSetUpRefusesInProgressAndFinishes() async {
+        let pasteboard = RecordingPasteboard()
+        let gate = SetupUIGate()
+        let http = SetupUIHTTP(fault: .none, gate: gate)
+        let session = SetupSession(
+            owner: SetupUIOwner(fault: .none),
+            auth: SetupUIAuthenticator(setupFault: .none),
+            signer: SetupUISigner(fault: .none),
+            keys: SetupUIKeyMaker(fault: .none),
+            secrets: SetupUIWriter(fault: .none),
+            state: SetupUIState(fault: .none, configured: false),
+            tailscale: TailscaleClient(transport: http)
+        )
+        let model = SetupModel(
+            session: session,
+            body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
+            pasteboard: pasteboard
+        )
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+
+        let first = Task { await model.setUp() }
+        while !(await http.sawProbe()) {
+            await Task.yield()
+        }
+        await model.setUp()
+
+        XCTAssertEqual(model.refusal, .inProgress, "the second run refuses while the first is inside the session")
+        XCTAssertTrue(model.finished, "the in-progress refusal finishes the second run")
+
+        await gate.release()
+        await first.value
+        XCTAssertFalse(model.publicKeys.isEmpty, "the first run still succeeds and returns its keys")
+        XCTAssertEqual(model.message, SetupModel.successMessage, "the first run reports success")
+        XCTAssertTrue(model.finished)
+    }
+
+    @MainActor
+    func testSuccessfulSetUpFinishesWithKeysAndNoRefusal() async {
+        let pasteboard = RecordingPasteboard()
+        let model = makeDefaultModel(pasteboard: pasteboard)
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+
+        await model.setUp()
+
+        XCTAssertNil(model.refusal)
+        XCTAssertTrue(model.finished, "a successful setup finishes the run")
+        XCTAssertFalse(model.publicKeys.isEmpty, "the public keys travel back to the host loop")
+        XCTAssertEqual(model.message, SetupModel.successMessage)
+    }
+
+    /// Review 2, I4: closing the window finishes the run with the cancelled
+    /// refusal, so the runner stops waiting.
+    @MainActor
+    func testWindowCloseFinishesWithCancelledRefusal() {
+        let pasteboard = RecordingPasteboard()
+        let model = makeDefaultModel(pasteboard: pasteboard)
+
+        model.windowClosed()
+
+        XCTAssertEqual(model.refusal, .cancelled)
+        XCTAssertTrue(model.finished)
+    }
+
     @MainActor
     func testPasteClearsPasteboard() async throws {
         let pasteboard = RecordingPasteboard()
-        let model = makeSetupModel(pasteboard: pasteboard)
+        let model = makeDefaultModel(pasteboard: pasteboard)
 
-        model.didPaste(.clientID)
-        model.didPaste(.secret)
+        // Edited in the fix round: didPaste now takes the field's text, so the
+        // model can tell a paste (more than one character added) from a
+        // keystroke (review 2, M3).
+        model.didPaste(.clientID, text: setupUIClientID)
+        model.didPaste(.secret, text: setupUIPasteSecret)
 
         XCTAssertEqual(pasteboard.clears, 2, "a paste landing in either field clears the pasteboard at once")
+    }
+
+    /// Review 2, M3: a single keystroke must not clear the pasteboard.
+    @MainActor
+    func testKeystrokeDoesNotClearPasteboard() {
+        let pasteboard = RecordingPasteboard()
+        let model = makeDefaultModel(pasteboard: pasteboard)
+
+        model.didPaste(.clientID, text: "k")
+        model.didPaste(.clientID, text: "k1")
+        model.didPaste(.secret, text: "s")
+
+        XCTAssertEqual(pasteboard.clears, 0, "typing one character at a time never clears the pasteboard")
+    }
+
+    func testTokenFailedTextTellsThePersonToCheckTheTags() {
+        XCTAssertEqual(
+            SetupMessage.text(for: .tokenFailed),
+            "Tailscale did not give a token for these tags. Check the client's tags."
+        )
+    }
+
+    func testAlreadyConfiguredTextPointsAtSettings() {
+        XCTAssertEqual(
+            SetupMessage.text(for: .alreadyConfigured),
+            "Changes are already set up on this Mac. Remove them in settings first."
+        )
     }
 }

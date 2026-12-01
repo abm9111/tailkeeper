@@ -98,7 +98,7 @@ enum Wiring {
         }
         let session = ApprovalSession(
             auth: auth,
-            reviewer: ReviewWindowController(),
+            reviewer: ReviewWindowController(touchIDAvailable: auth.touchIDAvailable),
             signer: signer,
             secrets: KeychainSecretStore(teamID: teamID),
             state: state,
@@ -179,8 +179,10 @@ enum Wiring {
 }
 
 /// The setup window's runner (ruling B5): the window collects the paste and
-/// drives the real SetupSession; the runner waits for it to finish and hands
-/// the loop the public keys or the refusal the session threw.
+/// drives the real SetupSession; the runner waits on the model's finished
+/// state — a recoverable refusal keeps the window up for a retry, so the
+/// message alone cannot say when the run is over (review 2, I4 window side)
+/// — and hands the loop the public keys or the refusal the run ended with.
 @MainActor
 final class WindowSetupRunner: SetupRunner {
     /// How often the runner looks whether the window finished.
@@ -199,20 +201,18 @@ final class WindowSetupRunner: SetupRunner {
         self.controller = controller
         controller.showWindow(nil)
         NSApplication.shared.activate()
-        while model.message.isEmpty {
+        while !model.finished {
             if Task.isCancelled {
-                // The run was cancelled before the window finished; no wire
-                // refusal names a cancellation, so the closest one travels.
-                throw SetupRefusal.tokenFailed
+                // The run was cancelled before the window finished: the
+                // cancelled refusal travels, and the host loop writes the one
+                // refused result.
+                throw SetupRefusal.cancelled
             }
             try? await Task.sleep(nanoseconds: Self.pollNanoseconds)
         }
-        if !model.publicKeys.isEmpty {
-            return model.publicKeys
+        if let refusal = model.refusal {
+            throw refusal
         }
-        guard let refusal = model.refusal else {
-            throw SetupRefusal.tokenFailed
-        }
-        throw refusal
+        return model.publicKeys
     }
 }

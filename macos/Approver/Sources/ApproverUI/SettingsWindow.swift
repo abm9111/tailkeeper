@@ -9,25 +9,50 @@ import AppKit
 import ApproverCore
 import Foundation
 
+/// What asks the person before Remove runs: the alert ruling B8 requires.
+/// Tests inject a recorder (review 2, fix round).
+@MainActor
+public protocol RemoveConfirming: Sendable {
+    func confirmRemove() -> Bool
+}
+
+/// The live Remove alert: it names what is deleted and what is kept before
+/// the session is called.
+public struct RemoveAlert: RemoveConfirming {
+    public init() {}
+
+    public func confirmRemove() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = SettingsModel.removeTitle
+        alert.informativeText = SettingsModel.removeAlert
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.alertStyle = .warning
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
 @MainActor
 public final class SettingsWindowController: NSWindowController {
     public let model: SettingsModel
 
-    private let optInCheckbox = NSButton(
+    let optInCheckbox = NSButton(
         checkboxWithTitle: SettingsModel.optInToggleTitle,
         target: nil,
         action: nil
     )
-    private let changesCheckbox = NSButton(
+    let changesCheckbox = NSButton(
         checkboxWithTitle: SettingsModel.changesToggleTitle,
         target: nil,
         action: nil
     )
-    private let removeButton = NSButton(title: SettingsModel.removeTitle, target: nil, action: nil)
+    let removeButton = NSButton(title: SettingsModel.removeTitle, target: nil, action: nil)
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let removeConfirm: any RemoveConfirming
 
-    public init(model: SettingsModel) {
+    public init(model: SettingsModel, removeConfirm: any RemoveConfirming = RemoveAlert()) {
         self.model = model
+        self.removeConfirm = removeConfirm
         super.init(window: nil)
         removeButton.bezelStyle = .rounded
         removeButton.target = self
@@ -86,35 +111,29 @@ public final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func changesChanged(_ sender: NSButton) {
+        // The box reads "Turn off changes" (review 2, C2): ticked means the
+        // kill switch is on and the changes are off. Ticking turns the
+        // changes off — a strengthening change, no prompt; unticking turns
+        // them back on, which asks the owner through the session.
         Task {
-            await model.setChangesEnabled(sender.state == .on)
+            await model.setChangesEnabled(sender.state == .off)
             refreshControls()
         }
     }
 
     @objc private func removeClicked(_ sender: NSButton) {
-        guard confirmRemove() else { return }
+        guard removeConfirm.confirmRemove() else { return }
         Task {
             await model.remove()
             refreshControls()
         }
     }
 
-    /// confirmRemove is the alert ruling B8 requires: it names what is deleted
-    /// and what is kept before the session is called.
-    private func confirmRemove() -> Bool {
-        let alert = NSAlert()
-        alert.messageText = SettingsModel.removeTitle
-        alert.informativeText = SettingsModel.removeAlert
-        alert.addButton(withTitle: "Remove")
-        alert.addButton(withTitle: "Cancel")
-        alert.alertStyle = .warning
-        return alert.runModal() == .alertFirstButtonReturn
-    }
-
     private func refreshControls() {
         optInCheckbox.state = model.passwordAsPresence ? .on : .off
-        changesCheckbox.state = model.changesEnabled ? .on : .off
+        // The box is "Turn off changes": ticked exactly when the kill switch
+        // is on, that is, when the changes are NOT enabled (review 2, C2).
+        changesCheckbox.state = model.changesEnabled ? .off : .on
         statusLabel.stringValue = model.message
     }
 }

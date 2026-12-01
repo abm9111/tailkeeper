@@ -40,6 +40,9 @@ public enum SetupRefusal: Error, Equatable {
     case epochTooOld
     case alreadyConfigured
     case inProgress
+    /// The person closed the setup window (review 3, I8): the window, not the
+    /// session, throws it, and it ends the run without storing anything.
+    case cancelled
 }
 
 /// One setup run: validate the paste, check the epoch, refuse a helper that is

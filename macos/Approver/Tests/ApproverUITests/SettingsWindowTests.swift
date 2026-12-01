@@ -1,0 +1,264 @@
+// The settings window through its real controller (review 2, C2 and the fix
+// round): the "Turn off changes" box is ticked exactly when the kill switch
+// is on, ticking turns the changes off without a prompt, unticking asks the
+// owner through the session, a declined opt-in warning leaves the box off,
+// and Remove shows its alert first and a cancel changes nothing. Each test
+// skips with a reason when no window server session is available.
+
+import AppKit
+import ApproverCore
+import Foundation
+import XCTest
+
+@testable import ApproverUI
+
+private final class SettingsWindowTrail: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    private var ownerReasons: [String] = []
+    private var removeCalls = 0
+    private var savedStates: [HelperState] = []
+
+    func note(_ line: String) {
+        lock.withLock { lines.append(line) }
+    }
+
+    func ownerAsked(_ reason: String) {
+        lock.withLock {
+            ownerReasons.append(reason)
+            lines.append("owner")
+        }
+    }
+
+    func removerCalled() {
+        lock.withLock { removeCalls += 1 }
+    }
+
+    func saved(_ state: HelperState) {
+        lock.withLock {
+            savedStates.append(state)
+            lines.append("save")
+        }
+    }
+
+    func trail() -> [String] { lock.withLock { lines } }
+    func reasons() -> [String] { lock.withLock { ownerReasons } }
+    func removes() -> Int { lock.withLock { removeCalls } }
+    func lastSaved() -> HelperState? { lock.withLock { savedStates.last } }
+}
+
+private enum SettingsWindowRefusal: Error {
+    case refused
+}
+
+private struct SettingsWindowOwner: OwnerAuthenticator {
+    let trail: SettingsWindowTrail
+
+    func authenticateOwner(reason: String) async throws {
+        trail.ownerAsked(reason)
+    }
+}
+
+private actor SettingsWindowState: StateStore {
+    let trail: SettingsWindowTrail
+    private var stored: HelperState
+
+    init(trail: SettingsWindowTrail, state: HelperState) {
+        self.trail = trail
+        stored = state
+    }
+
+    func load() async throws -> HelperState {
+        stored
+    }
+
+    func save(_ state: HelperState) async throws {
+        trail.saved(state)
+        stored = state
+    }
+}
+
+private struct SettingsWindowRemover: Remover {
+    let trail: SettingsWindowTrail
+
+    func removeAll() async throws {
+        trail.removerCalled()
+    }
+}
+
+/// The confirm hook the model calls before the opt-in turns on: the test
+/// decides the answer and the trail records that the warning was asked.
+@MainActor
+private final class SettingsWindowConfirm: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answer: Bool
+    private let trail: SettingsWindowTrail
+
+    init(answer: Bool, trail: SettingsWindowTrail) {
+        self.answer = answer
+        self.trail = trail
+    }
+
+    func confirm(_ warning: String) -> Bool {
+        trail.note("confirm")
+        return lock.withLock { answer }
+    }
+}
+
+/// The Remove alert fake: it records that the alert was asked and answers.
+@MainActor
+private final class SettingsWindowRemoveAlert: RemoveConfirming {
+    private let answer: Bool
+    private let trail: SettingsWindowTrail
+
+    init(answer: Bool, trail: SettingsWindowTrail) {
+        self.answer = answer
+        self.trail = trail
+    }
+
+    func confirmRemove() -> Bool {
+        trail.note("remove-alert")
+        return answer
+    }
+}
+
+@MainActor
+private func makeSettingsController(
+    trail: SettingsWindowTrail,
+    state: HelperState,
+    confirm: SettingsWindowConfirm,
+    removeAlert: SettingsWindowRemoveAlert
+) -> SettingsWindowController {
+    let session = SettingsSession(
+        owner: SettingsWindowOwner(trail: trail),
+        state: SettingsWindowState(trail: trail, state: state),
+        remover: SettingsWindowRemover(trail: trail)
+    )
+    let model = SettingsModel(session: session, confirm: { warning in confirm.confirm(warning) })
+    return SettingsWindowController(model: model, removeConfirm: removeAlert)
+}
+
+@MainActor
+private func settle(_ condition: () async -> Bool) async {
+    for _ in 0..<2_000 {
+        if await condition() {
+            return
+        }
+        await Task.yield()
+    }
+    XCTFail("the click never settled")
+}
+
+final class SettingsWindowTests: XCTestCase {
+    private static func requireWindowSession() throws {
+        guard !NSScreen.screens.isEmpty else {
+            throw XCTSkip("no window server session is available, so no window can be created")
+        }
+    }
+
+    /// Review 2, C2: a fresh helper with changes on shows the box unticked,
+    /// and ticking it turns the changes off with no owner prompt.
+    @MainActor
+    func testTickingChangesBoxTurnsChangesOffWithoutAskingTheOwner() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        let controller = makeSettingsController(
+            trail: trail,
+            state: HelperState(),
+            confirm: SettingsWindowConfirm(answer: true, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail)
+        )
+        await controller.show()
+
+        XCTAssertEqual(controller.changesCheckbox.state, .off, "changes on means the box is unticked")
+
+        controller.changesCheckbox.performClick(nil)
+        // The click alone flips the box; settling waits for the whole round
+        // trip through the session and the refresh back into the box.
+        await settle { trail.lastSaved()?.killSwitch == true && controller.changesCheckbox.state == .on }
+
+        XCTAssertTrue(trail.lastSaved()?.killSwitch == true, "the kill switch was stored")
+        XCTAssertEqual(
+            controller.changesCheckbox.state,
+            .on,
+            "after the kill switch the box is ticked, matching the state it shows"
+        )
+        XCTAssertEqual(trail.removes(), 0)
+        XCTAssertTrue(trail.reasons().isEmpty, "turning the changes off never asks the owner")
+    }
+
+    /// Review 2, C2: unticking the box turns the changes back on, which is
+    /// the weakening change, so the session asks the owner first.
+    @MainActor
+    func testUntickingChangesBoxAsksTheOwnerAndTurnsChangesOn() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        var state = HelperState()
+        state.killSwitch = true
+        let controller = makeSettingsController(
+            trail: trail,
+            state: state,
+            confirm: SettingsWindowConfirm(answer: true, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail)
+        )
+        await controller.show()
+
+        XCTAssertEqual(controller.changesCheckbox.state, .on, "the kill switch on means the box is ticked")
+
+        controller.changesCheckbox.performClick(nil)
+        await settle { trail.lastSaved()?.killSwitch == false && controller.changesCheckbox.state == .off }
+
+        XCTAssertEqual(trail.reasons(), [Settings.enableChangesReason], "unticking asks the owner")
+        XCTAssertTrue(trail.lastSaved()?.killSwitch == false, "the changes are back on")
+        XCTAssertEqual(controller.changesCheckbox.state, .off, "the box shows the changes-on state unticked")
+    }
+
+    /// Declining the opt-in warning leaves the box off and never reaches the
+    /// session.
+    @MainActor
+    func testDeclinedOptInWarningLeavesOptInOff() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        let controller = makeSettingsController(
+            trail: trail,
+            state: HelperState(),
+            confirm: SettingsWindowConfirm(answer: false, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail)
+        )
+        await controller.show()
+
+        XCTAssertEqual(controller.optInCheckbox.state, .off)
+
+        controller.optInCheckbox.performClick(nil)
+        await settle { trail.trail() == ["confirm"] && controller.optInCheckbox.state == .off }
+
+        XCTAssertEqual(trail.trail(), ["confirm"], "a declined warning never reaches the session")
+        XCTAssertEqual(controller.optInCheckbox.state, .off, "declining leaves the opt-in box off")
+        XCTAssertTrue(trail.reasons().isEmpty)
+    }
+
+    /// Remove shows its alert before the session runs, and a cancel changes
+    /// nothing.
+    @MainActor
+    func testRemoveCancelShowsTheAlertAndChangesNothing() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        var state = HelperState()
+        state.passwordAsPresence = true
+        let controller = makeSettingsController(
+            trail: trail,
+            state: state,
+            confirm: SettingsWindowConfirm(answer: true, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: false, trail: trail)
+        )
+        await controller.show()
+
+        controller.removeButton.performClick(nil)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertTrue(trail.trail().contains("remove-alert"), "the alert is shown first")
+        XCTAssertEqual(trail.removes(), 0, "a cancelled alert removes nothing")
+        XCTAssertEqual(trail.reasons(), [], "a cancelled alert never asks the owner")
+        XCTAssertEqual(controller.model.message, "", "a cancelled alert leaves no failure message")
+    }
+}

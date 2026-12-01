@@ -66,24 +66,42 @@ private func windowSheet() -> ReviewSheet {
 }
 
 /// The scheduler the tests fire by hand: the 1.5 s delay never elapses on its
-/// own during a test.
+/// own during a test. It records the seconds of every schedule and keeps the
+/// fires of cancelled timers as stale fires, so a test can fire an old timer
+/// after the controller restarted the delay (review 2, I6).
 @MainActor
 private final class WindowFakeScheduler: ApproveScheduler {
     private(set) var scheduledCount = 0
+    private(set) var scheduledSeconds: [Double] = []
+    private(set) var cancelAllCount = 0
     private var fires: [@MainActor @Sendable () -> Void] = []
+    private var staleFires: [@MainActor @Sendable () -> Void] = []
 
     func schedule(seconds: Double, fire: @escaping @MainActor @Sendable () -> Void) {
         scheduledCount += 1
+        scheduledSeconds.append(seconds)
         fires.append(fire)
     }
 
     func cancelAll() {
+        cancelAllCount += 1
+        staleFires.append(contentsOf: fires)
         fires.removeAll()
     }
 
     func fireAll() async {
         let pending = fires
         fires.removeAll()
+        for fire in pending {
+            fire()
+        }
+    }
+
+    /// fireStale fires the timers a cancelAll cancelled: what an older
+    /// generation's timer would do if the controller failed to cancel it.
+    func fireStale() async {
+        let pending = staleFires
+        staleFires.removeAll()
         for fire in pending {
             fire()
         }
@@ -156,14 +174,27 @@ final class WindowTests: XCTestCase {
             1,
             "the delay is scheduled once the window shows and takes key"
         )
+        XCTAssertEqual(
+            scheduler.scheduledSeconds,
+            [1.5],
+            "the delay asks the scheduler for exactly the 1.5 s the spec fixes"
+        )
+        XCTAssertEqual(
+            scheduler.cancelAllCount,
+            1,
+            "scheduling cancels any earlier timer first (review 2, I6)"
+        )
 
         // Losing key cancels the delay and disables Approve; regaining key
         // restarts it. The delegate events are driven directly, because the
-        // test host's app is never active.
+        // test host's app is never active. (Edited in the fix round: the fire
+        // closure now also re-checks the window's key state, which the test
+        // drives through the same delegate events.)
         controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
         XCTAssertFalse(approve.isEnabled, "Approve is disabled again while the window is not key")
         controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
         XCTAssertEqual(scheduler.scheduledCount, 2, "regaining key restarts the delay")
+        XCTAssertEqual(scheduler.scheduledSeconds, [1.5, 1.5], "every restart asks for the same 1.5 s")
         XCTAssertFalse(approve.isEnabled, "Approve is still disabled before the delay ends")
 
         await scheduler.fireAll()
@@ -172,6 +203,88 @@ final class WindowTests: XCTestCase {
         window.performClose(nil)
         let answer = await review.value
         XCTAssertEqual(answer, .deny)
+    }
+
+    /// Review 2, I6: an old timer that fires after the delay restarted must
+    /// leave Approve disabled. Losing key and regaining key restart the delay,
+    /// so the cancelled timer belongs to a generation the controller threw
+    /// away.
+    @MainActor
+    func testOldTimerFiringAfterARestartLeavesApproveDisabled() async throws {
+        try Self.requireWindowSession()
+        let scheduler = WindowFakeScheduler()
+        let controller = ReviewWindowController(scheduler: scheduler)
+        let review = Task { await controller.review(windowSheet()) }
+        let window = try await waitUntilWindow(controller)
+        let approve = try XCTUnwrap(controller.approveButton)
+
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+
+        await scheduler.fireStale()
+        XCTAssertFalse(
+            approve.isEnabled,
+            "the cancelled timer of the earlier schedule must not enable Approve"
+        )
+        await scheduler.fireAll()
+        XCTAssertTrue(approve.isEnabled, "the restarted timer still enables Approve")
+
+        window.performClose(nil)
+        let answer = await review.value
+        XCTAssertEqual(answer, .deny)
+    }
+
+    /// Review 2, I6: losing key after the delay passed disables Approve again,
+    /// and even a fired timer from before the loss must not re-enable it.
+    @MainActor
+    func testLosingKeyDisablesAnEnabledApprove() async throws {
+        try Self.requireWindowSession()
+        let scheduler = WindowFakeScheduler()
+        let controller = ReviewWindowController(scheduler: scheduler)
+        let review = Task { await controller.review(windowSheet()) }
+        let window = try await waitUntilWindow(controller)
+        let approve = try XCTUnwrap(controller.approveButton)
+
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+        await scheduler.fireAll()
+        XCTAssertTrue(approve.isEnabled, "Approve is enabled while the popup is key")
+
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
+        XCTAssertFalse(approve.isEnabled, "losing key disables Approve after it was enabled")
+        await scheduler.fireStale()
+        XCTAssertFalse(
+            approve.isEnabled,
+            "a timer fired after the loss cannot bring Approve back while the popup is not key"
+        )
+
+        window.performClose(nil)
+        let answer = await review.value
+        XCTAssertEqual(answer, .deny)
+    }
+
+    /// Review 1, M-9 (window side): a task cancelled before the popup is built
+    /// answers .cancelled and never builds or shows a window.
+    @MainActor
+    func testCancelledTaskBuildsNoWindow() async throws {
+        try Self.requireWindowSession()
+        let controller = ReviewWindowController(scheduler: WindowFakeScheduler())
+        let review = Task { await controller.review(windowSheet()) }
+        review.cancel()
+
+        let answer = await review.value
+        XCTAssertEqual(answer, .cancelled)
+        XCTAssertNil(controller.window, "a cancelled task never builds the review window")
+    }
+
+    /// Review 1, M-2: the alarm rows render in the system red colour, so the
+    /// unmodelled alarm and the opt-in warning cannot read as ordinary text.
+    @MainActor
+    func testAlarmRowsRenderInSystemRed() {
+        let alarm = ReviewWindowController.rowLabel(ReviewRow(text: "tailkeeper cannot summarise this change", isAlarm: true))
+        XCTAssertEqual(alarm.textColor, NSColor.systemRed, "an alarm row shows in red")
+
+        let plain = ReviewWindowController.rowLabel(ReviewRow(text: "Tags now: tag:ci"))
+        XCTAssertNotEqual(plain.textColor, NSColor.systemRed, "an ordinary row keeps the label colour")
     }
 
     @MainActor

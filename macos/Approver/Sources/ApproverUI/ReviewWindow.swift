@@ -60,23 +60,45 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
     public private(set) weak var denyButton: NSButton?
 
     private let scheduler: any ApproveScheduler
+    /// Whether this Mac has usable Touch ID; the model renders the sheet line
+    /// from it (review 1, M-2).
+    private let touchIDAvailable: Bool
     private var completedAnswer: ReviewAnswer?
     private var continuation: CheckedContinuation<ReviewAnswer, Never>?
     private var isClosing = false
+    /// Whether the popup is the key window right now. The delegate's
+    /// didBecomeKey and didResignKey maintain it; the fire closure reads it
+    /// instead of `window?.isKeyWindow` because the two carry the same fact
+    /// (a lost key delivers didResignKey) and the tracked flag works in a
+    /// test host whose app can never become active (review 2, I6).
+    private var windowIsKey = false
+    /// The generation of the current approve delay: every schedule takes the
+    /// next number, and a fire from an older generation does nothing (review
+    /// 2, I6).
+    private var scheduleGeneration = 0
 
-    public init(scheduler: any ApproveScheduler = RunLoopApproveScheduler()) {
+    public init(
+        scheduler: any ApproveScheduler = RunLoopApproveScheduler(),
+        touchIDAvailable: Bool = false
+    ) {
         self.scheduler = scheduler
+        self.touchIDAvailable = touchIDAvailable
         super.init(window: nil)
     }
 
     public required init?(coder: NSCoder) {
         self.scheduler = RunLoopApproveScheduler()
+        self.touchIDAvailable = false
         super.init(coder: coder)
     }
 
     /// review shows the popup and waits for the answer. Cancellation closes
-    /// the window and answers .cancelled (ruling B2).
+    /// the window and answers .cancelled (ruling B2); a task already
+    /// cancelled never builds the window (review 1, M-9).
     public func review(_ sheet: ReviewSheet) async -> ReviewAnswer {
+        guard !Task.isCancelled else {
+            return .cancelled
+        }
         setUpWindow(sheet)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -108,10 +130,12 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
+        windowIsKey = true
         scheduleApproveDelay()
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        windowIsKey = false
         scheduler.cancelAll()
         approveButton?.isEnabled = false
     }
@@ -140,11 +164,22 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
+    /// scheduleApproveDelay restarts the 1.5 s delay: every call cancels the
+    /// timers of the schedules before it, disables Approve, and schedules a
+    /// fire that belongs to this generation only (review 2, I6). The fire
+    /// enables Approve only while its generation is still the current one and
+    /// the popup is the key window.
     private func scheduleApproveDelay() {
         guard completedAnswer == nil else { return }
+        scheduler.cancelAll()
         approveButton?.isEnabled = false
+        scheduleGeneration += 1
+        let generation = scheduleGeneration
         scheduler.schedule(seconds: Self.approveDelaySeconds) { [weak self] in
-            self?.approveButton?.isEnabled = true
+            guard let self, self.scheduleGeneration == generation, self.windowIsKey else {
+                return
+            }
+            self.approveButton?.isEnabled = true
         }
     }
 
@@ -160,7 +195,7 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         approveButton = approve
         denyButton = deny
 
-        let model = ReviewModel(sheet: sheet)
+        let model = ReviewModel(sheet: sheet, touchIDAvailable: touchIDAvailable)
         let actions = NSStackView(views: [Self.spacer(), approve, deny])
         let column = NSStackView(views: model.rows.map(Self.rowLabel) + [actions])
         column.orientation = .vertical
@@ -190,6 +225,10 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         window = popup
         popup.center()
         popup.makeKeyAndOrderFront(nil)
+        // The popup is shown by a helper exec'd without a parent window
+        // server focus: the app brings itself forward so the person actually
+        // sees the popup (review 2, C1 window side).
+        NSApplication.shared.activate()
         // The delay starts when the popup becomes key. makeKeyAndOrderFront is
         // that moment when the app is already active; the delegate's
         // windowDidBecomeKey covers the case where the key arrives later, and
@@ -206,7 +245,7 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
     /// rowLabel renders one model row. An alarm row shows in red with a
     /// warning symbol, so the unmodelled alarm and the opt-in warning cannot
     /// read as ordinary text.
-    private static func rowLabel(_ row: ReviewRow) -> NSTextField {
+    static func rowLabel(_ row: ReviewRow) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: row.isAlarm ? "⚠️ " + row.text : row.text)
         label.isEditable = false
         label.isSelectable = true

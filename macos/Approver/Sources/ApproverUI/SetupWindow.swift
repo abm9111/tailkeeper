@@ -10,11 +10,11 @@ import ApproverCore
 import Foundation
 
 @MainActor
-public final class SetupWindowController: NSWindowController, NSTextFieldDelegate {
+public final class SetupWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     public let model: SetupModel
 
-    private let clientField = NSTextField(frame: .zero)
-    private let secretField = NSSecureTextField(frame: .zero)
+    let clientField = NSTextField(frame: .zero)
+    let secretField = NSSecureTextField(frame: .zero)
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let setUpButton = NSButton(title: "Set up", target: nil, action: nil)
 
@@ -69,6 +69,7 @@ public final class SetupWindowController: NSWindowController, NSTextFieldDelegat
         )
         window.title = "Set up tailkeeper changes"
         window.contentView = container
+        window.delegate = self
         self.window = window
     }
 
@@ -83,7 +84,14 @@ public final class SetupWindowController: NSWindowController, NSTextFieldDelegat
     /// pasteboard costs nothing.
     public func controlTextDidChange(_ notification: Notification) {
         guard let field = notification.object as? NSTextField else { return }
-        model.didPaste(field === secretField ? .secret : .clientID)
+        model.didPaste(field === secretField ? .secret : .clientID, text: field.stringValue)
+    }
+
+    /// windowWillClose is the close path (review 2, I4): the person abandoned
+    /// setup, so the run finishes with the cancelled refusal and the runner
+    /// stops waiting instead of polling a dead window.
+    public func windowWillClose(_ notification: Notification) {
+        model.windowClosed()
     }
 
     @objc private func setUpClicked(_ sender: NSButton) {

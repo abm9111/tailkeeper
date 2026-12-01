@@ -166,7 +166,7 @@ public struct HostLoop: Sendable {
         case .storeFailed, .stateUnsaved:
             return .stateUnsaved
         case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .keysFailed, .testDenied,
-             .proofFailed, .alreadyConfigured, .inProgress:
+             .proofFailed, .alreadyConfigured, .inProgress, .cancelled:
             return .notConfigured
         }
     }
