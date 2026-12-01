@@ -12,7 +12,9 @@
 
 import ApproverCore
 import Foundation
-import LocalAuthentication
+// preconcurrency: an LAContext crosses into withTaskCancellationHandler's
+// @Sendable cancel handler, where the same single context is invalidated.
+@preconcurrency import LocalAuthentication
 import Security
 
 /// The system sheet, behind a protocol so a fake can stand in for it.
@@ -403,7 +405,15 @@ public struct SystemPolicyEvaluator: PolicyEvaluator, Sendable {
         let policy: LAPolicy = biometricOnly
             ? .deviceOwnerAuthenticationWithBiometrics
             : .deviceOwnerAuthentication
-        guard try await context.evaluatePolicy(policy, localizedReason: reason) else {
+        // A cancel while the sheet is up invalidates the context, so the
+        // pending evaluatePolicy returns at once and the sheet goes away
+        // (review 1, I-1): nothing can be approved after the caller gave up.
+        let answered: Bool = try await withTaskCancellationHandler {
+            try await context.evaluatePolicy(policy, localizedReason: reason)
+        } onCancel: {
+            context.invalidate()
+        }
+        guard answered else {
             throw Denied()
         }
         return AuthToken(context: context)

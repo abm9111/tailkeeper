@@ -2540,4 +2540,239 @@ final class SessionTests: XCTestCase {
         let promptCount = await authenticator.promptCount()
         XCTAssertEqual(promptCount, 0)
     }
+
+    // Review 1 I-1 and review 2 I1: a cancel while the system sheet is up
+    // runs nothing. The fake authenticator holds the sheet at its gate, the
+    // task is cancelled there, and the sheet is released approving.
+    func testCancelDuringSystemSheetIsNotRunAndWritesNothing() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let gate = PromptGate()
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(
+            touchIDAvailable: true,
+            result: .passcode,
+            gate: gate
+        )
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let task = Task {
+            await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        }
+        await gate.waitUntilPrompted()
+        task.cancel()
+        await gate.release()
+        let result = await task.value
+
+        XCTAssertEqual(result.outcome, .notRun, "an approve released after the cancel counted as an approval")
+        XCTAssertNil(result.keyClass)
+        XCTAssertNil(result.signature)
+        XCTAssertFalse(result.passwordAsPresence)
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 1)
+        let requests = await transport.recorded()
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "a cancelled run requested the write token")
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty, "a cancelled run posted the write")
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "a cancelled run recorded a ledger entry")
+        assertResultRoundTrips(result, now: sessionNow)
+    }
+
+    // Review 1 I-1 and review 2 I1: a deny released after the caller
+    // cancelled is not a deny: nothing is recorded and the ten-minute silence
+    // never starts.
+    func testCancelDuringSystemSheetThenDenyRecordsNothing() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let gate = PromptGate()
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let authenticator = SessionAuthenticator(
+            touchIDAvailable: true,
+            result: .passcode,
+            denies: true,
+            gate: gate
+        )
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let task = Task {
+            await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        }
+        await gate.waitUntilPrompted()
+        task.cancel()
+        await gate.release()
+        let result = await task.value
+
+        XCTAssertEqual(result.outcome, .notRun, "a deny released after the cancel was recorded as one")
+        XCTAssertNil(result.keyClass)
+        XCTAssertNil(result.signature)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "a cancelled run recorded a deny in the ledger")
+        let reloaded = try JSONDecoder().decode(HelperState.self, from: JSONEncoder().encode(snapshot))
+        var limits = reloaded.limits
+        XCTAssertNoThrow(try limits.check(now: sessionNow), "a cancelled run started the ten-minute silence")
+    }
+
+    // Review 1 M-9: a task already cancelled before the popup shows nothing
+    // and spends no slot.
+    func testCancelledBeforePopupShowsNothingAndSpendsNoSlot() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let reviewer = SessionReviewer()
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let signer = SessionSigner(signature: [0x30])
+        let spent = try stateWithLimits(popups: [
+            sessionNow.addingTimeInterval(-2),
+            sessionNow.addingTimeInterval(-1),
+        ])
+        let stateStore = SessionStateStore(spent)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let task = Task {
+            await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        }
+        task.cancel()
+        let result = await task.value
+
+        XCTAssertEqual(result.outcome, .notRun)
+        XCTAssertNil(result.keyClass)
+        XCTAssertNil(result.signature)
+        XCTAssertFalse(result.passwordAsPresence)
+        let reviewCount = await reviewer.reviewCount()
+        XCTAssertEqual(reviewCount, 0, "a cancelled run showed the helper's own sheet")
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0, "a cancelled run opened the system sheet")
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty)
+        let reloaded = try JSONDecoder().decode(HelperState.self, from: JSONEncoder().encode(snapshot))
+        var limits = reloaded.limits
+        XCTAssertNoThrow(try limits.check(now: sessionNow), "a cancelled run spent the popup slot")
+    }
+
+    // Review 1 I-4: the session's own sheet inputs, read back from the sheet
+    // the reviewer was shown. No Touch ID, the opt-in on and a presence tier:
+    // the sheet carries the opt-in warning.
+    func testSessionSheetCarriesOptInWarning() async throws {
+        var optIn = HelperState()
+        optIn.passwordAsPresence = true
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let reviewer = SessionReviewer(answer: .deny)
+        let authenticator = SessionAuthenticator(touchIDAvailable: false)
+        let stateStore = SessionStateStore(optIn)
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .denied)
+        let sheets = await reviewer.recordedSheets()
+        XCTAssertEqual(sheets.count, 1)
+        XCTAssertEqual(
+            sheets.first?.passwordAsPresenceWarning,
+            Settings.passwordAsPresenceWarning,
+            "the session's sheet does not carry the opt-in warning"
+        )
+    }
+
+    // Review 1 I-4: a change the explainer did not model marks the sheet's
+    // alarm, whatever the run was told on the wire.
+    func testSessionSheetMarksUnmodelled() async throws {
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let reviewer = SessionReviewer(answer: .deny)
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: false,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .denied)
+        let sheets = await reviewer.recordedSheets()
+        XCTAssertEqual(sheets.count, 1)
+        XCTAssertTrue(sheets.first?.unmodelled ?? false, "the session's sheet does not mark an unmodelled change")
+    }
+
+    // Review 1 I-4: a presence tier on a Touch ID Mac names the Touch ID
+    // sheet.
+    func testSessionSheetNamesTouchIDForPresenceTier() async throws {
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+        ])
+        let reviewer = SessionReviewer(answer: .deny)
+        let authenticator = SessionAuthenticator(touchIDAvailable: true)
+        let stateStore = SessionStateStore()
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            reviewer: reviewer
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .presence,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .denied)
+        let sheets = await reviewer.recordedSheets()
+        XCTAssertEqual(sheets.count, 1)
+        XCTAssertEqual(
+            sheets.first?.sheet,
+            "Touch ID",
+            "the session's sheet does not name Touch ID for a presence tier"
+        )
+    }
 }

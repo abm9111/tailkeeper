@@ -9,7 +9,9 @@ import Foundation
 public enum ReviewAnswer: Equatable, Sendable {
     case approve
     case deny
-    /// The window closed, or the caller cancelled: the run ends notRun.
+    /// The caller cancelled — Go's cancel frame, the descriptor reaching EOF,
+    /// or the calling task being cancelled: the run ends notRun and nothing
+    /// is recorded. A window the person closes answers .deny.
     case cancelled
 }
 
@@ -20,12 +22,17 @@ public protocol ChangeReviewer: Sendable {
 }
 
 /// Every line the helper's own popup shows. build is pure: it reads the plan
-/// only for the tags it sets and its expiry, and takes everything else from the
-/// facts the helper fetched (ruling R2).
+/// only for the tags it sets, its expiry and its requester, and takes
+/// everything else from the facts the helper fetched (ruling R2).
 public struct ReviewSheet: Equatable, Sendable {
     public static let title = "A change to your tailnet is waiting"
-    public static let requester = "Claude Desktop (not verified)"
     public static let unmodelledAlarm = "tailkeeper cannot summarise this change"
+    public static let unnamedClient = "an unnamed client"
+    public static let requesterSuffix = " (not verified)"
+    /// The sanitise limit for a shown tag: a valid tag reaches 68 characters,
+    /// so the 64-character name cap would cut two long tags into the same
+    /// "..." line (review 1, M-3).
+    public static let tagLimit = 80
 
     public let deviceName: String
     public let deviceID: String
@@ -36,6 +43,10 @@ public struct ReviewSheet: Equatable, Sendable {
     public let removed: [String]
     public let unmodelled: Bool
     public let expires: Date
+    /// The signed plan's client, sanitised, followed by " (not verified)":
+    /// the helper cannot verify the calling chain, so the sheet never claims
+    /// it did (review 1, M-1, ruling R5).
+    public let requester: String
     /// The sheet that follows: "Touch ID" for .biometricOnly, else the password
     /// or Apple Watch sheet.
     public let sheet: String
@@ -56,14 +67,23 @@ public struct ReviewSheet: Equatable, Sendable {
             deviceName: Display.sanitise(facts.deviceName, limit: 64),
             deviceID: Display.sanitise(facts.deviceID),
             personalDevice: facts.userOwned,
-            tagsNow: facts.currentTags.map { Display.sanitise($0) }.sorted(),
-            tagsAfter: plan.step.tags.map { Display.sanitise($0) }.sorted(),
-            added: change.added.map { Display.sanitise($0) },
-            removed: change.removed.map { Display.sanitise($0) },
+            tagsNow: facts.currentTags.map { Display.sanitise($0, limit: Self.tagLimit) }.sorted(),
+            tagsAfter: plan.step.tags.map { Display.sanitise($0, limit: Self.tagLimit) }.sorted(),
+            added: change.added.map { Display.sanitise($0, limit: Self.tagLimit) },
+            removed: change.removed.map { Display.sanitise($0, limit: Self.tagLimit) },
             unmodelled: !explainerModelled,
             expires: plan.expires,
+            requester: requesterText(plan.requester.client),
             sheet: requirement == .biometricOnly ? "Touch ID" : "your Mac password or Apple Watch",
             passwordAsPresenceWarning: passwordAsPresence ? Settings.passwordAsPresenceWarning : nil
         )
+    }
+
+    /// requesterText names the signed plan's client, sanitised at the
+    /// 64-character cap, and never claims verification. A plan with no client
+    /// names no one.
+    public static func requesterText(_ client: String) -> String {
+        let shown = client.isEmpty ? unnamedClient : Display.sanitise(client, limit: 64)
+        return shown + requesterSuffix
     }
 }

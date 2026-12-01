@@ -69,7 +69,7 @@ final class ReviewModelTests: XCTestCase {
             "Tags now: tag:ci, tag:web",
             "Tags after: tag:ci",
             "Removed: tag:web",
-            "Asked by: Claude Desktop (not verified)",
+            "Asked by: claude-desktop (not verified)",
             "Expires: 2026-11-30T00:10:00Z",
             "You will then be asked for: your Mac password or Apple Watch",
         ], "the popup shows the B1 order: device, personal line, tags now, after, added, removed, alarm, requester, expiry, sheet")

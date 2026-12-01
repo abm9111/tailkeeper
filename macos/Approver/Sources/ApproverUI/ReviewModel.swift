@@ -58,7 +58,7 @@ public struct ReviewModel: Equatable, Sendable {
         if sheet.unmodelled {
             rows.append(ReviewRow(text: ReviewSheet.unmodelledAlarm, isAlarm: true))
         }
-        rows.append(ReviewRow(text: Self.requesterPrefix + ReviewSheet.requester))
+        rows.append(ReviewRow(text: Self.requesterPrefix + sheet.requester))
         rows.append(ReviewRow(text: Self.expiryPrefix + Self.expiryText(sheet.expires)))
         rows.append(ReviewRow(text: Self.sheetPrefix + sheet.sheet))
         if let warning = sheet.passwordAsPresenceWarning {
