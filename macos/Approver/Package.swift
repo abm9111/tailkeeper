@@ -34,6 +34,13 @@ let package = Package(
             dependencies: ["ApproverCore"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
+        .executableTarget(
+            name: "approver",
+            dependencies: [
+                "ApproverCore", "ApproverPlatform", "ApproverHost", "ApproverUI",
+            ],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
         .testTarget(
             name: "ApproverCoreTests",
             dependencies: ["ApproverCore"],

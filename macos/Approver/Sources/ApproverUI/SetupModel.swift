@@ -71,6 +71,10 @@ public final class SetupModel {
     public var clientID = ""
     public var secret = ""
     public private(set) var message = ""
+    /// The refusal setUp ended with, or nil while it has not run or it
+    /// succeeded: the host loop needs the refusal's name on the wire, and the
+    /// message alone cannot carry it.
+    public private(set) var refusal: SetupRefusal?
     public private(set) var publicKeys: [(KeyClass, [UInt8])] = []
     /// How often the pasteboard was cleared: the window clears it as soon as a
     /// paste lands in either field (ruling R4).
@@ -100,11 +104,13 @@ public final class SetupModel {
     /// setUp runs the real setup session. Every refusal after the secret is
     /// stored has already undone the secret and the keys; this only reports.
     public func setUp() async {
+        refusal = nil
         do {
             let keys = try await session.run(body: body, clientID: clientID, secret: secret)
             publicKeys = keys
             message = Self.successMessage
         } catch {
+            refusal = error
             message = SetupMessage.text(for: error)
         }
     }

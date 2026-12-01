@@ -10,7 +10,7 @@ GORELEASER  := github.com/goreleaser/goreleaser/v2@v2.18.2
 BINDIR      ?= $(HOME)/.local/bin
 TEST_TIMEOUT ?= 300s
 
-.PHONY: build install test swift-test swift-lint cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
+.PHONY: build install test swift-test swift-lint approver-app approver-app-check cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
 
 # Every go command a recipe runs refuses to change go.mod or go.sum, whatever GOFLAGS the
 # environment or the command line carries (a stray -mod=mod) and even if a vendor/
@@ -84,6 +84,30 @@ ifeq ($(shell uname -s),Darwin)
 	cd macos/Approver && swiftlint lint --strict
 else
 	@echo "swift-lint: skipped (macOS only)"
+endif
+
+# The owner's signed bundle (ruling B11). build-app.sh reads the Team ID from
+# the provisioning profile named by APPROVER_PROFILE and never prints it; the
+# certificate, the profile and the notary keychain profile stay outside the
+# repository, and the bundle lands in macos/Approver/build. Other hosts skip.
+approver-app:
+ifeq ($(shell uname -s),Darwin)
+	bash macos/Approver/scripts/build-app.sh
+else
+	@echo "approver-app: skipped (macOS only)"
+endif
+
+# The ad-hoc bundle CI checks (rulings B10 and B11): build without a profile
+# or certificate, then check the bundle's shape. SWIFT_BUILD_FLAGS adds flags
+# to the script's swift build the way SWIFT_TEST_FLAGS does for swift test;
+# it is empty by default, so CI runs the build as written.
+SWIFT_BUILD_FLAGS ?=
+approver-app-check:
+ifeq ($(shell uname -s),Darwin)
+	bash macos/Approver/scripts/build-app.sh --adhoc
+	bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/tailkeeper Approver.app"
+else
+	@echo "approver-app-check: skipped (macOS only)"
 endif
 
 # Statement coverage of every package by every test, the end-to-end runs of the
@@ -286,6 +310,7 @@ actionlint:
 	if [ -d "$$tmp/scripts" ]; then shellcheck "$$tmp"/scripts/*.sh || exit 1; fi
 	$(GO) run $(ACTIONLINT)
 	shellcheck scripts/*.sh
+	shellcheck macos/Approver/scripts/*.sh
 
 vuln:
 	$(GO) run $(GOVULNCHECK) ./...

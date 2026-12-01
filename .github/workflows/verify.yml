@@ -88,6 +88,25 @@ jobs:
         env:
           SWIFT_TEST_FLAGS: ""
         run: make swift-test
+      # The helper's lint ratchet (ruling B10): SwiftLint comes from Homebrew
+      # unpinned, which the owner accepted for this slice; the version it
+      # judged with is printed, so a red CI run can be compared with a local
+      # one.
+      - name: Install SwiftLint
+        if: runner.os == 'macOS'
+        run: |
+          brew install swiftlint
+          swiftlint --version
+      - name: Lint the approver helper
+        if: runner.os == 'macOS'
+        run: make swift-lint
+      # The ad-hoc bundle check (ruling B11): CI builds the app without a
+      # certificate or profile and checks its shape. The keychain does not
+      # work in an ad-hoc bundle, so this proves shape, not that the helper
+      # runs; only the owner's signed build does (docs/approver-acceptance.md).
+      - name: Check the ad-hoc approver bundle
+        if: runner.os == 'macOS'
+        run: make approver-app-check
       # The Windows leg must skip exactly the tests docs/windows.md lists. The script fails
       # on a difference, on a missing log, on a log with no test result and on a list that
       # matched nothing, so none of them reads as "no skipped tests". always(): it also
