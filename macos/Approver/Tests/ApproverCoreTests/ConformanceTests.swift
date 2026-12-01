@@ -12,9 +12,9 @@ private let corpusRoot = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("../internal/approver/testdata/conformance")
     .standardizedFileURL
 
-/// The manifest format this test reads; the Go generator writes version 3,
-/// whose second edition adds the typed bodies and the signed messages.
-private let manifestVersion = 3
+/// The manifest format this test reads; the Go generator writes version 4,
+/// whose third edition adds the setup body (B6).
+private let manifestVersion = 4
 
 /// The corpus is only a conformance corpus if it is this large.
 private let minimumEntries = 80
@@ -54,6 +54,19 @@ private let requiredCaseNames: [String] = [
     "bodies/public-keys-valid.bin",
     "bodies/public-keys-wrong-kind.bin",
     "bodies/public-keys-wrong-prefix.bin",
+    "bodies/setup-17-tags.bin",
+    "bodies/setup-bad-tag-char.bin",
+    "bodies/setup-case-variant.bin",
+    "bodies/setup-duplicate-tag.bin",
+    "bodies/setup-no-tags.bin",
+    "bodies/setup-tag-65.bin",
+    "bodies/setup-tailnet-empty.bin",
+    "bodies/setup-tailnet-space.bin",
+    "bodies/setup-unknown-member.bin",
+    "bodies/setup-unsorted-tags.bin",
+    "bodies/setup-valid.bin",
+    "bodies/setup-wrong-kind.bin",
+    "bodies/setup-zero-epoch.bin",
     "bodies/result-case-variant.bin",
     "bodies/result-empty-signature.bin",
     "bodies/result-flagged-valid.bin",
@@ -317,6 +330,9 @@ private func expectedBodyKind(_ file: String) -> Kind? {
     if name.hasPrefix("public-keys-") {
         return .publicKeys
     }
+    if name.hasPrefix("setup-") {
+        return .setup
+    }
     return nil
 }
 
@@ -333,6 +349,8 @@ private func bodyCase(_ kind: Kind, _ frame: Frame) -> (accept: Bool, reason: St
             _ = try Messages.decodeResult(frame)
         case .publicKeys:
             _ = try Messages.decodePublicKeys(frame)
+        case .setup:
+            _ = try Messages.decodeSetup(frame)
         default:
             return (false, "wrong_kind")
         }

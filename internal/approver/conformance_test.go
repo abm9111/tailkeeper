@@ -43,7 +43,7 @@ var corpusDir = filepath.Join("testdata", "conformance")
 const (
 	corpusDevice    = "nAAAA11CNTRL"
 	corpusTailnet   = "T1234CNTRL"
-	corpusVersion   = 3
+	corpusVersion   = 4
 	minCorpusFiles  = 80
 	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
 	hostileCaseName = "plans/valid-hostile-controls.json"
@@ -636,6 +636,49 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 	return cases
 }
 
+// setupCases builds the setup corpus (B6): the accepted body written from the
+// production struct, and one refused body for every rule the setup validator
+// applies.
+func setupCases(t *testing.T) map[string]corpusCase {
+	t.Helper()
+	cases := make(map[string]corpusCase)
+	valid := approver.SetupBody{
+		Epoch:     approver.SecurityEpoch,
+		Tags:      []string{"tag:a", "tag:b"},
+		TailnetID: corpusTailnet,
+	}
+	addBody(t, cases, "setup-valid", approver.KindSetup, valid, true, "")
+	addBody(t, cases, "setup-unsorted-tags", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:b", "tag:a"}, TailnetID: corpusTailnet},
+		false, "bad_field")
+	addBody(t, cases, "setup-duplicate-tag", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a", "tag:a"}, TailnetID: corpusTailnet},
+		false, "bad_field")
+	addBody(t, cases, "setup-no-tags", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-17-tags", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: setupTagList(17), TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-bad-tag-char", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:A"}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-tag-65", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:" + strings.Repeat("a", 65)}, TailnetID: corpusTailnet},
+		false, "bad_field")
+	addBody(t, cases, "setup-tailnet-space", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: "T1234 CNTRL"}, false, "bad_field")
+	addBody(t, cases, "setup-tailnet-empty", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: ""}, false, "bad_field")
+	addBody(t, cases, "setup-zero-epoch", approver.KindSetup,
+		approver.SetupBody{Epoch: 0, Tags: []string{"tag:a"}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-unknown-member", approver.KindSetup,
+		json.RawMessage(`{"epoch":1,"extra":true,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"}`),
+		false, "not_canonical")
+	addBody(t, cases, "setup-case-variant", approver.KindSetup,
+		json.RawMessage(`{"Epoch":1,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"}`),
+		false, "not_canonical")
+	addBody(t, cases, "setup-wrong-kind", approver.KindHello, valid, false, "wrong_kind")
+	return cases
+}
+
 // messageCases writes the exact signed-message bytes for the one plan the two
 // messages cover, flag off and flag on. Go writes them from approver.Message;
 // Swift must produce the same bytes from SignedMessage.
@@ -658,6 +701,9 @@ func corpusCases(t *testing.T) map[string]corpusCase {
 		cases[name] = c
 	}
 	for name, c := range bodyCases(t) {
+		cases[name] = c
+	}
+	for name, c := range setupCases(t) {
 		cases[name] = c
 	}
 	for name, c := range messageCases(t) {
@@ -1052,6 +1098,19 @@ func TestConformanceBodies(t *testing.T) {
 		"bodies/public-keys-not-array.bin":              false,
 		"bodies/public-keys-case-variant.bin":           false,
 		"bodies/public-keys-wrong-kind.bin":             false,
+		"bodies/setup-17-tags.bin":                      false,
+		"bodies/setup-bad-tag-char.bin":                 false,
+		"bodies/setup-case-variant.bin":                 false,
+		"bodies/setup-duplicate-tag.bin":                false,
+		"bodies/setup-no-tags.bin":                      false,
+		"bodies/setup-tag-65.bin":                       false,
+		"bodies/setup-tailnet-empty.bin":                false,
+		"bodies/setup-tailnet-space.bin":                false,
+		"bodies/setup-unknown-member.bin":               false,
+		"bodies/setup-unsorted-tags.bin":                false,
+		"bodies/setup-valid.bin":                        false,
+		"bodies/setup-wrong-kind.bin":                   false,
+		"bodies/setup-zero-epoch.bin":                   false,
 	}
 	checked := 0
 	for _, entry := range manifest.Files {
@@ -1162,6 +1221,8 @@ func bodyKind(file string) (approver.Kind, bool) {
 		return approver.KindResult, true
 	case strings.HasPrefix(name, "public-keys-"):
 		return approver.KindPublicKeys, true
+	case strings.HasPrefix(name, "setup-"):
+		return approver.KindSetup, true
 	}
 	return "", false
 }
@@ -1180,6 +1241,8 @@ func decodeBodyCase(kind approver.Kind, frame approver.Frame) (bool, string) {
 		_, err = approver.DecodeResult(frame)
 	case approver.KindPublicKeys:
 		_, err = approver.DecodePublicKeys(frame)
+	case approver.KindSetup:
+		_, err = approver.DecodeSetup(frame)
 	default:
 		return false, "unknown_kind"
 	}
@@ -1333,7 +1396,7 @@ func frameReasonHolds(data []byte, reason string) bool {
 func knownFrameKind(kind string) bool {
 	switch approver.Kind(kind) {
 	case approver.KindHello, approver.KindApprove, approver.KindResult, approver.KindCancel,
-		approver.KindPublicKeys, approver.KindAuditQuery, approver.KindAuditReply:
+		approver.KindPublicKeys, approver.KindSetup, approver.KindAuditQuery, approver.KindAuditReply:
 		return true
 	}
 	return false

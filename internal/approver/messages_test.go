@@ -228,6 +228,128 @@ func TestDecodePublicKeys(t *testing.T) {
 	}
 }
 
+// setupTagList returns n sorted, unique tags of the shape B6 allows: tag:t00,
+// tag:t01, and so on.
+func setupTagList(n int) []string {
+	tags := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		tags = append(tags, fmt.Sprintf("tag:t%02d", i))
+	}
+	return tags
+}
+
+// The setup body is the epoch, the tags tailkeeper may manage and the tailnet
+// the write client belongs to (B6). MarshalSetup writes it and ParseSetup reads
+// it back, through the frame codec.
+func TestSetupRoundTrip(t *testing.T) {
+	body := approver.SetupBody{
+		Epoch:     approver.SecurityEpoch,
+		Tags:      []string{"tag:a", "tag:b"},
+		TailnetID: "T1234CNTRL",
+	}
+	data, err := approver.MarshalSetup(body)
+	if err != nil {
+		t.Fatalf("MarshalSetup = %v, want a frame", err)
+	}
+	frame, err := approver.Decode(data)
+	if err != nil {
+		t.Fatalf("Decode of MarshalSetup = %v", err)
+	}
+	if frame.Kind != approver.KindSetup {
+		t.Errorf("MarshalSetup kind = %q, want setup", frame.Kind)
+	}
+	got, err := approver.ParseSetup(data)
+	if err != nil {
+		t.Fatalf("ParseSetup = %v, want the body", err)
+	}
+	if !reflect.DeepEqual(got, body) {
+		t.Errorf("ParseSetup = %+v, want %+v", got, body)
+	}
+	encoded, err := approver.Encode(frame)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	again, err := approver.ParseSetup(encoded)
+	if err != nil || !reflect.DeepEqual(again, body) {
+		t.Errorf("frame round trip = %+v, %v, want %+v", again, err, body)
+	}
+}
+
+// Every refused setup body in the corpus is refused by Go for the reason the
+// manifest names, and the accepted one parses with every field set (B6).
+func TestSetupRefusals(t *testing.T) {
+	type row struct {
+		file   string
+		accept bool
+		reason string
+	}
+	var rows []row
+	for _, entry := range readManifest(t).Files {
+		if strings.HasPrefix(entry.File, "bodies/setup-") {
+			rows = append(rows, row{file: entry.File, accept: entry.Accept, reason: entry.Reason})
+		}
+	}
+	if len(rows) != 13 {
+		t.Fatalf("the corpus lists %d setup bodies, want 13", len(rows))
+	}
+	accepted := 0
+	for _, c := range rows {
+		data := readCorpusFile(t, c.file)
+		body, err := approver.ParseSetup(data)
+		if c.accept {
+			accepted++
+			if err != nil {
+				t.Errorf("%s is refused by Go: %v", c.file, err)
+			}
+			if body.Epoch < 1 || len(body.Tags) == 0 || body.TailnetID == "" {
+				t.Errorf("%s parsed as %+v, and every setup field is set", c.file, body)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s is accepted by Go as %+v, want a refusal", c.file, body)
+			continue
+		}
+		if got := goBodyReason(err); got != c.reason {
+			t.Errorf("%s is refused by Go for %s, manifest says %s", c.file, got, c.reason)
+		}
+	}
+	if accepted != 1 {
+		t.Errorf("the corpus holds %d accepted setup bodies, want 1", accepted)
+	}
+	if _, err := approver.ParseSetup([]byte("no")); err == nil {
+		t.Error("ParseSetup accepted a frame shorter than its length prefix")
+	}
+}
+
+// MarshalSetup is the Go writer, and it must not build a frame its own parser
+// refuses (B6).
+func TestMarshalSetupRefusesInvalid(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		body approver.SetupBody
+		want string
+	}{
+		{"zero epoch", approver.SetupBody{Epoch: 0, Tags: []string{"tag:a"}, TailnetID: "T1234CNTRL"}, "epoch"},
+		{"no tags", approver.SetupBody{Epoch: 1, Tags: []string{}, TailnetID: "T1234CNTRL"}, "tags"},
+		{"17 tags", approver.SetupBody{Epoch: 1, Tags: setupTagList(17), TailnetID: "T1234CNTRL"}, "tags"},
+		{"unsorted tags", approver.SetupBody{Epoch: 1, Tags: []string{"tag:b", "tag:a"}, TailnetID: "T1234CNTRL"}, "sorted"},
+		{"duplicate tag", approver.SetupBody{Epoch: 1, Tags: []string{"tag:a", "tag:a"}, TailnetID: "T1234CNTRL"}, "sorted"},
+		{"uppercase tag", approver.SetupBody{Epoch: 1, Tags: []string{"tag:A"}, TailnetID: "T1234CNTRL"}, "tag"},
+		{"65-character tag", approver.SetupBody{Epoch: 1, Tags: []string{"tag:" + strings.Repeat("a", 65)}, TailnetID: "T1234CNTRL"}, "tag"},
+		{"tailnet with a space", approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: "T1234 CNTRL"}, "tailnet ID"},
+		{"empty tailnet", approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: ""}, "tailnet ID"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			data, err := approver.MarshalSetup(c.body)
+			wantContains(t, err, tkerr.Internal, c.want)
+			if data != nil {
+				t.Errorf("MarshalSetup returned bytes for an invalid body: %x", data)
+			}
+		})
+	}
+}
+
 // NewApprove builds the approve body Go sends: the epoch, the explainer flag,
 // the tier's minimum assurance and the sealed bytes.
 func TestNewApproveRoundTrips(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/plan"
@@ -53,6 +54,17 @@ type PublicKeyBody struct {
 	X963  []byte   `json:"x963"`
 }
 
+// SetupBody is the setup message (B6): the peer's epoch, the tags tailkeeper
+// may manage and the tailnet the write client belongs to. Go sends it and the
+// helper parses it; each tag is "tag:" and 1 to 64 of a-z, 0-9 or -, the list is
+// sorted and unique, and the tailnet ID is 1 to 64 printable characters without
+// a space.
+type SetupBody struct {
+	Epoch     int      `json:"epoch"`
+	Tags      []string `json:"tags"`
+	TailnetID string   `json:"tailnet_id"`
+}
+
 // Outcomes is the closed set of result outcomes (S6).
 var Outcomes = []string{"applied", "precondition_failed", "failed", "outcome_unknown", "not_run", "denied", "refused"}
 
@@ -82,6 +94,15 @@ const MaxRetryAfterSeconds = 86400
 const (
 	MinStatus = 100
 	MaxStatus = 599
+)
+
+// maxSetupTags, maxSetupTagLength and maxTailnetIDLength bound the setup body
+// (B6): one to sixteen tags, each "tag:" and 1 to 64 of a-z, 0-9 or -, and a
+// tailnet ID of 1 to 64 printable characters without a space.
+const (
+	maxSetupTags       = 16
+	maxSetupTagLength  = 64
+	maxTailnetIDLength = 64
 )
 
 // protocolError is a message this side cannot read. A body that does not follow
@@ -187,6 +208,99 @@ func DecodeApprove(f Frame) (ApproveBody, error) {
 		return ApproveBody{}, protocolError("the approve body's sealed plan is empty")
 	}
 	return body, nil
+}
+
+// validSetupTag reports whether tag is "tag:" and 1 to maxSetupTagLength
+// characters of a-z, 0-9 or -.
+func validSetupTag(tag string) bool {
+	if !strings.HasPrefix(tag, "tag:") {
+		return false
+	}
+	name := tag[len("tag:"):]
+	if len(name) < 1 || len(name) > maxSetupTagLength {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// validTailnetID reports whether id is 1 to maxTailnetIDLength printable ASCII
+// bytes without a space.
+func validTailnetID(id string) bool {
+	if len(id) < 1 || len(id) > maxTailnetIDLength {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x21 || id[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// checkSetup refuses a body that breaks B6: an epoch below 1, no tags or more
+// than maxSetupTags, a tag outside tag:[a-z0-9-]{1,64}, a tag list that is not
+// sorted and unique, or a tailnet ID that is not printable ASCII without a
+// space.
+func checkSetup(body SetupBody) error {
+	if body.Epoch < 1 {
+		return protocolError("the setup body names epoch " + strconv.Itoa(body.Epoch) + ", and an epoch is at least 1")
+	}
+	if len(body.Tags) == 0 || len(body.Tags) > maxSetupTags {
+		return protocolError("the setup body names " + strconv.Itoa(len(body.Tags)) + " tags, and a setup names 1 to " + strconv.Itoa(maxSetupTags))
+	}
+	for i, tag := range body.Tags {
+		if !validSetupTag(tag) {
+			return protocolError("the setup body's tag " + tag + " is not tag: and 1 to " + strconv.Itoa(maxSetupTagLength) + " of a-z, 0-9 or -")
+		}
+		if i > 0 && body.Tags[i-1] >= tag {
+			return protocolError("the setup body's tags are not sorted and unique")
+		}
+	}
+	if !validTailnetID(body.TailnetID) {
+		return protocolError("the setup body's tailnet ID is not 1 to " + strconv.Itoa(maxTailnetIDLength) + " printable characters without a space")
+	}
+	return nil
+}
+
+// MarshalSetup builds the setup frame Go sends (B6): the body is checked against
+// B6 first, so the writer never builds a frame its own parser refuses.
+func MarshalSetup(body SetupBody) ([]byte, error) {
+	if err := checkSetup(body); err != nil {
+		return nil, err
+	}
+	raw, err := plan.Canonical(body)
+	if err != nil {
+		return nil, tkerr.Wrap(tkerr.Internal, err, "approver protocol: the setup body cannot be encoded", helperProtocolHint)
+	}
+	return Encode(Frame{Kind: KindSetup, Body: raw})
+}
+
+// DecodeSetup reads the setup body: an epoch of at least 1, one to sixteen
+// sorted unique tags and a printable tailnet ID (B6).
+func DecodeSetup(f Frame) (SetupBody, error) {
+	body, err := decodeBody[SetupBody](f, KindSetup)
+	if err != nil {
+		return SetupBody{}, err
+	}
+	if err := checkSetup(body); err != nil {
+		return SetupBody{}, err
+	}
+	return body, nil
+}
+
+// ParseSetup reads one setup frame and checks its body against B6.
+func ParseSetup(frame []byte) (SetupBody, error) {
+	f, err := Decode(frame)
+	if err != nil {
+		return SetupBody{}, err
+	}
+	return DecodeSetup(f)
 }
 
 // checkStatus refuses a status a response cannot carry (n-8): 0 when no request
