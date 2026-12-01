@@ -119,4 +119,36 @@ final class RemoveTests: XCTestCase {
         }
         XCTAssertEqual(recorder.recorded(), ["secret", "key-b", "key-p"])
     }
+
+    // Review 1, I-6 (plant T2-15): a key that was never created is already
+    // removed. Every Mac without Touch ID has no key B at all, so a Remove
+    // that answers "not found" as a failure would delete the secret and then
+    // throw, forever.
+    func testMissingKeyBIsNotAFailure() async throws {
+        let recorder = RemoveRecorder()
+        let keys = RemoveKeys(recorder: recorder, statuses: ["key-b": errSecItemNotFound])
+
+        try await remover(recorder: recorder, keys: keys).removeAll()
+
+        XCTAssertEqual(
+            recorder.recorded(),
+            ["secret", "key-b", "key-p"],
+            "the remove did not ask to delete both keys"
+        )
+    }
+
+    // Review 1, I-6: the same tolerance for key P, which is missing after a
+    // Remove that stopped part way.
+    func testMissingKeyPIsNotAFailure() async throws {
+        let recorder = RemoveRecorder()
+        let keys = RemoveKeys(recorder: recorder, statuses: ["key-p": errSecItemNotFound])
+
+        try await remover(recorder: recorder, keys: keys).removeAll()
+
+        XCTAssertEqual(
+            recorder.recorded(),
+            ["secret", "key-b", "key-p"],
+            "the remove did not ask to delete both keys"
+        )
+    }
 }

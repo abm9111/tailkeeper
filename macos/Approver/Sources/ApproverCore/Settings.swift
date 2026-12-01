@@ -23,9 +23,12 @@ public enum SettingsError: Error, Equatable {
     case notAuthenticated
     case stateUnavailable
     case stateUnsaved
-    /// removeFailed is a Remove whose deletion failed: the state is untouched,
-    /// so the helper stays configured rather than claiming a half removal.
-    case removeFailed
+    /// removeIncomplete is a Remove that did not finish (review 1, M-5):
+    /// either the remover stopped part way — the secrets are deleted and the
+    /// keys may remain — or the tombstone could not be saved after the remover
+    /// ran. The helper never reads it as a clean remove or as a change that
+    /// never happened, and Remove stays repeatable.
+    case removeIncomplete
 }
 
 /// The texts the settings window shows and the system sheet carries. The
@@ -57,18 +60,26 @@ public actor SettingsSession {
     }
 
     /// remove is B8: the owner authenticates, every stored secret and both keys
-    /// go, and only then does the state update leave the tombstone. A failed
-    /// removal throws removeFailed before the state is touched, so the helper
-    /// stays configured instead of pretending the secrets are gone.
+    /// go, and only then does the state update leave the tombstone. A remover
+    /// that fails part way, and a tombstone that cannot be saved after the
+    /// remover ran, both throw removeIncomplete (review 1, M-5): the removal
+    /// did not finish, whatever part of it already happened, and the window
+    /// must not read either as "nothing was changed". The state is touched
+    /// only after the remover succeeded, so a failed removal leaves the helper
+    /// configured, and Remove is repeatable.
     public func remove() async throws(SettingsError) {
         try await authenticate(Settings.removeReason)
         do {
             try await remover.removeAll()
         } catch {
-            throw .removeFailed
+            throw .removeIncomplete
         }
-        try await change { helper in
-            helper.tombstone()
+        do {
+            try await change { helper in
+                helper.tombstone()
+            }
+        } catch {
+            throw .removeIncomplete
         }
     }
 

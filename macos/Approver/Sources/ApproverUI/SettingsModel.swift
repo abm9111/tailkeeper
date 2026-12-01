@@ -11,7 +11,7 @@ import Foundation
 /// leaks a Keychain status or an internal name.
 public enum SettingsMessage {
     public static let allErrors: [SettingsError] = [
-        .notAuthenticated, .stateUnavailable, .stateUnsaved, .removeFailed,
+        .notAuthenticated, .stateUnavailable, .stateUnsaved, .removeIncomplete,
     ]
 
     public static func text(for error: SettingsError) -> String {
@@ -22,8 +22,8 @@ public enum SettingsMessage {
             return "tailkeeper could not read its saved settings. Nothing was changed."
         case .stateUnsaved:
             return "tailkeeper could not save the change. Nothing was changed."
-        case .removeFailed:
-            return "The stored credential or the approval keys could not be removed. tailkeeper stays configured; try Remove again."
+        case .removeIncomplete:
+            return "Remove did not finish. Some of the stored credential or the approval keys may remain, and tailkeeper may stay configured. Try Remove again."
         }
     }
 }

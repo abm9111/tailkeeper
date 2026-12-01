@@ -13,7 +13,7 @@ private let testClientSecret = "not-a-secret"
 private let testClientIDOne = "kExampleClientOne"
 private let testClientIDTwo = "kExampleClientTwo"
 
-/// One ordered list of what the epoch move did, shared by the two fakes.
+/// One ordered list of what the epoch move did, shared by the three fakes.
 private final class MigrationRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String] = []
@@ -45,6 +45,7 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
     private let recorder: MigrationRecorder
     private var items: [ItemKey: Data] = [:]
     private var failingAddService: String?
+    private var deletesToFail = 0
 
     init(recorder: MigrationRecorder) {
         self.recorder = recorder
@@ -76,6 +77,15 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         failingAddService = service
+    }
+
+    /// failNextDeletes makes the next count of delete calls fail the way a
+    /// session that lost its keychain entitlement fails (review 1, I-2), so a
+    /// test can stage the crash an interrupted move met.
+    func failNextDeletes(_ count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        deletesToFail = count
     }
 
     private func add(_ query: [String: any Sendable]) -> OSStatus {
@@ -114,6 +124,10 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let key = Self.itemKey(of: query) else { return errSecParam }
+        if deletesToFail > 0 {
+            deletesToFail -= 1
+            return errSecInteractionNotAllowed
+        }
         items[key] = nil
         recorder.note("delete:\(key.service):\(key.account)@\(key.group)")
         return errSecSuccess
@@ -143,12 +157,15 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
 }
 
 /// The Secure Enclave as the epoch move sees it: no key is created or signed,
-/// and each delete records the tag and group it removed.
+/// and each delete records the tag and group it removed and answers with the
+/// status the test asked for.
 private final class FakeMigrationKeys: @unchecked Sendable {
     private let recorder: MigrationRecorder
+    private let statuses: [String: OSStatus]
 
-    init(recorder: MigrationRecorder) {
+    init(recorder: MigrationRecorder, statuses: [String: OSStatus] = [:]) {
         self.recorder = recorder
+        self.statuses = statuses
     }
 
     func api() -> KeyAPI {
@@ -158,9 +175,34 @@ private final class FakeMigrationKeys: @unchecked Sendable {
             sign: { _, _, _, _ in throw EnclaveError.keyMissing },
             delete: { tag, group in
                 self.recorder.note("key:\(tag)@\(group)")
-                return errSecSuccess
+                let suffix = tag.split(separator: ".").last.map(String.init) ?? tag
+                return self.statuses[suffix] ?? errSecSuccess
             }
         )
+    }
+}
+
+/// A lock that takes nothing: the move must work with whatever lock it is
+/// handed, and only testMoveHoldsTheStateLock cares that it is held.
+private struct NoopMigrationLock: StateUpdateLock {
+    func hold<T: Sendable>(_ body: @Sendable () throws -> T) async throws -> T {
+        try body()
+    }
+}
+
+/// A lock that records when it was taken and released, so the test can see
+/// the whole move ran inside one hold.
+private final class RecordingMigrationLock: StateUpdateLock, @unchecked Sendable {
+    private let recorder: MigrationRecorder
+
+    init(recorder: MigrationRecorder) {
+        self.recorder = recorder
+    }
+
+    func hold<T: Sendable>(_ body: @Sendable () throws -> T) async throws -> T {
+        recorder.note("lock")
+        defer { recorder.note("unlock") }
+        return try body()
     }
 }
 
@@ -199,17 +241,18 @@ final class MigrationTests: XCTestCase {
         keychain: FakeMigrationKeychain,
         keys: FakeMigrationKeys,
         epoch: Int
-    ) throws -> MigrationOutcome {
-        try EpochMigration.run(
+    ) async throws -> MigrationOutcome {
+        try await EpochMigration.run(
             api: keychain.api(),
             keys: keys.api(),
             teamID: testTeamID,
-            epoch: epoch
+            epoch: epoch,
+            lock: NoopMigrationLock()
         )
     }
 
     // Ruling B9: at epoch 1 there is no previous group, so nothing moves.
-    func testEpochOneDoesNothing() throws {
+    func testEpochOneDoesNothing() async throws {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
@@ -220,7 +263,7 @@ final class MigrationTests: XCTestCase {
             data: try JSONEncoder().encode(legacyState())
         )
 
-        let outcome = try run(keychain: keychain, keys: keys, epoch: 1)
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 1)
 
         XCTAssertEqual(outcome, .nothingToDo)
         XCTAssertEqual(recorder.recorded(), [])
@@ -229,9 +272,9 @@ final class MigrationTests: XCTestCase {
         )
     }
 
-    // A current group that already has state is never overwritten: the move
-    // runs once, and a second launch finds its own state.
-    func testCurrentStatePresentDoesNothing() throws {
+    // Review 1, I-2 (plant T4-01): at epoch 1 the move never reads any group,
+    // so a broken epoch guard would read the previous group's items.
+    func testEpochOneNeverReadsAnyGroup() async throws {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
@@ -241,11 +284,44 @@ final class MigrationTests: XCTestCase {
             group: previousGroup,
             data: try JSONEncoder().encode(legacyState())
         )
+        keychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 1)
+
+        XCTAssertEqual(outcome, .nothingToDo)
+        XCTAssertEqual(
+            recorder.recorded(),
+            [],
+            "the epoch-one move read or wrote an item: \(recorder.recorded())"
+        )
+    }
+
+    // Review 1, I-2: the move gates on the previous group, not the current
+    // one. Both states present means the copies landed and only the cleanup
+    // is owed: the current state stays exactly as it is and the previous
+    // group's items and keys go.
+    func testBothStatesPresentKeepsCurrentAndCleansPrevious() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        try keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(legacyState())
+        )
+        var kept = HelperState()
+        kept.killSwitch = true
         try keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: currentGroup,
-            data: try JSONEncoder().encode(HelperState())
+            data: try JSONEncoder().encode(kept)
         )
         keychain.seed(
             service: KeychainNames.clientService,
@@ -254,18 +330,120 @@ final class MigrationTests: XCTestCase {
             data: secretItem(testClientIDOne)
         )
 
-        let outcome = try run(keychain: keychain, keys: keys, epoch: 2)
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        XCTAssertEqual(outcome, .moved(secrets: 1))
+        guard let keptData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the current state vanished")
+            return
+        }
+        XCTAssertEqual(
+            try JSONDecoder().decode(HelperState.self, from: keptData),
+            kept,
+            "the current state was overwritten by the move"
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup),
+            "the previous secret survived the cleanup"
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: previousGroup),
+            "the previous state survived the cleanup"
+        )
+    }
+
+    // Review 1, I-2: a move that was interrupted after the copies landed
+    // finishes its cleanup on the next launch. The first launch's deletes
+    // fail with -25308; the next launch re-copies what is already there,
+    // skips the state add because the current state exists, and deletes the
+    // previous state last as the done marker.
+    func testInterruptedCleanupFinishesOnNextLaunch() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        try keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(legacyState())
+        )
+        keychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+        keychain.failNextDeletes(1)
+
+        do {
+            _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+            XCTFail("the interrupted cleanup was reported as done")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .status(errSecInteractionNotAllowed))
+        }
+        XCTAssertNotNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup),
+            "the interrupted cleanup deleted the previous secret"
+        )
+
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        XCTAssertEqual(outcome, .moved(secrets: 1))
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup),
+            "the second launch left the previous secret behind"
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: previousGroup),
+            "the second launch left the previous state behind"
+        )
+        guard let movedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the second launch lost the current state")
+            return
+        }
+        let moved = try JSONDecoder().decode(HelperState.self, from: movedData)
+        XCTAssertFalse(moved.configured, "the moved state still claims a working setup")
+        XCTAssertFalse(moved.passwordAsPresence, "the moved state kept the opt-in")
+    }
+
+    // Review 1, I-2: a previous group can hold a secret without a state, left
+    // by an interrupted move or a setup that died mid-copy. With no previous
+    // state nothing moves, but the leftovers are swept.
+    func testSecretWithoutStateIsSwept() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        keychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
 
         XCTAssertEqual(outcome, .nothingToDo)
-        XCTAssertEqual(recorder.recorded(), [])
-        XCTAssertNotNil(
-            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup)
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup),
+            "the leftover secret was not swept"
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: currentGroup),
+            "a sweep without a previous state invented a current state"
         )
     }
 
     // Ruling B9: the state and every write client move; the moved state keeps
     // the ledger, epoch, kill switch and limits and needs setup again.
-    func testMovesStateUnconfiguredAndSecrets() throws {
+    func testMovesStateUnconfiguredAndSecrets() async throws {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
@@ -289,7 +467,7 @@ final class MigrationTests: XCTestCase {
             data: secretItem(testClientIDTwo)
         )
 
-        let outcome = try run(keychain: keychain, keys: keys, epoch: 2)
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
 
         XCTAssertEqual(outcome, .moved(secrets: 2))
         guard let movedData = keychain.data(
@@ -318,8 +496,9 @@ final class MigrationTests: XCTestCase {
         )
     }
 
-    // Ruling B9: nothing old is deleted until every copy landed.
-    func testDeletesOldItemsAndKeysAfterCopy() throws {
+    // Review 1, I-2: nothing old is deleted until every copy landed, and the
+    // previous state is deleted last, as the marker that the cleanup is done.
+    func testDeletesOldItemsAndKeysAfterCopy() async throws {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
@@ -336,7 +515,7 @@ final class MigrationTests: XCTestCase {
             data: secretItem(testClientIDOne)
         )
 
-        _ = try run(keychain: keychain, keys: keys, epoch: 2)
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
 
         XCTAssertEqual(
             recorder.recorded(),
@@ -344,10 +523,11 @@ final class MigrationTests: XCTestCase {
                 "list:\(KeychainNames.clientService)@\(previousGroup)",
                 "add:\(testTailnetOne)@\(currentGroup)",
                 "add:state@\(currentGroup)",
+                "list:\(KeychainNames.clientService)@\(previousGroup)",
                 "delete:\(KeychainNames.clientService):\(testTailnetOne)@\(previousGroup)",
-                "delete:\(KeychainNames.stateService):state@\(previousGroup)",
                 "key:\(KeyNames.tag(.biometric, epoch: 1))@\(previousGroup)",
                 "key:\(KeyNames.tag(.passcode, epoch: 1))@\(previousGroup)",
+                "delete:\(KeychainNames.stateService):state@\(previousGroup)",
             ],
             "the move copied and deleted in another order"
         )
@@ -361,7 +541,7 @@ final class MigrationTests: XCTestCase {
 
     // Ruling B9: a copy that fails deletes nothing, and leaves the current
     // group with no state, so the next launch retries the move.
-    func testFailedCopyDeletesNothing() throws {
+    func testFailedCopyDeletesNothing() async throws {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
@@ -380,7 +560,7 @@ final class MigrationTests: XCTestCase {
         keychain.failAdds(for: KeychainNames.clientService)
 
         do {
-            _ = try run(keychain: keychain, keys: keys, epoch: 2)
+            _ = try await run(keychain: keychain, keys: keys, epoch: 2)
             XCTFail("a failed copy was reported as a move")
         } catch {
             XCTAssertEqual(error as? KeychainError, .status(errSecAuthFailed))
@@ -400,6 +580,190 @@ final class MigrationTests: XCTestCase {
         XCTAssertNil(
             keychain.data(service: KeychainNames.stateService, account: "state", group: currentGroup),
             "a failed copy left a state that claims the move is done"
+        )
+    }
+
+    // Review 1, I-5 (plant T4-12): a state save that fails deletes nothing.
+    // The secrets have been copied at that point, but the previous group is
+    // untouched, so the next launch retries the whole move.
+    func testStateSaveFailureDeletesNothing() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        try keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(legacyState())
+        )
+        keychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+        keychain.failAdds(for: KeychainNames.stateService)
+
+        do {
+            _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+            XCTFail("a failed state save was reported as a move")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .status(errSecAuthFailed))
+        }
+
+        let events = recorder.recorded()
+        XCTAssertTrue(
+            events.allSatisfy { !$0.hasPrefix("delete:") && !$0.hasPrefix("key:") },
+            "a failed state save deleted the old group: \(events)"
+        )
+        XCTAssertNotNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup)
+        )
+        XCTAssertNotNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: previousGroup)
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: currentGroup),
+            "a failed state save left a state in the current group"
+        )
+    }
+
+    // Review 1, I-5 (plant T4-13): a corrupt previous state is not an absent
+    // one. The move throws and deletes nothing, so no ledger or kill switch
+    // is lost to a decode failure.
+    func testCorruptOldStateThrowsAndDeletesNothing() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        try keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: Data("not-json".utf8)
+        )
+        keychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+
+        do {
+            _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+            XCTFail("a corrupt previous state was treated as absent")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .undecodable)
+        }
+
+        XCTAssertEqual(recorder.recorded(), [], "a corrupt previous state was moved or deleted")
+        XCTAssertNotNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup)
+        )
+        XCTAssertNotNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: previousGroup)
+        )
+    }
+
+    // Review 1, I-5 (plants T4-09 and T4-10): an item or key that is already
+    // gone answers "not found", and that is a success, not a failed move. A
+    // Mac without Touch ID has no key B at all, so a move that refuses
+    // not-found never finishes there.
+    func testNotFoundStatusesAreSuccess() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder, statuses: [
+            "key-b": errSecItemNotFound,
+            "key-p": errSecItemNotFound,
+        ])
+        try keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(legacyState())
+        )
+
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        XCTAssertEqual(outcome, .moved(secrets: 0))
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: previousGroup),
+            "the previous state survived the move"
+        )
+        XCTAssertEqual(
+            recorder.recorded().filter { $0.hasPrefix("key:") }.count,
+            2,
+            "the move did not ask to delete both previous keys"
+        )
+    }
+
+    // Review 1, M-6 (plant T4-18): the moved state resets the opt-in as well
+    // as the configuration. The owner chose password-as-presence for a setup
+    // whose keys did not move, so the new epoch starts without it.
+    func testMoveResetsOptIn() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        let old = legacyState()
+        try keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(old)
+        )
+
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        guard let movedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the state did not move to the current group")
+            return
+        }
+        let moved = try JSONDecoder().decode(HelperState.self, from: movedData)
+        XCTAssertFalse(moved.passwordAsPresence, "the opt-in survived the move")
+        XCTAssertFalse(moved.configured, "the moved state still claims a working setup")
+        XCTAssertTrue(moved.killSwitch, "the move lost the kill switch")
+        XCTAssertEqual(moved.ledger, old.ledger, "the move lost the ledger")
+    }
+
+    // Review 1, M-7: the whole move runs inside one hold of the same file
+    // lock a state update takes, so a concurrent settings change in another
+    // process cannot interleave with the copies and deletes.
+    func testMoveHoldsTheStateLock() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        try keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(legacyState())
+        )
+        keychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+
+        let outcome = try await EpochMigration.run(
+            api: keychain.api(),
+            keys: keys.api(),
+            teamID: testTeamID,
+            epoch: 2,
+            lock: RecordingMigrationLock(recorder: recorder)
+        )
+
+        XCTAssertEqual(outcome, .moved(secrets: 1))
+        let events = recorder.recorded()
+        XCTAssertEqual(events.first, "lock", "the move ran before it took the lock")
+        XCTAssertEqual(events.last, "unlock", "the lock was still held when the move returned")
+        XCTAssertEqual(events.filter { $0 == "lock" }.count, 1, "the move took the lock more than once")
+        XCTAssertTrue(
+            events.contains("add:\(testTailnetOne)@\(currentGroup)"),
+            "the move did nothing inside the lock"
         )
     }
 

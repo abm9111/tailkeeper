@@ -43,7 +43,14 @@ do {
 }
 
 do {
-    _ = try EpochMigration.run(api: .live, keys: .live, teamID: teamID, epoch: securityEpoch)
+    let lock = stateUpdateLock(path: try await Wiring.lockFilePath())
+    _ = try await EpochMigration.run(
+        api: .live,
+        keys: .live,
+        teamID: teamID,
+        epoch: securityEpoch,
+        lock: lock
+    )
 } catch {
     FileHandle.standardError.write(Data("approver: the saved settings could not be moved to this epoch\n".utf8))
     exit(1)

@@ -7,6 +7,7 @@ private enum SettingsTestError: Error {
     case authenticationFailed
     case loadFailed
     case saveFailed
+    case keyDeleteFailed
 }
 
 private actor FakeOwner: OwnerAuthenticator {
@@ -380,23 +381,76 @@ final class SettingsTests: XCTestCase {
     }
 
     // A remover that fails leaves the state as it was, and the settings window
-    // gets its own error.
+    // gets its own error. Edited for review 1, M-5: the error case is renamed
+    // to removeIncomplete, because a remover that stopped part way has already
+    // deleted the secrets, so "nothing was changed" would be wrong.
     func testRemoveFailureLeavesStateConfigured() async throws {
         let owner = FakeOwner()
         let state = FakeSettingsState()
-        let remover = FakeRemover(failure: SettingsTestError.saveFailed)
+        let remover = FakeRemover(failure: SettingsTestError.keyDeleteFailed)
         let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         do {
             try await settings.remove()
             XCTFail("a failed Remove was reported as done")
         } catch {
-            XCTAssertEqual(error, .removeFailed)
+            XCTAssertEqual(error, .removeIncomplete)
         }
 
         let saves = await state.saveCount()
         XCTAssertEqual(saves, 0, "a failed Remove wrote the tombstone anyway")
         let saved = await state.snapshot()
         XCTAssertTrue(saved.configured, "a failed Remove left the helper unconfigured")
+    }
+
+    // Review 1, M-5: a tombstone that cannot be saved after the remover ran is
+    // a removal that did not finish, not a change that never happened. The
+    // window must not read it as "nothing was changed".
+    func testRemoveIncompleteWhenTombstoneFails() async throws {
+        let owner = FakeOwner()
+        let state = FakeSettingsState(saveFailure: SettingsTestError.saveFailed)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
+
+        do {
+            try await settings.remove()
+            XCTFail("a tombstone that could not be saved was reported as removed")
+        } catch {
+            XCTAssertEqual(
+                error,
+                .removeIncomplete,
+                "a half removal must not read as a clean remove or as an unsaved settings change"
+            )
+        }
+
+        let calls = await remover.callCount()
+        XCTAssertEqual(calls, 1, "the remover did not run before the tombstone failed")
+        let saves = await state.saveCount()
+        XCTAssertEqual(saves, 0, "a failed tombstone was saved anyway")
+        let saved = await state.snapshot()
+        XCTAssertTrue(saved.configured, "a failed tombstone cleared the configuration")
+    }
+
+    // Review 1, I-6 / M-5: a remover that fails part way — here the key delete
+    // after the secrets went — is an incomplete removal, and the state is
+    // untouched so the helper stays configured rather than claiming the secrets
+    // are gone.
+    func testRemoveIncompleteWhenKeyDeleteFails() async throws {
+        let owner = FakeOwner()
+        let state = FakeSettingsState()
+        let remover = FakeRemover(failure: SettingsTestError.keyDeleteFailed)
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
+
+        do {
+            try await settings.remove()
+            XCTFail("a remover that failed part way was reported as removed")
+        } catch {
+            XCTAssertEqual(error, .removeIncomplete)
+        }
+
+        let saves = await state.saveCount()
+        XCTAssertEqual(saves, 0, "a failed removal wrote the tombstone anyway")
+        let saved = await state.snapshot()
+        XCTAssertTrue(saved.configured, "a failed removal left the helper unconfigured")
     }
 }
