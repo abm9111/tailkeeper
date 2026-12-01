@@ -299,6 +299,56 @@ func TestTheGoAndSwiftSecurityEpochsAgreeThroughOneSource(t *testing.T) {
 	}
 }
 
+// TestTheSignedBuildChecksProfileKeysAsAppleWritesThem holds review 4 D-C2
+// and N-3: build-app.sh reads the profile's entitlement keys the way Apple
+// writes them — the dotted key names escaped in the plutil key paths, the
+// keychain groups read as an array and matched against the team by prefix —
+// instead of grepping the whole profile, where the application identifier
+// alone satisfies the check; and check-bundle-test.sh proves it with a
+// stub-profile run of the owner build (a good profile builds and renders
+// exactly the S0 key list, a wrong application identifier refuses, groups of
+// another team refuse) and with faked codesign displays for the release-mode
+// branches (an Authority other than Developer ID Application refuses, and a
+// Mach-O outside Contents/MacOS refuses).
+func TestTheSignedBuildChecksProfileKeysAsAppleWritesThem(t *testing.T) {
+	build, err := os.ReadFile("../../macos/Approver/scripts/build-app.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(build)
+	for _, want := range []string{
+		`'Entitlements.com\.apple\.application-identifier'`,
+		`'Entitlements.keychain-access-groups'`,
+		`"$team."*)`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("build-app.sh does not read the profile with %s: plutil treats the dots as path separators, so a real-shaped profile fails after the full universal build", want)
+		}
+	}
+	if strings.Contains(text, `grep -q -F "<string>$team."`) {
+		t.Error("build-app.sh still greps the whole profile for the team prefix: the application identifier line alone satisfies it, so a profile whose groups belong to another team builds")
+	}
+	controls, err := os.ReadFile("../../macos/Approver/scripts/check-bundle-test.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctext := string(controls)
+	for _, want := range []string{
+		"write_stub_profile",
+		`bash "$here/build-app.sh" --out`,
+		"the profile's application identifier is not the helper's",
+		"grants no keychain access group under the team",
+		"the rendered entitlements are not exactly the S0 key list",
+		"STUB_CODESIGN_DISPLAY",
+		"Authority=Software Signing",
+		"holds a Mach-O outside Contents/MacOS",
+	} {
+		if !strings.Contains(ctext, want) {
+			t.Errorf("check-bundle-test.sh holds no control naming %s: the owner build's profile checks and the release-mode branches are unproven", want)
+		}
+	}
+}
+
 // TestTheOwnerBuildStaysInsideItsLane holds the review 3 findings the owner's
 // build and notarise scripts must keep: the build happens in a temporary
 // folder the EXIT trap removes with the decoded profile in it (G16), the

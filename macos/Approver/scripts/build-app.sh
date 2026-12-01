@@ -118,13 +118,26 @@ else
 	# Entitlements.application-identifier to take it from.
 	team=$(plutil -extract TeamIdentifier.0 raw -o - "$decoded")
 	[ -n "$team" ] || { echo "build-app.sh: the profile names no team identifier" >&2; exit 1; }
-	identifier=$(plutil -extract Entitlements.com.apple.application-identifier raw -o - "$decoded")
+	# The entitlement keys are read the way Apple writes them (review 4, D-C2):
+	# the dots in their names are escaped, because plutil treats unescaped dots
+	# as path separators and a real-shaped profile has no such path.
+	identifier=$(plutil -extract 'Entitlements.com\.apple\.application-identifier' raw -o - "$decoded") ||
+		{ echo "build-app.sh: the profile names no application identifier entitlement" >&2; exit 1; }
 	[ "$identifier" = "$team.dev.shadow.tailkeeper.approver" ] ||
 		{ echo "build-app.sh: the profile's application identifier is not the helper's" >&2; exit 1; }
-	if ! plutil -convert xml1 -o - "$decoded" | grep -q -F "<string>$team."; then
-		echo "build-app.sh: the profile grants no keychain access group under the team" >&2
-		exit 1
-	fi
+	profile_groups=$(plutil -extract 'Entitlements.keychain-access-groups' json -o - "$decoded") ||
+		{ echo "build-app.sh: the profile grants no keychain access group array" >&2; exit 1; }
+	# A prefix check over the array's entries, never a grep over the whole
+	# profile: the application identifier line alone would satisfy a grep
+	# while the groups themselves belong to another team.
+	group_under_team=false
+	while IFS= read -r group; do
+		case $group in
+		"$team."*) group_under_team=true ;;
+		esac
+	done < <(tr -d '[]" ' <<< "$profile_groups" | tr ',' '\n')
+	$group_under_team ||
+		{ echo "build-app.sh: the profile grants no keychain access group under the team" >&2; exit 1; }
 	cp "$profile" "$bundle/Contents/embedded.provisionprofile"
 	identity="Developer ID Application"
 	sign_args=(--timestamp)

@@ -103,4 +103,221 @@ if bash "$here/check-bundle.sh" --release "$app" >/dev/null 2>&1; then
 fi
 echo "check-bundle-test.sh: the release check refuses an ad-hoc bundle, as it must"
 
+# The owner's build against a stub toolchain (review 4, D-C2): no
+# certificate, no real profile, no real swift — stubs stand in, and
+# build-app.sh must read the profile's entitlement keys the way Apple
+# writes them and refuse a profile of another team. The stub swift copies
+# the ad-hoc bundle's binary, so the rendered entitlements can be read back
+# from the stub-signed bundle.
+write_stub_profile() { # write_stub_profile <file> <team> <app-id team> <group team>
+	cat > "$1" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>TeamIdentifier</key>
+	<array>
+		<string>$2</string>
+	</array>
+	<key>Entitlements</key>
+	<dict>
+		<key>com.apple.application-identifier</key>
+		<string>$3.dev.shadow.tailkeeper.approver</string>
+		<key>com.apple.developer.team-identifier</key>
+		<string>$2</string>
+		<key>keychain-access-groups</key>
+		<array>
+			<string>$4.dev.shadow.tailkeeper.approver.e1</string>
+		</array>
+	</dict>
+</dict>
+</plist>
+PLIST
+}
+stub_bin="$work/stubbin"
+mkdir -p "$stub_bin"
+cat > "$stub_bin/swift" <<'STUB'
+#!/bin/bash
+# Stub swift for the owner-build control: --show-bin-path prints a fixed
+# build folder, any build call copies the given binary into it as approver.
+set -euo pipefail
+for arg in "$@"; do
+	if [ "$arg" = "--show-bin-path" ]; then
+		printf '%s\n' "$STUB_SWIFT_BIN_DIR"
+		exit 0
+	fi
+done
+mkdir -p "$STUB_SWIFT_BIN_DIR"
+cp "$STUB_SWIFT_BINARY" "$STUB_SWIFT_BIN_DIR/approver"
+STUB
+cat > "$stub_bin/security" <<'STUB'
+#!/bin/bash
+# Stub security for the controls: cms -D -i prints the profile named by
+# STUB_SECURITY_PROFILE instead of touching a real one.
+set -euo pipefail
+[ "${1:-}" = "cms" ] || { echo "stub security: only cms is stubbed" >&2; exit 64; }
+cat "$STUB_SECURITY_PROFILE"
+STUB
+cat > "$stub_bin/codesign" <<'STUB'
+#!/bin/bash
+# Stub codesign for the owner-build control: whatever identity
+# build-app.sh asks for, signs ad hoc — the only signing these controls
+# are allowed.
+set -euo pipefail
+entitlements=""
+target=""
+while [ "$#" -gt 0 ]; do
+	case $1 in
+	--entitlements)
+		entitlements=$2
+		shift 2
+		;;
+	--sign)
+		shift 2
+		;;
+	--force | --options | --timestamp | runtime | -)
+		shift
+		;;
+	*)
+		target=$1
+		shift
+		;;
+	esac
+done
+exec /usr/bin/codesign --force -s - --options runtime --entitlements "$entitlements" "$target"
+STUB
+chmod +x "$stub_bin/swift" "$stub_bin/security" "$stub_bin/codesign"
+
+export STUB_SWIFT_BIN_DIR="$work/binout"
+export STUB_SWIFT_BINARY="$app/Contents/MacOS/approver"
+stub_out="$work/stubout"
+good_profile="$work/profile-good.plist"
+write_stub_profile "$good_profile" ABCDE12345 ABCDE12345 ABCDE12345
+if ! out=$(PATH="$stub_bin:$PATH" APPROVER_PROFILE="$good_profile" STUB_SECURITY_PROFILE="$good_profile" \
+	bash "$here/build-app.sh" --out "$stub_out" 2>&1); then
+	die "the owner build refuses a profile in the real key shape: $out"
+fi
+[ -x "$stub_out/tailkeeper Approver.app/Contents/MacOS/approver" ] ||
+	die "the owner build produced no bundle from the stub profile"
+codesign -d --entitlements :- "$stub_out/tailkeeper Approver.app" > "$work/stub.raw" 2>/dev/null
+plutil -convert xml1 -o "$work/stub.plist" "$work/stub.raw"
+stub_keys=$(sed -n 's|^[[:space:]]*<key>\(.*\)</key>|\1|p' "$work/stub.plist" | sort)
+expected_keys=$(printf '%s\n' \
+	com.apple.security.app-sandbox \
+	com.apple.security.network.client \
+	com.apple.application-identifier \
+	com.apple.developer.team-identifier \
+	keychain-access-groups | sort)
+[ "$stub_keys" = "$expected_keys" ] ||
+	die "the rendered entitlements are not exactly the S0 key list"
+stub_app_id=$(/usr/libexec/PlistBuddy -c "Print :com.apple.application-identifier" "$work/stub.plist")
+[ "$stub_app_id" = "ABCDE12345.dev.shadow.tailkeeper.approver" ] ||
+	die "the rendered application identifier does not pair the stub team with the helper"
+echo "check-bundle-test.sh: the owner build renders the S0 entitlement keys from the stub profile"
+
+wrong_identifier="$work/profile-wrong-identifier.plist"
+write_stub_profile "$wrong_identifier" ABCDE12345 ZZZZZZZZZZ ABCDE12345
+if out=$(PATH="$stub_bin:$PATH" APPROVER_PROFILE="$wrong_identifier" STUB_SECURITY_PROFILE="$wrong_identifier" \
+	bash "$here/build-app.sh" --out "$work/stubout2" 2>&1); then
+	die "the owner build accepted a profile whose application identifier is another team's"
+fi
+case $out in
+*"the profile's application identifier is not the helper's"*) ;;
+*) die "the wrong application identifier was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: the owner build refuses a profile whose application identifier is another team's"
+
+other_groups="$work/profile-other-team-groups.plist"
+write_stub_profile "$other_groups" ABCDE12345 ABCDE12345 ZZZZZZZZZZ
+if out=$(PATH="$stub_bin:$PATH" APPROVER_PROFILE="$other_groups" STUB_SECURITY_PROFILE="$other_groups" \
+	bash "$here/build-app.sh" --out "$work/stubout3" 2>&1); then
+	die "the owner build accepted a profile whose keychain groups belong to another team"
+fi
+case $out in
+*"grants no keychain access group under the team"*) ;;
+*) die "the other-team groups were refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: the owner build refuses keychain groups of another team"
+
+# The release-mode branches with a faked codesign display (review 4, N-3,
+# plants W8 and W9): the release check needs a Developer ID signature and a
+# real profile, neither of which may appear here, so the fixture's display
+# comes from a stub codesign -dv and the profile decode from a stub
+# security, while the strict verify, the entitlements and the file list stay
+# real. The fixture carries a made-up team, because the release mode
+# refuses the test team by name.
+release_bin="$work/releasebin"
+mkdir -p "$release_bin"
+cat > "$release_bin/codesign" <<'STUB'
+#!/bin/bash
+# Stub codesign for the release-mode controls: -dv prints the canned
+# display, --verify and everything else pass through to the real codesign.
+set -euo pipefail
+if [ "${1:-}" = "-dv" ] || { [ "${1:-}" = "-d" ] && [ "${2:-}" = "-v" ]; }; then
+	printf '%s\n' "$STUB_CODESIGN_DISPLAY" >&2
+	exit 0
+fi
+exec /usr/bin/codesign "$@"
+STUB
+cp "$stub_bin/security" "$release_bin/security"
+chmod +x "$release_bin/codesign" "$release_bin/security"
+release_app="$work/release-shape.app"
+cp -R "$app" "$release_app"
+release_team=ZZZZZZZZZZ
+printf 'not a profile: the stub security decodes whatever the fixture carries\n' \
+	> "$release_app/Contents/embedded.provisionprofile"
+release_ents="$work/release.entitlements"
+release_groups=""
+while IFS= read -r group; do
+	release_groups="$release_groups		<string>$group</string>
+"
+done < <(approver_epoch_groups "$release_team")
+APPROVER_TEAM="$release_team" APPROVER_GROUPS="$release_groups" awk \
+	'{ gsub(/@TEAM@/, ENVIRON["APPROVER_TEAM"]); gsub(/@GROUPS@/, ENVIRON["APPROVER_GROUPS"]); print }' \
+	"$here/../app/approver.entitlements.in" > "$release_ents"
+codesign --force -s - --options runtime --entitlements "$release_ents" "$release_app" >/dev/null 2>&1
+release_profile="$work/release-profile.plist"
+write_stub_profile "$release_profile" "$release_team" "$release_team" "$release_team"
+good_display=$(cat <<DISPLAY
+Executable=$release_app/Contents/MacOS/approver
+Identifier=dev.shadow.tailkeeper.approver
+Format=Mach-O universal (2 architectures)
+CodeDirectory v=20500 size=4096 flags=0x10000(runtime)
+Authority=Developer ID Application: Fixture (ZZZZZZZZZZ)
+TeamIdentifier=ZZZZZZZZZZ
+DISPLAY
+)
+run_release() { # run_release <display> <app>: the release check under the stub display
+	PATH="$release_bin:$PATH" STUB_CODESIGN_DISPLAY="$1" STUB_SECURITY_PROFILE="$release_profile" \
+		bash "$here/check-bundle.sh" --release "$2" 2>&1
+}
+if ! out=$(run_release "$good_display" "$release_app"); then
+	die "a release-shaped fixture with a Developer ID display does not pass the release check: $out"
+fi
+echo "check-bundle-test.sh: the release control passes with a Developer ID display, as it must"
+
+wrong_authority=$(printf '%s\n' "$good_display" | sed 's/^Authority=Developer ID Application: /Authority=Software Signing: /')
+if out=$(run_release "$wrong_authority" "$release_app"); then
+	die "a release bundle signed by another authority passes the release check"
+fi
+case $out in
+*"not signed with Developer ID Application"*) ;;
+*) die "the other-authority bundle was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a release bundle signed by another authority is refused, as it must be"
+
+macho_app="$work/macho-outside.app"
+cp -R "$release_app" "$macho_app"
+mkdir -p "$macho_app/Contents/Resources"
+cp "$app/Contents/MacOS/approver" "$macho_app/Contents/Resources/sneaky"
+codesign --force -s - --options runtime --entitlements "$release_ents" "$macho_app" >/dev/null 2>&1
+if out=$(run_release "$good_display" "$macho_app"); then
+	die "a release bundle with a Mach-O outside Contents/MacOS passes the release check"
+fi
+case $out in
+*"holds a Mach-O outside Contents/MacOS"*) ;;
+*) die "the stray Mach-O was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a Mach-O outside Contents/MacOS is refused, as it must be"
+
 echo "check-bundle-test.sh: every control behaved"
