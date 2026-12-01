@@ -1,0 +1,200 @@
+// The host loop (ruling B5): one session per launch over the inherited socket.
+// Approve answers hello, reads one approve frame and runs it while watching for
+// cancel or EOF; setup reads one setup frame and answers public_keys or a
+// refused result. A cancel or an EOF cancels the session task, whose reviewer
+// answers .cancelled, and exactly one result frame goes back.
+
+import ApproverCore
+import Foundation
+
+/// What runs one approval: ApprovalSession in the executable, a fake in tests.
+public protocol ApprovalRunner: Sendable {
+    func run(
+        sealed: [UInt8],
+        explainerModelled: Bool,
+        minAssurance: Assurance,
+        peerEpoch: Int
+    ) async -> ApprovalResult
+}
+
+extension ApprovalSession: ApprovalRunner {}
+
+/// What runs one setup: the executable's window-driven session, a fake in
+/// tests. The window collects the paste; the host never sees it.
+public protocol SetupRunner: Sendable {
+    func run(body: SetupBody) async throws(SetupRefusal) -> [(KeyClass, [UInt8])]
+}
+
+/// The whole session over the inherited channel. It is a value: the executable
+/// makes one and calls one method, and the launch ends when it returns.
+public struct HostLoop: Sendable {
+    /// A launch that reached the wire and could not speak it exits 65; a result
+    /// that was written exits 0.
+    public static let wireErrorExitCode: Int32 = 65
+    /// How long one cancel watcher blocks before it checks the session again.
+    private static let cancelSlice: TimeInterval = 0.05
+
+    private let channel: FrameChannel
+    private let epoch: Int
+    private let timeout: TimeInterval
+
+    public init(channel: FrameChannel, epoch: Int, timeout: TimeInterval = 10) {
+        self.channel = channel
+        self.epoch = epoch
+        self.timeout = timeout
+    }
+
+    /// approve runs B5's approval shape: hello in and out, one approve frame,
+    /// one session, one result. A second approve frame, any other frame while
+    /// the session runs, a timeout or an EOF is a wire error.
+    public func approve(with runner: ApprovalRunner) async -> Int32 {
+        do {
+            try handshake()
+            let frame = try channel.read(timeout: timeout)
+            let body = try Messages.decodeApprove(frame)
+            switch await runApproval(body, with: runner) {
+            case let .result(result):
+                try writeResult(result)
+                return 0
+            case .wire:
+                channel.close()
+                return Self.wireErrorExitCode
+            }
+        } catch {
+            channel.close()
+            return Self.wireErrorExitCode
+        }
+    }
+
+    /// setup runs B5's setup shape: hello in and out, one setup frame, then
+    /// public_keys on success or a refused result. A refusal is a result the
+    /// peer reads, not a launch failure, so the launch still exits 0.
+    public func setup(with runner: SetupRunner) async -> Int32 {
+        do {
+            try handshake()
+            let frame = try channel.read(timeout: timeout)
+            let body = try Messages.decodeSetup(frame)
+            let keys: [(KeyClass, [UInt8])]
+            do {
+                keys = try await runner.run(body: body)
+            } catch {
+                try writeResult(Self.setupResult(error))
+                return 0
+            }
+            try channel.write(Messages.publicKeys(keys), timeout: timeout)
+            return 0
+        } catch {
+            channel.close()
+            return Self.wireErrorExitCode
+        }
+    }
+
+    /// handshake reads the peer's hello, refuses an epoch below this helper's,
+    /// and answers with this helper's epoch.
+    private func handshake() throws {
+        let frame = try channel.read(timeout: timeout)
+        let peerEpoch = try Messages.decodeHello(frame)
+        guard peerEpoch >= epoch else { throw HostLoopError.wire }
+        try channel.write(Messages.hello(epoch: epoch), timeout: timeout)
+    }
+
+    /// runApproval races the session against a cancel watcher. Whichever ends
+    /// first decides: a finished session's result is written, and a cancel, an
+    /// EOF or a stray frame cancels the session and returns its .cancelled
+    /// notRun (or a wire error when the channel is gone).
+    private func runApproval(_ body: ApproveBody, with runner: ApprovalRunner) async -> RunOutcome {
+        let box = ResultBox()
+        let session = Task {
+            let result = await runner.run(
+                sealed: body.sealed,
+                explainerModelled: body.explainerModelled,
+                minAssurance: body.minAssurance,
+                peerEpoch: body.epoch
+            )
+            await box.put(result)
+            return result
+        }
+        while true {
+            if let result = await box.take() {
+                session.cancel()
+                _ = await session.value
+                return .result(result)
+            }
+            switch watchForCancel() {
+            case .idle:
+                continue
+            case .cancelled:
+                session.cancel()
+                return .result(await session.value)
+            case .wire:
+                session.cancel()
+                _ = await session.value
+                return .wire
+            }
+        }
+    }
+
+    /// watchForCancel reads one short slice: a cancel frame, a timeout (the
+    /// session keeps running), or a wire error.
+    private func watchForCancel() -> CancelWatch {
+        do {
+            let frame = try channel.read(timeout: Self.cancelSlice)
+            return frame.kind == .cancel ? .cancelled : .wire
+        } catch {
+            if case .timeout = error { return .idle }
+            return .wire
+        }
+    }
+
+    private func writeResult(_ result: ApprovalResult) throws {
+        try channel.write(Messages.result(result, now: Date()), timeout: timeout)
+    }
+
+    /// setupResult turns a setup refusal into the one result frame B5 allows.
+    /// The refusal names are Go's closed set: an epoch refusal keeps its own
+    /// name, a state failure is state_unsaved, and every other step leaves the
+    /// helper not configured.
+    private static func setupResult(_ refusal: SetupRefusal) -> ApprovalResult {
+        ApprovalResult(outcome: .refused(wireRefusal(refusal)), keyClass: nil, signature: nil)
+    }
+
+    private static func wireRefusal(_ refusal: SetupRefusal) -> Refusal {
+        switch refusal {
+        case .epochTooOld:
+            return .epochTooOld
+        case .storeFailed, .stateUnsaved:
+            return .stateUnsaved
+        case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .keysFailed, .testDenied:
+            return .notConfigured
+        }
+    }
+}
+
+/// Why the loop stopped without writing a result.
+private enum HostLoopError: Error {
+    case wire
+}
+
+private enum RunOutcome {
+    case result(ApprovalResult)
+    case wire
+}
+
+private enum CancelWatch {
+    case idle
+    case cancelled
+    case wire
+}
+
+/// The session's result, handed from the child task to the loop's poll.
+private actor ResultBox {
+    private var result: ApprovalResult?
+
+    func put(_ value: ApprovalResult) {
+        result = value
+    }
+
+    func take() -> ApprovalResult? {
+        result
+    }
+}

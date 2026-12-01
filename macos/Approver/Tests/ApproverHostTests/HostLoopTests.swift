@@ -1,0 +1,251 @@
+import CryptoKit
+import Foundation
+import XCTest
+
+@testable import ApproverCore
+@testable import ApproverHost
+
+private enum HostTestError: Error {
+    case peer
+}
+
+private func hostPair() throws -> (FrameChannel, FrameChannel) {
+    var descriptors: [Int32] = [0, 0]
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
+        throw HostTestError.peer
+    }
+    return (FrameChannel(fd: descriptors[0]), FrameChannel(fd: descriptors[1]))
+}
+
+private func approveBody(epoch: Int = 1) -> ApproveBody {
+    ApproveBody(epoch: epoch, explainerModelled: true, minAssurance: .session, sealed: [0x01, 0x02])
+}
+
+private func setupBody(epoch: Int = 1) -> SetupBody {
+    SetupBody(epoch: epoch, tags: ["tag:ci"], tailnetID: "T1234CNTRL")
+}
+
+private struct StaticRunner: ApprovalRunner {
+    let result: ApprovalResult
+
+    func run(
+        sealed: [UInt8],
+        explainerModelled: Bool,
+        minAssurance: Assurance,
+        peerEpoch: Int
+    ) async -> ApprovalResult {
+        _ = sealed
+        _ = explainerModelled
+        _ = minAssurance
+        _ = peerEpoch
+        return result
+    }
+}
+
+/// BlockingRunner stands in for the approval session: it stays suspended until
+/// the host cancels its task, then reports notRun the way the reviewer's
+/// .cancelled answer does.
+private actor BlockingRunner: ApprovalRunner {
+    private var started = false
+    private var sawCancellation = false
+
+    func run(
+        sealed: [UInt8],
+        explainerModelled: Bool,
+        minAssurance: Assurance,
+        peerEpoch: Int
+    ) async -> ApprovalResult {
+        _ = sealed
+        _ = explainerModelled
+        _ = minAssurance
+        _ = peerEpoch
+        started = true
+        let deadline = Date().addingTimeInterval(5)
+        while !Task.isCancelled, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        sawCancellation = Task.isCancelled
+        return ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
+    }
+
+    func hasStarted() -> Bool {
+        started
+    }
+
+    func cancelled() -> Bool {
+        sawCancellation
+    }
+}
+
+private struct StaticSetupRunner: SetupRunner {
+    let keys: [(KeyClass, [UInt8])]
+
+    func run(body: SetupBody) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
+        _ = body
+        return keys
+    }
+}
+
+private struct RefusingSetupRunner: SetupRunner {
+    let refusal: SetupRefusal
+
+    func run(body: SetupBody) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
+        _ = body
+        throw refusal
+    }
+}
+
+private func waitUntilStarted(_ runner: BlockingRunner) async {
+    let deadline = Date().addingTimeInterval(5)
+    while !(await runner.hasStarted()), Date() < deadline {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+}
+
+private func waitUntilCancelled(_ runner: BlockingRunner) async -> Bool {
+    let deadline = Date().addingTimeInterval(5)
+    while !(await runner.cancelled()), Date() < deadline {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return await runner.cancelled()
+}
+
+private func handshake(_ peer: FrameChannel, epoch: Int = 1) throws {
+    try peer.write(Messages.hello(epoch: epoch), timeout: 1)
+    let answer = try peer.read(timeout: 1)
+    XCTAssertEqual(answer, Messages.hello(epoch: epoch))
+}
+
+final class HostLoopTests: XCTestCase {
+    func testHelloThenApproveWritesOneResult() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let result = ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
+        async let code = loop.approve(with: StaticRunner(result: result))
+
+        try handshake(peer)
+        try peer.write(Messages.approve(approveBody()), timeout: 1)
+        let reply = try peer.read(timeout: 1)
+        let decoded = try Messages.decodeResult(reply)
+        XCTAssertEqual(decoded.outcome, "not_run")
+        XCTAssertNil(decoded.keyClass)
+        XCTAssertNil(decoded.signature)
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+
+        do {
+            _ = try peer.read(timeout: 0.2)
+            XCTFail("the host wrote a second frame")
+        } catch {
+            XCTAssertEqual(error as? ChannelError, .timeout, "the host sent more than one result")
+        }
+    }
+
+    func testOldEpochHelloRefused() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 2, timeout: 1)
+        async let code = loop.approve(with: StaticRunner(
+            result: ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
+        ))
+        try peer.write(Messages.hello(epoch: 1), timeout: 1)
+        let exitCode = await code
+        XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
+    }
+
+    func testCancelCancelsRunnerAndReportsNotRun() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let runner = BlockingRunner()
+        async let code = loop.approve(with: runner)
+
+        try handshake(peer)
+        try peer.write(Messages.approve(approveBody()), timeout: 1)
+        await waitUntilStarted(runner)
+        try peer.write(Messages.cancel(), timeout: 1)
+        let reply = try peer.read(timeout: 3)
+        let decoded = try Messages.decodeResult(reply)
+        XCTAssertEqual(decoded.outcome, "not_run")
+        XCTAssertNil(decoded.signature)
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        let cancelled = await runner.cancelled()
+        XCTAssertTrue(cancelled, "a cancel frame did not cancel the session")
+    }
+
+    func testEOFCancelsRunner() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let runner = BlockingRunner()
+        async let code = loop.approve(with: runner)
+
+        try handshake(peer)
+        try peer.write(Messages.approve(approveBody()), timeout: 1)
+        await waitUntilStarted(runner)
+        peer.close()
+
+        let exitCode = await code
+        XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
+        let cancelled = await waitUntilCancelled(runner)
+        XCTAssertTrue(cancelled, "EOF did not cancel the session")
+    }
+
+    func testSecondApproveIsWireError() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let runner = BlockingRunner()
+        async let code = loop.approve(with: runner)
+
+        try handshake(peer)
+        try peer.write(Messages.approve(approveBody()), timeout: 1)
+        await waitUntilStarted(runner)
+        try peer.write(Messages.approve(approveBody()), timeout: 1)
+
+        let exitCode = await code
+        XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
+        let cancelled = await waitUntilCancelled(runner)
+        XCTAssertTrue(cancelled, "a second approve frame did not cancel the session")
+    }
+
+    func testHelloTimeout() async throws {
+        let (host, _) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 0.15)
+        let code = await loop.approve(with: StaticRunner(
+            result: ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
+        ))
+        XCTAssertEqual(code, HostLoop.wireErrorExitCode)
+    }
+
+    func testSetupRepliesPublicKeys() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let passcodePoint = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        let biometricPoint = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        let keys: [(KeyClass, [UInt8])] = [(.passcode, passcodePoint), (.biometric, biometricPoint)]
+        async let code = loop.setup(with: StaticSetupRunner(keys: keys))
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        let reply = try peer.read(timeout: 1)
+        let decoded = try Messages.decodePublicKeys(reply)
+        XCTAssertEqual(decoded.map { $0.0 }, [.passcode, .biometric])
+        XCTAssertEqual(decoded.map { $0.1 }, [passcodePoint, biometricPoint])
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+    }
+
+    func testSetupRefusalRepliesRefusedResult() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        async let code = loop.setup(with: RefusingSetupRunner(refusal: .epochTooOld))
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        let reply = try peer.read(timeout: 1)
+        let decoded = try Messages.decodeResult(reply)
+        XCTAssertEqual(decoded.outcome, "refused")
+        XCTAssertEqual(decoded.refusal, "epoch_too_old")
+        XCTAssertNil(decoded.signature)
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+    }
+}
