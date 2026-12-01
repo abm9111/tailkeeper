@@ -1,0 +1,122 @@
+import ApproverCore
+import Foundation
+import Security
+import XCTest
+
+@testable import ApproverPlatform
+
+private let testTeamID = "ABCDE12345"
+
+/// One ordered list of what Remove did, shared by the two fakes.
+private final class RemoveRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+
+    func note(_ entry: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.append(entry)
+    }
+
+    func recorded() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+}
+
+/// The Keychain as Remove sees it: the secret delete records one event, and
+/// every write is refused, because Remove never writes.
+private final class RemoveKeychain: @unchecked Sendable {
+    private let recorder: RemoveRecorder
+    private let deleteStatus: OSStatus
+
+    init(recorder: RemoveRecorder, deleteStatus: OSStatus = errSecSuccess) {
+        self.recorder = recorder
+        self.deleteStatus = deleteStatus
+    }
+
+    func api() -> KeychainAPI {
+        KeychainAPI(
+            add: { _ in errSecUnimplemented },
+            copyMatching: { _ in (errSecItemNotFound, nil) },
+            update: { _, _ in errSecUnimplemented },
+            delete: { query in
+                if (query[kSecAttrService as String] as? String) == KeychainNames.clientService {
+                    self.recorder.note("secret")
+                }
+                return self.deleteStatus
+            }
+        )
+    }
+}
+
+/// The Secure Enclave as Remove sees it: no key is ever created or signed, and
+/// each delete records the class it removed.
+private final class RemoveKeys: @unchecked Sendable {
+    private let recorder: RemoveRecorder
+    private let statuses: [String: OSStatus]
+
+    init(recorder: RemoveRecorder, statuses: [String: OSStatus] = [:]) {
+        self.recorder = recorder
+        self.statuses = statuses
+    }
+
+    func api() -> KeyAPI {
+        KeyAPI(
+            create: { _, _, _ in throw EnclaveError.keyMissing },
+            exists: { _, _ in false },
+            sign: { _, _, _, _ in throw EnclaveError.keyMissing },
+            delete: { tag, _ in
+                let suffix = tag.split(separator: ".").last.map(String.init) ?? tag
+                self.recorder.note(suffix)
+                return self.statuses[suffix] ?? errSecSuccess
+            }
+        )
+    }
+}
+
+final class RemoveTests: XCTestCase {
+    private func remover(
+        recorder: RemoveRecorder,
+        keys: RemoveKeys,
+        deleteStatus: OSStatus = errSecSuccess
+    ) -> LiveRemover {
+        let secrets = KeychainSecretStore(
+            teamID: testTeamID,
+            api: RemoveKeychain(recorder: recorder, deleteStatus: deleteStatus).api()
+        )
+        let signer = SecureEnclaveSigner(
+            teamID: testTeamID,
+            box: ApprovalContextBox(),
+            api: keys.api(),
+            canEvaluateBiometrics: { false }
+        )
+        return LiveRemover(secrets: secrets, signer: signer)
+    }
+
+    // Ruling B8: every write client goes first, then both keys of this epoch.
+    func testRemovesSecretsThenKeys() async throws {
+        let recorder = RemoveRecorder()
+        let keys = RemoveKeys(recorder: recorder)
+
+        try await remover(recorder: recorder, keys: keys).removeAll()
+
+        XCTAssertEqual(recorder.recorded(), ["secret", "key-b", "key-p"])
+    }
+
+    // A key the Secure Enclave refuses to delete is a failed Remove, not a
+    // silent one; the secret is already gone.
+    func testKeyDeleteFailureThrows() async throws {
+        let recorder = RemoveRecorder()
+        let keys = RemoveKeys(recorder: recorder, statuses: ["key-b": errSecAuthFailed])
+
+        do {
+            try await remover(recorder: recorder, keys: keys).removeAll()
+            XCTFail("a failed key delete was reported as removed")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .status(errSecAuthFailed))
+        }
+        XCTAssertEqual(recorder.recorded(), ["secret", "key-b", "key-p"])
+    }
+}

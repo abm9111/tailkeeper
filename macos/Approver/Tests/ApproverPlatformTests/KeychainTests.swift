@@ -856,4 +856,53 @@ final class KeychainTests: XCTestCase {
             "an update leaked the lock descriptor it opened"
         )
     }
+
+    // Ruling B8: Remove deletes every write client of this helper in one call,
+    // and the query names no account.
+    func testRemoveAllQueryHasNoAccount() async throws {
+        let fake = FakeKeychain()
+        fake.forceDelete(errSecSuccess)
+        let store = KeychainSecretStore(teamID: testTeamID, api: fake.api())
+        try await store.removeAll()
+
+        let deletions = fake.deleted()
+        XCTAssertEqual(deletions.count, 1)
+        assertDictionary(
+            deletions[0],
+            equals: [
+                kSecClass as String: kSecClassGenericPassword as String,
+                kSecAttrService as String: KeychainNames.clientService,
+                kSecAttrAccessGroup as String: testGroup,
+                kSecUseDataProtectionKeychain as String: true,
+            ],
+            "the remove-all query"
+        )
+        XCTAssertNil(deletions[0][kSecAttrAccount as String], "the remove-all query named an account")
+        XCTAssertNil(deletions[0][kSecAttrAccessible as String])
+        XCTAssertNil(deletions[0][kSecAttrSynchronizable as String])
+    }
+
+    func testRemoveAllNotFoundIsSuccess() async throws {
+        let fake = FakeKeychain()
+        fake.forceDelete(errSecItemNotFound)
+        let store = KeychainSecretStore(teamID: testTeamID, api: fake.api())
+        do {
+            try await store.removeAll()
+        } catch {
+            XCTFail("removing no client threw \(error)")
+        }
+        XCTAssertEqual(fake.deleted().count, 1)
+    }
+
+    func testRemoveAllOtherStatusThrows() async throws {
+        let fake = FakeKeychain()
+        fake.forceDelete(errSecAuthFailed)
+        let store = KeychainSecretStore(teamID: testTeamID, api: fake.api())
+        do {
+            try await store.removeAll()
+            XCTFail("a failing remove-all was reported as removed")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .status(errSecAuthFailed))
+        }
+    }
 }

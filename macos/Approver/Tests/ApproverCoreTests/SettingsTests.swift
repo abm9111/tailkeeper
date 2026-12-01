@@ -86,11 +86,42 @@ private actor FakeSettingsState: StateStore {
     }
 }
 
+/// A remover that records how often it ran and whether the owner had already
+/// been asked when it did.
+private actor FakeRemover: Remover {
+    private let failure: Error?
+    private let owner: FakeOwner?
+    private var calls = 0
+    private var ownerAsked = false
+
+    init(failure: Error? = nil, owner: FakeOwner? = nil) {
+        self.failure = failure
+        self.owner = owner
+    }
+
+    func removeAll() async throws {
+        calls += 1
+        if let owner {
+            ownerAsked = await owner.recordedReasons().contains(Settings.removeReason)
+        }
+        if let failure { throw failure }
+    }
+
+    func callCount() -> Int {
+        calls
+    }
+
+    func askedOwnerFirst() -> Bool {
+        ownerAsked
+    }
+}
+
 final class SettingsTests: XCTestCase {
     func testEnablingOptInAsksWithWarning() async throws {
         let owner = FakeOwner()
         let state = FakeSettingsState()
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         try await settings.setPasswordAsPresence(true)
 
@@ -107,7 +138,8 @@ final class SettingsTests: XCTestCase {
     func testEnablingOptInRefusedWithoutAuthentication() async throws {
         let owner = FakeOwner(failure: SettingsTestError.authenticationFailed)
         let state = FakeSettingsState()
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         do {
             try await settings.setPasswordAsPresence(true)
@@ -127,7 +159,8 @@ final class SettingsTests: XCTestCase {
         initial.passwordAsPresence = true
         let owner = FakeOwner()
         let state = FakeSettingsState(initial)
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         try await settings.setPasswordAsPresence(false)
 
@@ -142,7 +175,8 @@ final class SettingsTests: XCTestCase {
         initial.killSwitch = true
         let owner = FakeOwner()
         let state = FakeSettingsState(initial)
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
         let before = try await settings.current()
         XCTAssertFalse(before.changesEnabled)
 
@@ -159,7 +193,8 @@ final class SettingsTests: XCTestCase {
     func testKillSwitchOnNeverAsks() async throws {
         let owner = FakeOwner()
         let state = FakeSettingsState()
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         try await settings.setChangesEnabled(false)
 
@@ -174,7 +209,8 @@ final class SettingsTests: XCTestCase {
     func testLoadFailureIsStateUnavailable() async throws {
         let owner = FakeOwner()
         let state = FakeSettingsState(loadFailure: SettingsTestError.loadFailed)
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         do {
             try await settings.setPasswordAsPresence(false)
@@ -195,7 +231,8 @@ final class SettingsTests: XCTestCase {
     func testSaveFailureIsStateUnsaved() async throws {
         let owner = FakeOwner()
         let state = FakeSettingsState(saveFailure: SettingsTestError.saveFailed)
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         do {
             try await settings.setPasswordAsPresence(false)
@@ -212,7 +249,8 @@ final class SettingsTests: XCTestCase {
         initial.killSwitch = true
         let owner = FakeOwner(failure: SettingsTestError.authenticationFailed)
         let state = FakeSettingsState(initial)
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         do {
             try await settings.setChangesEnabled(true)
@@ -233,7 +271,8 @@ final class SettingsTests: XCTestCase {
     func testOptInChangeDuringAuthenticationKeepsConcurrentLedger() async throws {
         let state = FakeSettingsState()
         let owner = RacingOwner(state: state)
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         try await settings.setPasswordAsPresence(true)
 
@@ -254,7 +293,8 @@ final class SettingsTests: XCTestCase {
         initial.passwordAsPresence = true
         let owner = FakeOwner()
         let state = FakeSettingsState(initial)
-        let settings = SettingsSession(owner: owner, state: state)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
 
         try await settings.setPasswordAsPresence(true)
 
@@ -262,5 +302,101 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(reasons, [Settings.enablePasswordAsPresenceReason])
         let saves = await state.saveCount()
         XCTAssertEqual(saves, 1)
+    }
+
+    // Ruling B8: Remove asks the owner before it deletes anything.
+    func testRemoveAsksOwnerFirst() async throws {
+        let owner = FakeOwner()
+        let state = FakeSettingsState()
+        let remover = FakeRemover(owner: owner)
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
+
+        try await settings.remove()
+
+        let reasons = await owner.recordedReasons()
+        XCTAssertEqual(reasons, [Settings.removeReason])
+        let calls = await remover.callCount()
+        XCTAssertEqual(calls, 1)
+        let askedFirst = await remover.askedOwnerFirst()
+        XCTAssertTrue(askedFirst, "the remover ran before the owner was asked")
+    }
+
+    // A refused sheet deletes nothing and saves nothing.
+    func testRemoveNotAuthenticatedChangesNothing() async throws {
+        let owner = FakeOwner(failure: SettingsTestError.authenticationFailed)
+        let state = FakeSettingsState()
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
+
+        do {
+            try await settings.remove()
+            XCTFail("a failed authentication must not remove anything")
+        } catch {
+            XCTAssertEqual(error, .notAuthenticated)
+        }
+
+        let calls = await remover.callCount()
+        XCTAssertEqual(calls, 0, "the remover ran without the owner's sheet")
+        let saves = await state.saveCount()
+        XCTAssertEqual(saves, 0, "a refused authentication saves nothing")
+        let saved = await state.snapshot()
+        XCTAssertTrue(saved.configured)
+    }
+
+    // Ruling B8: the tombstone keeps the ledger, epoch, kill switch and limits;
+    // it clears the configuration and the opt-in (M-7).
+    func testRemoveTombstonesAfterRemover() async throws {
+        var initial = HelperState()
+        initial.ledger.append(
+            LedgerEntry(
+                planID: "plan-0123456789abcdef",
+                sealedSHA256Hex: String(repeating: "ab", count: 32),
+                at: Date(timeIntervalSince1970: 1_700_000_000),
+                keyClass: .biometric,
+                outcome: "applied"
+            )
+        )
+        initial.highestEpoch = 2
+        initial.killSwitch = true
+        initial.configured = true
+        initial.passwordAsPresence = true
+        var limited = initial.limits
+        try limited.begin(now: Date(timeIntervalSince1970: 1_700_000_000))
+        initial.limits = limited
+        let owner = FakeOwner()
+        let state = FakeSettingsState(initial)
+        let remover = FakeRemover()
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
+
+        try await settings.remove()
+
+        let saved = await state.snapshot()
+        XCTAssertFalse(saved.configured, "the helper is still configured after Remove")
+        XCTAssertFalse(saved.passwordAsPresence, "the opt-in survived Remove")
+        XCTAssertEqual(saved.ledger, initial.ledger, "the ledger was lost")
+        XCTAssertEqual(saved.highestEpoch, initial.highestEpoch, "the epoch was lost")
+        XCTAssertTrue(saved.killSwitch, "the kill switch was lost")
+        XCTAssertEqual(saved.limits, initial.limits, "the limits were lost")
+    }
+
+    // A remover that fails leaves the state as it was, and the settings window
+    // gets its own error.
+    func testRemoveFailureLeavesStateConfigured() async throws {
+        let owner = FakeOwner()
+        let state = FakeSettingsState()
+        let remover = FakeRemover(failure: SettingsTestError.saveFailed)
+        let settings = SettingsSession(owner: owner, state: state, remover: remover)
+
+        do {
+            try await settings.remove()
+            XCTFail("a failed Remove was reported as done")
+        } catch {
+            XCTAssertEqual(error, .removeFailed)
+        }
+
+        let saves = await state.saveCount()
+        XCTAssertEqual(saves, 0, "a failed Remove wrote the tombstone anyway")
+        let saved = await state.snapshot()
+        XCTAssertTrue(saved.configured, "a failed Remove left the helper unconfigured")
     }
 }

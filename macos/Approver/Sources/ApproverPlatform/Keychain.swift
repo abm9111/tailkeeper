@@ -116,6 +116,17 @@ private enum KeychainQuery {
         query[kSecMatchLimit as String] = kSecMatchLimitOne as String
         return query
     }
+
+    /// deleteAll matches every generic-password item of a service in a group.
+    /// It names no account, because Remove deletes whatever tailnets stored.
+    static func deleteAll(service: String, group: String) -> [String: any Sendable] {
+        [
+            kSecClass as String: kSecClassGenericPassword as String,
+            kSecAttrService as String: service,
+            kSecAttrAccessGroup as String: group,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+    }
 }
 
 /// The three operations both stores share, written once so the update-then-add
@@ -449,5 +460,20 @@ public struct KeychainSecretStore: SecretStore, Sendable {
             account: tailnetID,
             group: KeychainStore.group(teamID: teamID)
         )
+    }
+
+    /// removeAll deletes every write client this helper stored (ruling B8).
+    /// The query names no account, so one call covers every tailnet, and an
+    /// empty service is still a success.
+    public func removeAll() async throws {
+        let status = api.delete(
+            KeychainQuery.deleteAll(
+                service: KeychainNames.clientService,
+                group: KeychainStore.group(teamID: teamID)
+            )
+        )
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError.status(status)
+        }
     }
 }

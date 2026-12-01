@@ -12,11 +12,20 @@ public protocol OwnerAuthenticator: Sendable {
     func authenticateOwner(reason: String) async throws
 }
 
+/// What Remove deletes (S2b supplies the Keychain and the Secure Enclave;
+/// tests supply a fake).
+public protocol Remover: Sendable {
+    func removeAll() async throws
+}
+
 /// Why a settings change did not happen.
 public enum SettingsError: Error, Equatable {
     case notAuthenticated
     case stateUnavailable
     case stateUnsaved
+    /// removeFailed is a Remove whose deletion failed: the state is untouched,
+    /// so the helper stays configured rather than claiming a half removal.
+    case removeFailed
 }
 
 /// The texts the settings window shows and the system sheet carries. The
@@ -26,6 +35,7 @@ public enum Settings {
     public static let passwordAsPresenceWarning = "Anyone who knows or phishes this Mac's password can then approve widening and irreversible changes."
     public static let enablePasswordAsPresenceReason = "turn on: the Mac password counts as presence on this Mac. " + Settings.passwordAsPresenceWarning
     public static let enableChangesReason = "turn changes back on"
+    public static let removeReason = "remove tailkeeper changes from this Mac"
 }
 
 /// One settings change over the helper's saved state. It is an actor so two
@@ -38,10 +48,28 @@ public enum Settings {
 public actor SettingsSession {
     private let owner: OwnerAuthenticator
     private let state: StateStore
+    private let remover: Remover
 
-    public init(owner: OwnerAuthenticator, state: StateStore) {
+    public init(owner: OwnerAuthenticator, state: StateStore, remover: Remover) {
         self.owner = owner
         self.state = state
+        self.remover = remover
+    }
+
+    /// remove is B8: the owner authenticates, every stored secret and both keys
+    /// go, and only then does the state update leave the tombstone. A failed
+    /// removal throws removeFailed before the state is touched, so the helper
+    /// stays configured instead of pretending the secrets are gone.
+    public func remove() async throws(SettingsError) {
+        try await authenticate(Settings.removeReason)
+        do {
+            try await remover.removeAll()
+        } catch {
+            throw .removeFailed
+        }
+        try await change { helper in
+            helper.tombstone()
+        }
     }
 
     public func setPasswordAsPresence(_ on: Bool) async throws(SettingsError) {
