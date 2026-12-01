@@ -50,7 +50,8 @@ public enum SetupRefusal: Error, Equatable {
 /// un-narrowed request, prove the narrowed grant, store the secret, create the
 /// keys, sign one test message per created key class, then mark the helper
 /// configured. Any failure after the store removes the secret and the keys it
-/// created. It is an actor, and the inProgress flag makes the claim true even
+/// created — a thrown refusal or a cancelled task alike (review 4, D-I1).
+/// It is an actor, and the inProgress flag makes the claim true even
 /// across the awaits (review 2, M2): a second run while one is running refuses
 /// instead of interleaving.
 public actor SetupSession {
@@ -99,7 +100,11 @@ public actor SetupSession {
     /// run is B7's order. The paste is validated before anything else runs, the
     /// epoch and the configured gate are checked before the owner is asked, and
     /// the client's own scope is checked before the secret is stored, so an
-    /// over-scoped client never leaves a credential behind.
+    /// over-scoped client never leaves a credential behind. A cancelled task —
+    /// the window close, Go's cancel, the EOF or the setup bound — answers the
+    /// cancelled refusal at the await it is parked in (review 4, D-I1), and
+    /// once the secret is stored a cancellation undoes exactly like a thrown
+    /// refusal.
     public func run(
         body: SetupBody,
         clientID: String,
@@ -109,11 +114,15 @@ public actor SetupSession {
         inProgress = true
         defer { inProgress = false }
         let paste = try Self.paste(clientID: clientID, secret: secret)
+        try Self.checkCancelled()
         let helper = try await currentState()
+        try Self.checkCancelled()
         try checkEpoch(body.epoch, helper: helper)
         guard !helper.configured else { throw .alreadyConfigured }
 
+        try Self.checkCancelled()
         try await authenticateOwner()
+        try Self.checkCancelled()
 
         // Review 2, I3: two token requests. The probe asks the endpoint what
         // the client itself may do, with no scope and no tags; only a client
@@ -124,13 +133,41 @@ public actor SetupSession {
         // refuses here and fails closed.
         let probe = try await requestScopeProbe(paste)
         guard probe.scope == TailscaleClient.writeScope else { throw .overScoped }
+        try Self.checkCancelled()
         let grant = try await requestGrant(body: body, paste: paste)
         guard grant.scope == TailscaleClient.writeScope else { throw .overScoped }
 
+        try Self.checkCancelled()
         try await storeSecret(paste, tailnetID: body.tailnetID)
-        let created = try await createKeys(tailnetID: body.tailnetID)
-        try await proveKeys(tailnetID: body.tailnetID, created: created)
-        try await markConfigured(epoch: body.epoch, tailnetID: body.tailnetID)
+        try Self.checkCancelled()
+        // From here every failure — a thrown refusal or a cancellation —
+        // undoes the secret and the keys, in exactly one place.
+        do {
+            let created = try await keyedSteps(epoch: body.epoch, tailnetID: body.tailnetID)
+            return created
+        } catch {
+            await undo(tailnetID: body.tailnetID)
+            throw error
+        }
+    }
+
+    /// checkCancelled turns a cancelled task into the cancelled refusal at
+    /// every await boundary (review 4, D-I1): a cancel must stop the run
+    /// between steps, not after the next one.
+    private static func checkCancelled() throws(SetupRefusal) {
+        if Task.isCancelled {
+            throw SetupRefusal.cancelled
+        }
+    }
+
+    /// keyedSteps is the part of setup that runs after the secret is stored:
+    /// create the keys, prove each created key class with one test approval,
+    /// then mark the helper configured. run's catch undoes whatever these
+    /// steps stored or created.
+    private func keyedSteps(epoch: Int, tailnetID: String) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
+        let created = try createKeys()
+        try await proveKeys(tailnetID: tailnetID, created: created)
+        try await markConfigured(epoch: epoch, tailnetID: tailnetID)
         return created
     }
 
@@ -139,6 +176,7 @@ public actor SetupSession {
         do {
             return try await state.load()
         } catch {
+            try Self.checkCancelled()
             throw .stateUnsaved
         }
     }
@@ -154,6 +192,7 @@ public actor SetupSession {
         do {
             try await owner.authenticateOwner(reason: Self.setupReason)
         } catch {
+            try Self.checkCancelled()
             throw .notAuthenticated
         }
     }
@@ -162,6 +201,7 @@ public actor SetupSession {
         do {
             return try await tailscale.scopeProbe(clientID: paste.clientID, secret: paste.secret)
         } catch {
+            try Self.checkCancelled()
             throw .tokenFailed
         }
     }
@@ -175,6 +215,7 @@ public actor SetupSession {
                 tags: body.tags
             )
         } catch {
+            try Self.checkCancelled()
             throw .tokenFailed
         }
     }
@@ -183,15 +224,15 @@ public actor SetupSession {
         do {
             try await secrets.store(tailnetID: tailnetID, clientID: paste.clientID, secret: paste.secret)
         } catch {
+            try Self.checkCancelled()
             throw .storeFailed
         }
     }
 
-    private func createKeys(tailnetID: String) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
+    private func createKeys() throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
         do {
             return try keys.createKeys(biometric: auth.touchIDAvailable)
         } catch {
-            await undo(tailnetID: tailnetID)
             throw .keysFailed
         }
     }
@@ -202,25 +243,34 @@ public actor SetupSession {
     /// Key B signs behind the biometric-only sheet it was created with; key P
     /// behind the passcode-only one. A denied sheet, an answered class that is
     /// not the one asked for, a signature that does not verify and any other
-    /// failure all undo the setup.
+    /// failure refuses as testDenied or proofFailed; a cancellation answers
+    /// cancelled at the await it is parked in (review 4, D-I1). run undoes
+    /// whatever these steps stored or created.
     private func proveKeys(tailnetID: String, created: [(KeyClass, [UInt8])]) async throws(SetupRefusal) {
         let message = Self.testMessage(tailnetID: tailnetID)
-        do {
-            for (keyClass, publicKey) in created {
-                let requirement: Requirement = keyClass == .biometric ? .biometricOnly : .passcodeOnly
-                let answered = try await auth.approve(reason: Self.setupReason, requirement: requirement)
-                guard answered == keyClass else { throw SetupRefusal.proofFailed }
-                let signature = try await signer.sign(message, keyClass: answered)
-                guard Self.verifies(signature, message: message, publicKey: publicKey) else {
-                    throw SetupRefusal.proofFailed
-                }
+        for (keyClass, publicKey) in created {
+            try Self.checkCancelled()
+            let requirement: Requirement = keyClass == .biometric ? .biometricOnly : .passcodeOnly
+            let answered: KeyClass
+            do {
+                answered = try await auth.approve(reason: Self.setupReason, requirement: requirement)
+            } catch {
+                try Self.checkCancelled()
+                throw SetupRefusal.testDenied
             }
-        } catch let refusal as SetupRefusal {
-            await undo(tailnetID: tailnetID)
-            throw refusal
-        } catch {
-            await undo(tailnetID: tailnetID)
-            throw .testDenied
+            try Self.checkCancelled()
+            guard answered == keyClass else { throw SetupRefusal.proofFailed }
+            let signature: [UInt8]
+            do {
+                signature = try await signer.sign(message, keyClass: answered)
+            } catch {
+                try Self.checkCancelled()
+                throw SetupRefusal.testDenied
+            }
+            try Self.checkCancelled()
+            guard Self.verifies(signature, message: message, publicKey: publicKey) else {
+                throw SetupRefusal.proofFailed
+            }
         }
     }
 
@@ -239,21 +289,26 @@ public actor SetupSession {
     /// markConfigured is the last step: the helper becomes configured only after
     /// the test approvals succeeded, and a state that cannot be saved undoes the
     /// secret and the keys rather than leaving a configured-looking failure.
+    /// The cancelled task is checked before the save, so a close that arrived
+    /// during the proofs cannot configure a helper whose undo is next; once the
+    /// save succeeded the run is complete and reports its keys.
     private func markConfigured(epoch: Int, tailnetID: String) async throws(SetupRefusal) {
+        try Self.checkCancelled()
         do {
             try await state.update { helper in
                 helper.configured = true
                 helper.highestEpoch = max(helper.highestEpoch, min(epoch, securityEpoch))
             }
         } catch {
-            await undo(tailnetID: tailnetID)
             throw .stateUnsaved
         }
     }
 
-    /// undo removes the secret first, then the keys. A removal that fails is not
-    /// retried here: the refusal already tells the owner setup failed, and the
-    /// settings window's Remove is the way to clear anything left behind.
+    /// undo removes the secret first, then the keys, on a thrown refusal or a
+    /// cancellation after the secret was stored (review 4, D-I1). A removal
+    /// that fails is not retried here: the refusal already tells the owner
+    /// setup failed, and the settings window's Remove is the way to clear
+    /// anything left behind.
     private func undo(tailnetID: String) async {
         try? await secrets.remove(tailnetID: tailnetID)
         keys.deleteKeys()

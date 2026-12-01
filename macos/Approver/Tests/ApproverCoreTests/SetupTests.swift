@@ -301,21 +301,64 @@ private actor SetupGate {
     }
 }
 
+/// SetupCancelGate holds an await until a test releases it and honours
+/// cancellation: a holder cancelled while parked resumes throwing
+/// CancellationError, the way the real policy evaluator behaves after the
+/// fix round (review 4, D-I5's live probe is the acceptance-only twin).
+private actor SetupCancelGate {
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var cancelled = false
+    private(set) var holdCount = 0
+
+    func hold() async throws {
+        holdCount += 1
+        if cancelled { throw CancellationError() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (held: CheckedContinuation<Void, Error>) in
+                continuation = held
+            }
+        } onCancel: { [weak self] in
+            Task { await self?.cancelHeld() }
+        }
+    }
+
+    private func cancelHeld() {
+        cancelled = true
+        continuation?.resume(throwing: CancellationError())
+        continuation = nil
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 private actor SetupTransport: Transport {
     private var responses: [HTTPResponse]
     private let log: SetupEventLog?
     private let gate: SetupGate?
+    private let cancelGate: SetupCancelGate?
     private var requests: [HTTPRequest] = []
 
-    init(_ responses: [HTTPResponse], log: SetupEventLog? = nil, gate: SetupGate? = nil) {
+    init(
+        _ responses: [HTTPResponse],
+        log: SetupEventLog? = nil,
+        gate: SetupGate? = nil,
+        cancelGate: SetupCancelGate? = nil
+    ) {
         self.responses = responses
         self.log = log
         self.gate = gate
+        self.cancelGate = cancelGate
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         requests.append(request)
         log?.append("token")
+        if requests.count == 1, let cancelGate {
+            try await cancelGate.hold()
+        }
         if requests.count == 1, let gate {
             await gate.hold()
         }
@@ -877,5 +920,37 @@ final class SetupTests: XCTestCase {
         XCTAssertEqual(stored.first?.secret, setupSecret)
         let removed = await secrets.removedTailnets()
         XCTAssertEqual(removed, [setupTailnetID], "the undo removed another tailnet's secret")
+    }
+
+    /// Review 4, D-I1, session side: a cancelled run answers the cancelled
+    /// refusal at the await it is parked in — before the secret is stored,
+    /// nothing is stored and no key is created.
+    func testCancellationDuringTheProbeRefusesCancelledAndStoresNothing() async throws {
+        let cancelGate = SetupCancelGate()
+        let secrets = SetupSecrets()
+        let keys = SetupKeyMaker(proof: SetupProofKeys())
+        let state = SetupStateStore(unconfiguredState())
+        let transport = SetupTransport(probeThenGrantResponses(), cancelGate: cancelGate)
+        let session = makeSetupSession(transport: transport, keys: keys, secrets: secrets, state: state)
+
+        let run = Task { try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret) }
+        let deadline = Date().addingTimeInterval(5)
+        while await cancelGate.holdCount < 1, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        run.cancel()
+
+        var refusal: SetupRefusal?
+        do {
+            _ = try await run.value
+        } catch {
+            refusal = error as? SetupRefusal
+        }
+        XCTAssertEqual(refusal, .cancelled, "a cancelled setup did not answer the cancelled refusal")
+        let stored = await secrets.storedCredentials()
+        XCTAssertTrue(stored.isEmpty, "a cancelled setup stored the secret anyway")
+        XCTAssertEqual(keys.deleteCount(), 0, "a cancelled setup deleted keys it never created")
+        let configured = await state.snapshot().configured
+        XCTAssertFalse(configured, "a cancelled setup configured the helper")
     }
 }

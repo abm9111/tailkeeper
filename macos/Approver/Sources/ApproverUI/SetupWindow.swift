@@ -2,24 +2,34 @@
 // NSSecureTextField (secure event input), the clipboard warning is stated in
 // the window, and a paste landing in either field clears the pasteboard at
 // once through the model's paste hook. The fields report their edits through
-// the control-text delegate, because a text field is edited through its field
-// editor: the delegate is the one hook the paste always passes.
+// the field editor's text view delegate, because a text field is edited
+// through its field editor and only the delegate's should-change hook carries
+// the text an edit inserts — which is what tells a paste from a keystroke,
+// even when the paste replaces the whole field (review 4, D-I2). Showing the
+// window activates the app through the injected activator (review 4, D-I5).
 
 import AppKit
 import ApproverCore
 import Foundation
 
 @MainActor
-public final class SetupWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
+public final class SetupWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate,
+    NSTextViewDelegate {
     public let model: SetupModel
 
     let clientField = NSTextField(frame: .zero)
     let secretField = NSSecureTextField(frame: .zero)
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let setUpButton = NSButton(title: "Set up", target: nil, action: nil)
+    /// The field being edited, so the text view delegate knows which model
+    /// field an edit belongs to. The shared field editor serves both fields.
+    private weak var activeField: NSTextField?
+    /// Brings the app forward when the window is shown (review 4, D-I5).
+    private let activator: any AppActivating
 
-    public init(model: SetupModel) {
+    public init(model: SetupModel, activator: any AppActivating = SystemActivator()) {
         self.model = model
+        self.activator = activator
         super.init(window: nil)
         setUpButton.bezelStyle = .rounded
         setUpButton.target = self
@@ -77,21 +87,46 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
         fatalError("the setup window is built in code, never from a nib")
     }
 
-    /// controlTextDidChange runs for every edit that lands in a field, the
-    /// paste included (the field editor stands in front of the field, so no
-    /// paste method on the field itself can catch it). The pasteboard is then
-    /// cleared at once (R4); an ordinary keystroke clearing an already-empty
-    /// pasteboard costs nothing.
-    public func controlTextDidChange(_ notification: Notification) {
+    /// controlTextDidBeginEditing runs when a field's field editor is
+    /// installed, before the first edit: it remembers which field is being
+    /// edited and claims the field editor's delegate, whose should-change
+    /// hook carries the text an edit inserts (review 4, D-I2).
+    public func controlTextDidBeginEditing(_ notification: Notification) {
         guard let field = notification.object as? NSTextField else { return }
-        model.didPaste(field === secretField ? .secret : .clientID, text: field.stringValue)
+        activeField = field
+        if let editor = field.currentEditor() as? NSTextView {
+            editor.delegate = self
+        }
+    }
+
+    /// textView(_:shouldChangeTextIn:replacementString:) is the field editor's
+    /// hook for every change, the paste included. It forwards the inserted
+    /// text to the model — a change that inserts more than one character is a
+    /// paste, whatever it replaces — and allows the change.
+    public func textView(
+        _ textView: NSTextView,
+        shouldChangeTextIn affectedCharRange: NSRange,
+        replacementString: String?
+    ) -> Bool {
+        guard let field = activeField else { return true }
+        model.didPaste(field === secretField ? .secret : .clientID, inserted: replacementString ?? "")
+        return true
     }
 
     /// windowWillClose is the close path (review 2, I4): the person abandoned
-    /// setup, so the run finishes with the cancelled refusal and the runner
-    /// stops waiting instead of polling a dead window.
+    /// setup, so the run finishes with the cancelled refusal — after the
+    /// model's owned run has been cancelled and its undo awaited (review 4,
+    /// D-I1) — and the runner stops waiting instead of polling a dead window.
     public func windowWillClose(_ notification: Notification) {
-        model.windowClosed()
+        Task { await model.windowClosed() }
+    }
+
+    public override func showWindow(_ sender: Any?) {
+        super.showWindow(sender)
+        // The helper is exec'd without window-server focus: the window's
+        // app brings itself forward so the person actually sees it (review 4,
+        // D-I5).
+        activator.activate()
     }
 
     @objc private func setUpClicked(_ sender: NSButton) {

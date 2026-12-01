@@ -97,10 +97,13 @@ public final class SetupModel {
     private let session: SetupSession
     private let body: SetupBody
     private let pasteboard: any PasteboardClearing
-    /// What each field held before the current edit: a paste adds more than
-    /// one character, a keystroke adds one (review 2, M3).
-    private var lastClientID = ""
-    private var lastSecret = ""
+    /// The run the model owns: the window close and the host's cancel both
+    /// cancel it and wait for its undo (review 4, D-I1). It is never cleared
+    /// when it finishes, so a close after a finished run still finds it.
+    private var running: Task<Void, Never>?
+    /// Set once the window close (or the host's cancel) has reported: a
+    /// refusal or result arriving after it is ignored (review 4, D-I1).
+    private var closeReported = false
 
     public init(
         session: SetupSession,
@@ -112,30 +115,41 @@ public final class SetupModel {
         self.pasteboard = pasteboard
     }
 
-    /// didPaste runs as soon as an edit lands in a field: the pasteboard is
-    /// cleared when the edit added more than one character — a paste, not a
-    /// keystroke (review 2, M3) — before anything else can copy the same
-    /// value again.
-    public func didPaste(_ field: Field, text: String) {
-        let previous = field == .clientID ? lastClientID : lastSecret
-        if text.count > previous.count + 1 {
-            pasteboard.clearContents()
-            pasteClears += 1
-        }
-        if field == .clientID {
-            lastClientID = text
-        } else {
-            lastSecret = text
-        }
+    /// didPaste runs for every edit that reaches a field, with the text the
+    /// edit inserts — the field editor's replacement string (review 4, D-I2),
+    /// not the whole field text, so a select-all replace-paste of the same or
+    /// a shorter length is still seen as a paste. The pasteboard is cleared
+    /// when one change inserts more than one character, before anything else
+    /// can copy the same value again; a keystroke inserts one character and
+    /// never clears.
+    public func didPaste(_ field: Field, inserted: String) {
+        guard inserted.count > 1 else { return }
+        pasteboard.clearContents()
+        pasteClears += 1
     }
 
-    /// windowClosed is the close path (review 2, I4): the person abandoned
-    /// setup, so the run ends with the cancelled refusal and the runner stops
-    /// waiting.
-    public func windowClosed() {
+    /// windowClosed is the close path (review 2, I4, review 4, D-I1): the
+    /// person abandoned setup, so the owned run is cancelled and its undo —
+    /// the stored secret and the created keys — is waited for before the
+    /// close is reported as the cancelled refusal. A run that already
+    /// finished keeps its own answer.
+    public func windowClosed() async {
+        if let running {
+            running.cancel()
+            await running.value
+        }
+        closeReported = true
         guard !finished else { return }
         refusal = SetupRefusal.cancelled
         finished = true
+    }
+
+    /// cancelRunning is the host's cancel path (review 4, D-I1): Go's cancel
+    /// frame, the EOF and the setup bound arrive here through the window
+    /// runner, and it behaves exactly like a window close — cancel the owned
+    /// run, wait for its undo, report cancelled.
+    public func cancelRunning() async {
+        await windowClosed()
     }
 
     /// isRecoverable tells a refusal the person can fix from the window — a
@@ -151,19 +165,34 @@ public final class SetupModel {
         }
     }
 
-    /// setUp runs the real setup session. Every refusal after the secret is
-    /// stored has already undone the secret and the keys; this only reports.
-    /// A recoverable refusal — a fresh paste, the client's tags or scope, the
-    /// owner's confirmation, the test approval — keeps the window up for a
-    /// retry; success and every other refusal finish the run (review 2, I4).
+    /// setUp runs the real setup session in a task the model owns, so the
+    /// window close and the host's cancel can cancel it and wait for its undo
+    /// (review 4, D-I1). Every refusal after the secret is stored has already
+    /// undone the secret and the keys; this only reports. A recoverable
+    /// refusal — a fresh paste, the client's tags or scope, the owner's
+    /// confirmation, the test approval — keeps the window up for a retry;
+    /// success and every other refusal finish the run (review 2, I4).
     public func setUp() async {
+        let task = Task { await self.runSession() }
+        running = task
+        await task.value
+    }
+
+    /// runSession is one session run with its reporting. A refusal or result
+    /// that arrives after the close reported is ignored (review 4, D-I1):
+    /// the close's cancelled refusal stands, so a run that starts after it —
+    /// or reports after it — changes nothing.
+    private func runSession() async {
+        guard !closeReported else { return }
         refusal = nil
         do {
             let keys = try await session.run(body: body, clientID: clientID, secret: secret)
+            guard !closeReported else { return }
             publicKeys = keys
             message = Self.successMessage
             finished = true
         } catch {
+            guard !closeReported else { return }
             refusal = error
             finished = !Self.isRecoverable(error)
             message = SetupMessage.text(for: error)

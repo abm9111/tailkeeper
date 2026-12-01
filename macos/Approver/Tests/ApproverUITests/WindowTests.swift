@@ -108,6 +108,17 @@ private final class WindowFakeScheduler: ApproveScheduler {
     }
 }
 
+/// The activator the tests record: showing a window must have activated the
+/// app exactly once (review 4, D-I5).
+@MainActor
+private final class RecordingActivator: AppActivating {
+    private(set) var activateCount = 0
+
+    func activate() {
+        activateCount += 1
+    }
+}
+
 final class WindowTests: XCTestCase {
     private static func requireWindowSession() throws {
         guard !NSScreen.screens.isEmpty else {
@@ -310,5 +321,22 @@ final class WindowTests: XCTestCase {
         let answer = await review.value
         XCTAssertEqual(answer, .cancelled, "a cancelled task never counts as a deny")
         XCTAssertFalse(window.isVisible, "the window is closed")
+    }
+
+    /// Review 4, D-I5: showing the popup activates the app through the
+    /// injected activator, so a helper exec'd without window-server focus
+    /// brings its window forward.
+    @MainActor
+    func testShowingTheReviewWindowActivatesTheApp() async throws {
+        try Self.requireWindowSession()
+        let recorder = RecordingActivator()
+        let controller = ReviewWindowController(scheduler: WindowFakeScheduler(), activator: recorder)
+        let review = Task { await controller.review(windowSheet()) }
+        _ = try await waitUntilWindow(controller)
+
+        XCTAssertEqual(recorder.activateCount, 1, "the popup did not activate the app when it was shown")
+
+        controller.window?.performClose(nil)
+        _ = await review.value
     }
 }

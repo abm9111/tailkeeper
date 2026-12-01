@@ -51,7 +51,14 @@ private struct SetupUIOwner: OwnerAuthenticator {
 private struct SetupUIAuthenticator: Authenticator {
     var touchIDAvailable: Bool { false }
 
+    /// The test-approval sheet gate: when set, the approve await parks there
+    /// and honours cancellation like the real sheet does (review 4, D-I1).
+    let sheet: CancellableSheetGate?
+
     func approve(reason: String, requirement: Requirement) async throws -> KeyClass {
+        if let sheet {
+            try await sheet.hold()
+        }
         if case .testDenied = setupFault {
             throw SetupUIFailure.refused
         }
@@ -59,6 +66,11 @@ private struct SetupUIAuthenticator: Authenticator {
     }
 
     let setupFault: SetupUIFault
+
+    init(setupFault: SetupUIFault, sheet: CancellableSheetGate? = nil) {
+        self.setupFault = setupFault
+        self.sheet = sheet
+    }
 }
 
 private struct SetupUISigner: Signer {
@@ -73,8 +85,18 @@ private struct SetupUISigner: Signer {
     }
 }
 
-private struct SetupUIKeyMaker: KeyMaker {
+/// The key maker counts the deletions an undo asks for, so the tests can see
+/// whether the keys a cancelled or refused setup created were removed. It is
+/// a class with a lock, not an actor, because KeyMaker's methods are
+/// synchronous.
+private final class SetupUIKeyMaker: KeyMaker, @unchecked Sendable {
+    private let lock = NSLock()
+    private var deleteCount = 0
     let fault: SetupUIFault
+
+    init(fault: SetupUIFault) {
+        self.fault = fault
+    }
 
     func createKeys(biometric: Bool) throws -> [(KeyClass, [UInt8])] {
         if case .keysFail = fault {
@@ -83,11 +105,22 @@ private struct SetupUIKeyMaker: KeyMaker {
         return [(KeyClass.passcode, Array(setupUIProofKey.publicKey.x963Representation))]
     }
 
-    func deleteKeys() {}
+    func deleteKeys() {
+        lock.lock()
+        defer { lock.unlock() }
+        deleteCount += 1
+    }
+
+    var deletions: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return deleteCount
+    }
 }
 
 private actor SetupUIWriter: SecretWriter {
     let fault: SetupUIFault
+    private(set) var storedCount = 0
     private(set) var removed: [String] = []
 
     init(fault: SetupUIFault) {
@@ -98,6 +131,7 @@ private actor SetupUIWriter: SecretWriter {
         if case .storeFails = fault {
             throw SetupUIFailure.refused
         }
+        storedCount += 1
     }
 
     func remove(tailnetID: String) async throws {
@@ -143,6 +177,39 @@ private actor SetupUIGate {
 
     func release() {
         released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+/// CancellableSheetGate holds the test-approval sheet and honours
+/// cancellation: a holder cancelled while parked resumes throwing
+/// CancellationError, the way the real system sheet behaves after the fix
+/// round (review 4, D-I5).
+private actor CancellableSheetGate {
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var cancelled = false
+    private(set) var holdCount = 0
+
+    func hold() async throws {
+        holdCount += 1
+        if cancelled { throw CancellationError() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (held: CheckedContinuation<Void, Error>) in
+                continuation = held
+            }
+        } onCancel: { [weak self] in
+            Task { await self?.cancelHeld() }
+        }
+    }
+
+    private func cancelHeld() {
+        cancelled = true
+        continuation?.resume(throwing: CancellationError())
+        continuation = nil
+    }
+
+    func release() {
         continuation?.resume()
         continuation = nil
     }
@@ -206,11 +273,12 @@ private func makeSetupModel(
     body: SetupBody,
     pasteboard: RecordingPasteboard,
     configured: Bool = false,
-    gate: SetupUIGate? = nil
+    gate: SetupUIGate? = nil,
+    sheet: CancellableSheetGate? = nil
 ) -> SetupModel {
     let session = SetupSession(
         owner: SetupUIOwner(fault: fault),
-        auth: SetupUIAuthenticator(setupFault: fault),
+        auth: SetupUIAuthenticator(setupFault: fault, sheet: sheet),
         signer: SetupUISigner(fault: fault),
         keys: SetupUIKeyMaker(fault: fault),
         secrets: SetupUIWriter(fault: fault),
@@ -347,13 +415,15 @@ final class SetupModelTests: XCTestCase {
     }
 
     /// Review 2, I4: closing the window finishes the run with the cancelled
-    /// refusal, so the runner stops waiting.
+    /// refusal, so the runner stops waiting. (Edited in the fix round: the
+    /// close now cancels the owned run and waits for its undo, so it is
+    /// awaited — review 4, D-I1.)
     @MainActor
-    func testWindowCloseFinishesWithCancelledRefusal() {
+    func testWindowCloseFinishesWithCancelledRefusal() async {
         let pasteboard = RecordingPasteboard()
         let model = makeDefaultModel(pasteboard: pasteboard)
 
-        model.windowClosed()
+        await model.windowClosed()
 
         XCTAssertEqual(model.refusal, .cancelled)
         XCTAssertTrue(model.finished)
@@ -364,24 +434,25 @@ final class SetupModelTests: XCTestCase {
         let pasteboard = RecordingPasteboard()
         let model = makeDefaultModel(pasteboard: pasteboard)
 
-        // Edited in the fix round: didPaste now takes the field's text, so the
-        // model can tell a paste (more than one character added) from a
-        // keystroke (review 2, M3).
-        model.didPaste(.clientID, text: setupUIClientID)
-        model.didPaste(.secret, text: setupUIPasteSecret)
+        // Edited in the fix round: didPaste now takes the text the edit
+        // inserts — the field editor's replacement string — so a paste is
+        // anything that inserts more than one character (review 4, D-I2).
+        model.didPaste(.clientID, inserted: setupUIClientID)
+        model.didPaste(.secret, inserted: setupUIPasteSecret)
 
         XCTAssertEqual(pasteboard.clears, 2, "a paste landing in either field clears the pasteboard at once")
     }
 
     /// Review 2, M3: a single keystroke must not clear the pasteboard.
+    /// (Edited in the fix round: the model's hook takes the inserted text.)
     @MainActor
     func testKeystrokeDoesNotClearPasteboard() {
         let pasteboard = RecordingPasteboard()
         let model = makeDefaultModel(pasteboard: pasteboard)
 
-        model.didPaste(.clientID, text: "k")
-        model.didPaste(.clientID, text: "k1")
-        model.didPaste(.secret, text: "s")
+        model.didPaste(.clientID, inserted: "k")
+        model.didPaste(.clientID, inserted: "1")
+        model.didPaste(.secret, inserted: "s")
 
         XCTAssertEqual(pasteboard.clears, 0, "typing one character at a time never clears the pasteboard")
     }
@@ -398,5 +469,100 @@ final class SetupModelTests: XCTestCase {
             SetupMessage.text(for: .alreadyConfigured),
             "Changes are already set up on this Mac. Remove them in settings first."
         )
+    }
+
+    /// Review 4, D-I1: closing the window during the test-approval sheet
+    /// cancels the run the model owns, undoes the stored secret and the keys,
+    /// and answering the sheet afterwards changes nothing.
+    @MainActor
+    func testWindowCloseDuringSetupUndoesSecretAndKeys() async throws {
+        let pasteboard = RecordingPasteboard()
+        let sheet = CancellableSheetGate()
+        let writer = SetupUIWriter(fault: .none)
+        let keyMaker = SetupUIKeyMaker(fault: .none)
+        let state = SetupUIState(fault: .none, configured: false)
+        let session = SetupSession(
+            owner: SetupUIOwner(fault: .none),
+            auth: SetupUIAuthenticator(setupFault: .none, sheet: sheet),
+            signer: SetupUISigner(fault: .none),
+            keys: keyMaker,
+            secrets: writer,
+            state: state,
+            tailscale: TailscaleClient(transport: SetupUIHTTP(fault: .none))
+        )
+        let model = SetupModel(
+            session: session,
+            body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
+            pasteboard: pasteboard
+        )
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+
+        let run = Task { await model.setUp() }
+        let deadline = Date().addingTimeInterval(5)
+        while await sheet.holdCount < 1, Date() < deadline {
+            await Task.yield()
+        }
+        let storedBefore = await writer.storedCount
+        XCTAssertEqual(storedBefore, 1, "the secret was not stored before the test-approval sheet")
+
+        await model.windowClosed()
+
+        XCTAssertEqual(model.refusal, .cancelled, "the close did not finish the run as cancelled")
+        XCTAssertTrue(model.finished, "the close did not finish the run")
+        let removed = await writer.removed
+        XCTAssertEqual(removed, [setupUITailnetID], "the close left the stored secret behind")
+        let deletes = keyMaker.deletions
+        XCTAssertEqual(deletes, 1, "the close left the created keys behind")
+        let configured = await state.configured
+        XCTAssertFalse(configured, "the close left the helper configured")
+
+        await sheet.release()
+        let removedAfter = await writer.removed
+        XCTAssertEqual(removedAfter, [setupUITailnetID], "answering the sheet after the close changed the undo")
+        let deletesAfter = keyMaker.deletions
+        XCTAssertEqual(deletesAfter, 1, "answering the sheet after the close deleted the keys again")
+        let configuredAfter = await state.configured
+        XCTAssertFalse(configuredAfter, "answering the sheet after the close configured the helper")
+        XCTAssertEqual(model.refusal, .cancelled, "a late answer changed the refusal the close reported")
+        await run.value
+    }
+
+    /// Review 4, D-I1: a run that reports after the close is ignored — the
+    /// model keeps the cancelled refusal and its finished state.
+    @MainActor
+    func testLateResultAfterCloseIsIgnored() async {
+        let pasteboard = RecordingPasteboard()
+        let model = makeDefaultModel(pasteboard: pasteboard)
+
+        await model.windowClosed()
+
+        XCTAssertEqual(model.refusal, .cancelled, "the close did not report the cancelled refusal")
+        XCTAssertTrue(model.finished, "the close did not finish the run")
+
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+        await model.setUp()
+
+        XCTAssertEqual(model.refusal, .cancelled, "a result after the close overwrote the cancelled refusal")
+        XCTAssertTrue(model.finished, "a result after the close changed the finished state")
+        XCTAssertTrue(model.publicKeys.isEmpty, "a result after the close delivered its keys")
+        XCTAssertNotEqual(model.message, SetupModel.successMessage, "a result after the close reported success")
+    }
+
+    /// Review 4, D-I2: a paste that replaces the whole field — select all,
+    /// then paste the same or a shorter length — is still a paste, so the
+    /// pasteboard must clear again. The model sees the inserted text, not the
+    /// field's length, so the same-length replace is detected.
+    @MainActor
+    func testReplacePasteClearsPasteboard() {
+        let pasteboard = RecordingPasteboard()
+        let model = makeDefaultModel(pasteboard: pasteboard)
+
+        model.didPaste(.clientID, inserted: "abcd")
+        model.didPaste(.clientID, inserted: "wxyz")
+        model.didPaste(.secret, inserted: "not-a-real-client-secret")
+
+        XCTAssertEqual(pasteboard.clears, 3, "a replace-paste of the same length did not clear the pasteboard")
     }
 }

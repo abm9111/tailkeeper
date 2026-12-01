@@ -17,6 +17,24 @@ public protocol ApproveScheduler: Sendable {
     @MainActor func cancelAll()
 }
 
+/// What activates the app when a window is shown. The helper is exec'd
+/// without window-server focus, so a shown window must bring the app forward
+/// itself (review 2, C1 window side); tests inject a recorder (review 4,
+/// D-I5).
+@MainActor
+public protocol AppActivating: Sendable {
+    func activate()
+}
+
+/// The live activator: NSApplication's own activate.
+public struct SystemActivator: AppActivating {
+    public init() {}
+
+    public func activate() {
+        NSApplication.shared.activate()
+    }
+}
+
 /// The live scheduler: one sleep per delay, cancelled with the window.
 public final class RunLoopApproveScheduler: ApproveScheduler, @unchecked Sendable {
     private let lock = NSLock()
@@ -63,6 +81,8 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
     /// Whether this Mac has usable Touch ID; the model renders the sheet line
     /// from it (review 1, M-2).
     private let touchIDAvailable: Bool
+    /// Brings the app forward when the popup is shown (review 4, D-I5).
+    private let activator: any AppActivating
     private var completedAnswer: ReviewAnswer?
     private var continuation: CheckedContinuation<ReviewAnswer, Never>?
     private var isClosing = false
@@ -79,16 +99,19 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
 
     public init(
         scheduler: any ApproveScheduler = RunLoopApproveScheduler(),
-        touchIDAvailable: Bool = false
+        touchIDAvailable: Bool = false,
+        activator: any AppActivating = SystemActivator()
     ) {
         self.scheduler = scheduler
         self.touchIDAvailable = touchIDAvailable
+        self.activator = activator
         super.init(window: nil)
     }
 
     public required init?(coder: NSCoder) {
         self.scheduler = RunLoopApproveScheduler()
         self.touchIDAvailable = false
+        self.activator = SystemActivator()
         super.init(coder: coder)
     }
 
@@ -227,8 +250,9 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         popup.makeKeyAndOrderFront(nil)
         // The popup is shown by a helper exec'd without a parent window
         // server focus: the app brings itself forward so the person actually
-        // sees the popup (review 2, C1 window side).
-        NSApplication.shared.activate()
+        // sees the popup (review 2, C1 window side; injected for tests,
+        // review 4, D-I5).
+        activator.activate()
         // The delay starts when the popup becomes key. makeKeyAndOrderFront is
         // that moment when the app is already active; the delegate's
         // windowDidBecomeKey covers the case where the key arrives later, and

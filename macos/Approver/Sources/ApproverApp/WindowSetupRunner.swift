@@ -11,13 +11,17 @@ import ApproverUI
 import Foundation
 
 /// What the runner waits on (task 15): the model's finished flag, its
-/// refusal and its public keys. SetupModel is the live value; a test injects
-/// a fake, so the wait itself is tested without a window.
+/// refusal, its public keys, and the cancel path (review 4, D-I1). SetupModel
+/// is the live value; a test injects a fake, so the wait itself is tested
+/// without a window.
 @MainActor
 public protocol SetupWindowModeling: AnyObject, Sendable {
     var finished: Bool { get }
     var refusal: SetupRefusal? { get }
     var publicKeys: [(KeyClass, [UInt8])] { get }
+    /// The host's cancel path: cancel the run the model owns and wait for
+    /// its undo (review 4, D-I1).
+    func cancelRunning() async
 }
 
 extension SetupModel: SetupWindowModeling {}
@@ -38,19 +42,23 @@ public final class WindowSetupRunner: SetupRunner {
         let model = SetupModel(session: session, body: body)
         let controller = SetupWindowController(model: model)
         self.controller = controller
+        // The window controller activates the app when the window is shown
+        // (review 4, D-I5): the helper is exec'd without window-server focus.
         controller.showWindow(nil)
-        NSApplication.shared.activate()
         return try await Self.awaitModel(model)
     }
 
     /// awaitModel is the wait the window's runner does: the model's finished
     /// state, not its message — a recoverable refusal leaves the window up
     /// with its message shown, and only finished says the run is over. A
-    /// cancelled task answers the cancelled refusal, and the host loop writes
-    /// the one refused result.
+    /// cancelled task — Go's cancel, the EOF or the setup bound — cancels the
+    /// model's owned run and waits for its undo before it answers the
+    /// cancelled refusal, so the host loop writes its refused result only
+    /// after the stored secret and the keys are gone (review 4, D-I1).
     static func awaitModel(_ model: any SetupWindowModeling) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
         while !model.finished {
             if Task.isCancelled {
+                await model.cancelRunning()
                 throw SetupRefusal.cancelled
             }
             try? await Task.sleep(nanoseconds: pollNanoseconds)
