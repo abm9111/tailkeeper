@@ -1,27 +1,45 @@
 #!/bin/bash
-# Checks the shape of a built tailkeeper Approver.app (ruling B11): the
-# signature verifies strictly, the hardened-runtime flag is set, there is no
-# symlink and no Contents/Frameworks, the identifier and the executable are
-# the ones the profile grants, the entitlement keys are exactly the five
-# ruling B11 names with no get-task-allow among them, the keychain groups are
-# exactly this epoch's, and the binary names no acceptance probe (ruling
-# B13). Nothing the check reads is printed but the verdicts: no Team ID, no
-# entitlement value, no certificate.
+# Checks the shape of a built tailkeeper Approver.app (ruling B11). --adhoc
+# is CI's mode: the signature verifies strictly, the hardened-runtime flag is
+# set, there is no symlink and no Contents/Frameworks, the identifier and the
+# executable are the ones the profile grants, the entitlement keys are
+# exactly the five S0-proven names with no get-task-allow among them, the
+# sandbox and the network client are true by value, the application
+# identifier pairs the team with the helper, and the keychain groups are
+# exactly this epoch's (from epoch.sh, so a bump is never missed). --release
+# is the owner's mode, run before notarising (review 3, I1): it additionally
+# requires a Developer ID Application signature whose team equals the
+# entitlement team and is not the test team, an embedded provisioning profile
+# for the same team, and a closed file list with no Mach-O outside
+# Contents/MacOS. Nothing the check reads is printed but the verdicts: no
+# Team ID, no entitlement value, no certificate.
 set -euo pipefail
 
-adhoc=false
-if [ "${1:-}" = "--adhoc" ]; then
-	adhoc=true
-	shift
-fi
-[ "$#" -eq 1 ] || { echo "usage: check-bundle.sh [--adhoc] <app>" >&2; exit 64; }
+mode=""
+case ${1:-} in
+--adhoc) mode=adhoc ;;
+--release) mode=release ;;
+*) echo "usage: check-bundle.sh --adhoc|--release <app>" >&2; exit 64 ;;
+esac
+shift
+[ "$#" -eq 1 ] || { echo "usage: check-bundle.sh --adhoc|--release <app>" >&2; exit 64; }
 app=$1
 [ -d "$app" ] || { echo "check-bundle.sh: $app is not a bundle directory" >&2; exit 1; }
+
+# The access groups come from the same source the build used (review 1 I-3):
+# ApproverCore's Ledger.swift, through epoch.sh.
+# shellcheck disable=SC1091
+. "$(dirname "$0")/epoch.sh"
 
 fail() {
 	echo "check-bundle.sh: $1" >&2
 	exit 1
 }
+
+ents=""
+formatted=""
+decoded=""
+trap 'rm -f "$ents" "$formatted" "$decoded"' EXIT
 
 if ! codesign --verify --strict "$app" >/dev/null 2>&1; then
 	fail "the signature does not verify (codesign --verify --strict refused the bundle)"
@@ -44,43 +62,75 @@ identifier=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Conten
 [ -x "$app/Contents/MacOS/approver" ] || fail "the executable is not Contents/MacOS/approver"
 
 ents=$(mktemp)
-trap 'rm -f "$ents"' EXIT
+formatted=$(mktemp)
 codesign -d --entitlements :- "$app" > "$ents" 2>/dev/null
 [ -s "$ents" ] || fail "the bundle carries no entitlements"
-
 # codesign writes the entitlements as one line; plutil re-indents them so
-# the key extraction can be line-based.
-keys=$(plutil -convert xml1 -o - "$ents" | sed -n 's|^[[:space:]]*<key>\(.*\)</key>|\1|p' | sort)
+# the key and value extraction can be line-based.
+plutil -convert xml1 -o "$formatted" "$ents"
+
+keys=$(sed -n 's|^[[:space:]]*<key>\(.*\)</key>|\1|p' "$formatted" | sort)
 expected_keys=$(printf '%s\n' \
 	com.apple.security.app-sandbox \
 	com.apple.security.network.client \
 	com.apple.application-identifier \
 	com.apple.developer.team-identifier \
-	com.apple.security.keychain-access-groups | sort)
+	keychain-access-groups | sort)
 [ "$keys" = "$expected_keys" ] || fail "the entitlement keys are not exactly the five ruling B11 names"
 
-team=$(/usr/libexec/PlistBuddy -c "Print :com.apple.developer.team-identifier" "$ents")
+team=$(/usr/libexec/PlistBuddy -c "Print :com.apple.developer.team-identifier" "$formatted")
 [ -n "$team" ] || fail "the team identifier entitlement is missing"
-if $adhoc; then
+if [ "$mode" = adhoc ]; then
 	[ "$team" = "ABCDE12345" ] || fail "an ad-hoc bundle must carry the test team identifier"
 fi
 
+# The values, not only the names (review 3, plants P4-P6): the sandbox and
+# the network client must be on, and the application identifier must pair
+# this team with the helper.
+[ "$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.app-sandbox" "$formatted")" = "true" ] ||
+	fail "com.apple.security.app-sandbox is not true"
+[ "$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.network.client" "$formatted")" = "true" ] ||
+	fail "com.apple.security.network.client is not true"
+app_id=$(/usr/libexec/PlistBuddy -c "Print :com.apple.application-identifier" "$formatted")
+[ "$app_id" = "$team.dev.shadow.tailkeeper.approver" ] ||
+	fail "the application identifier does not pair the team with dev.shadow.tailkeeper.approver"
+
 # The access groups of this epoch (ruling B9): the current group and, above
-# epoch 1, the one before.
-epoch=1
+# epoch 1, the one before — from epoch.sh, never a copy.
 expected_groups=()
-e=$epoch
-while [ "$e" -ge 1 ]; do
-	expected_groups+=("$team.dev.shadow.tailkeeper.approver.e$e")
-	e=$((e - 1))
-done
-# PlistBuddy prints the array with a header and footer; the re-indented
-# plist's own string lines are the exact entries.
-actual_groups=$(plutil -convert xml1 -o - "$ents" |
-	sed -n '/com.apple.security.keychain-access-groups/,/<\/array>/p' |
+while IFS= read -r group; do
+	expected_groups+=("$group")
+done < <(approver_epoch_groups "$team")
+actual_groups=$(sed -n '/keychain-access-groups/,/<\/array>/p' "$formatted" |
 	sed -n 's|^[[:space:]]*<string>\(.*\)</string>|\1|p')
-[ "$actual_groups" = "${expected_groups[*]}" ] ||
+expected_joined=$(printf '%s\n' "${expected_groups[@]}")
+[ "$actual_groups" = "$expected_joined" ] ||
 	fail "the keychain access groups are not exactly this epoch's"
+
+if [ "$mode" = release ]; then
+	case $display in
+	*"Authority=Developer ID Application"*) ;;
+	*) fail "the release bundle is not signed with Developer ID Application" ;;
+	esac
+	signer_team=$(printf '%s\n' "$display" | sed -n 's/^TeamIdentifier=//p')
+	[ -n "$signer_team" ] || fail "the signature names no team identifier"
+	[ "$signer_team" != "ABCDE12345" ] || fail "the release bundle is signed with the test team identifier"
+	[ "$signer_team" = "$team" ] || fail "the signing team is not the entitlement team"
+	[ -f "$app/Contents/embedded.provisionprofile" ] ||
+		fail "the release bundle carries no embedded provisioning profile"
+	decoded=$(mktemp)
+	security cms -D -i "$app/Contents/embedded.provisionprofile" > "$decoded"
+	profile_team=$(plutil -extract TeamIdentifier.0 raw -o - "$decoded")
+	[ "$profile_team" = "$team" ] || fail "the embedded profile is for another team"
+	# A closed file list (review 3, plant P13b): every Mach-O in the bundle
+	# lives in Contents/MacOS.
+	while IFS= read -r listed; do
+		case $listed in
+		"$app/Contents/MacOS/"*) ;;
+		*Mach-O*) fail "the bundle holds a Mach-O outside Contents/MacOS" ;;
+		esac
+	done < <(find "$app" -type f -exec file {} +)
+fi
 
 # The names are matched at word boundaries, and three short ones are left
 # out: released code already carries the words "either" (a Requirement case),

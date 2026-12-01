@@ -76,12 +76,18 @@ endif
 # The helper's lint ratchet (ruling B10): force casts, tries and unwraps are
 # refused, and the complexity and length limits are the worst values Sources/
 # held when the ratchet was measured, so nothing can grow past them. --strict
-# makes a warning fail too. It runs from the package so it finds its own
+# makes a warning fail too, and a swiftlint:disable comment in Sources fails
+# the target: a rule a comment disables is a rule the ratchet no longer
+# measures (review 3, M2). It runs from the package so it finds its own
 # configuration and the tests' narrower one. Other hosts skip, so
 # `make verify` stays portable.
 swift-lint:
 ifeq ($(shell uname -s),Darwin)
 	cd macos/Approver && swiftlint lint --strict
+	@if grep -rn "swiftlint:disable" macos/Approver/Sources; then \
+		echo "swift-lint: a swiftlint:disable comment disables a ratchet rule; remove it"; \
+		exit 1; \
+	fi
 else
 	@echo "swift-lint: skipped (macOS only)"
 endif
@@ -89,23 +95,41 @@ endif
 # The owner's signed bundle (ruling B11). build-app.sh reads the Team ID from
 # the provisioning profile named by APPROVER_PROFILE and never prints it; the
 # certificate, the profile and the notary keychain profile stay outside the
-# repository, and the bundle lands in macos/Approver/build. Other hosts skip.
+# repository, and the bundle lands in macos/Approver/build/release. The
+# release check runs on the owner's bundle before it can be notarised
+# (review 3, I1). Other hosts skip.
 approver-app:
 ifeq ($(shell uname -s),Darwin)
 	bash macos/Approver/scripts/build-app.sh
+	bash macos/Approver/scripts/check-bundle.sh --release "macos/Approver/build/release/tailkeeper Approver.app"
 else
 	@echo "approver-app: skipped (macOS only)"
 endif
 
-# The ad-hoc bundle CI checks (rulings B10 and B11): build without a profile
-# or certificate, then check the bundle's shape. SWIFT_BUILD_FLAGS adds flags
-# to the script's swift build the way SWIFT_TEST_FLAGS does for swift test;
-# it is empty by default, so CI runs the build as written.
+# The bundle checks CI runs (rulings B10 and B11, review 3 I1 and I2): build
+# the ad-hoc bundle and check it, build the acceptance variant and require
+# the check to refuse it with the probe message, then run the negative
+# controls in check-bundle-test.sh — a check that has only ever seen a good
+# bundle proves nothing. SWIFT_BUILD_FLAGS adds flags to the script's swift
+# build the way SWIFT_TEST_FLAGS does for swift test; it is empty by default,
+# so CI runs the build as written.
 SWIFT_BUILD_FLAGS ?=
 approver-app-check:
 ifeq ($(shell uname -s),Darwin)
 	bash macos/Approver/scripts/build-app.sh --adhoc
-	bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/tailkeeper Approver.app"
+	bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/adhoc/tailkeeper Approver.app"
+	bash macos/Approver/scripts/build-app.sh --adhoc --acceptance
+	@if out=$$(bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/acceptance/tailkeeper Approver.app" 2>&1); then \
+		echo "approver-app-check: the acceptance bundle passed the shape check"; \
+		exit 1; \
+	elif echo "$$out" | grep -q "acceptance probe"; then \
+		echo "approver-app-check: the acceptance bundle is refused with the probe message, as it must be"; \
+	else \
+		echo "approver-app-check: the acceptance bundle was refused for the wrong reason:"; \
+		echo "$$out"; \
+		exit 1; \
+	fi
+	bash macos/Approver/scripts/check-bundle-test.sh "macos/Approver/build/adhoc/tailkeeper Approver.app"
 else
 	@echo "approver-app-check: skipped (macOS only)"
 endif

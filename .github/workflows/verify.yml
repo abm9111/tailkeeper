@@ -100,11 +100,14 @@ jobs:
       - name: Lint the approver helper
         if: runner.os == 'macOS'
         run: make swift-lint
-      # The ad-hoc bundle check (ruling B11): CI builds the app without a
-      # certificate or profile and checks its shape. The keychain does not
-      # work in an ad-hoc bundle, so this proves shape, not that the helper
-      # runs; only the owner's signed build does (docs/approver-acceptance.md).
-      - name: Check the ad-hoc approver bundle
+      # The bundle checks (ruling B11, review 3 I1 and I2): CI builds the
+      # ad-hoc app without a certificate or profile and checks its shape,
+      # builds the acceptance variant and requires the check to refuse it,
+      # and runs the negative controls in check-bundle-test.sh. The keychain
+      # does not work in an ad-hoc bundle, so this proves shape, not that the
+      # helper runs; only the owner's signed build does
+      # (docs/approver-acceptance.md).
+      - name: Check the approver bundles
         if: runner.os == 'macOS'
         run: make approver-app-check
       # The Windows leg must skip exactly the tests docs/windows.md lists. The script fails

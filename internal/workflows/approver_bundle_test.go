@@ -2,6 +2,8 @@ package workflows
 
 import (
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -82,9 +84,12 @@ func TestCIBuildsAndChecksTheAdHocApproverBundle(t *testing.T) {
 	}
 }
 
-// TestTheApproverBundleTargetsExist holds the Makefile side of B11: the
-// owner's signed target runs the build script, the CI target runs the ad-hoc
-// build and then check-bundle.sh, and the actionlint target shellchecks the
+// TestTheApproverBundleTargetsExist holds the Makefile side of B11 and of
+// review 3 I1 and I2: the owner's signed target runs the build script and
+// then the release check, never the acceptance variant; the CI target builds
+// the ad-hoc bundle and checks it, builds the acceptance variant and requires
+// the check to refuse it with the probe message, and runs the negative
+// controls in check-bundle-test.sh; the actionlint target shellchecks the
 // helper's scripts like the repository's own.
 func TestTheApproverBundleTargetsExist(t *testing.T) {
 	data, err := os.ReadFile("../../Makefile")
@@ -96,19 +101,33 @@ func TestTheApproverBundleTargetsExist(t *testing.T) {
 	if len(owner) == 0 {
 		t.Fatal("the Makefile has no approver-app target: the owner has nothing to build the bundle with")
 	}
-	if !strings.Contains(strings.Join(owner, "\n"), "bash macos/Approver/scripts/build-app.sh") {
+	ownerJoined := strings.Join(owner, "\n")
+	if !strings.Contains(ownerJoined, "bash macos/Approver/scripts/build-app.sh") {
 		t.Error("approver-app does not run macos/Approver/scripts/build-app.sh")
+	}
+	if !strings.Contains(ownerJoined, `bash macos/Approver/scripts/check-bundle.sh --release "macos/Approver/build/release/tailkeeper Approver.app"`) {
+		t.Error("approver-app does not run check-bundle.sh --release on the bundle it builds: the owner's release bundle is never checked")
+	}
+	if strings.Contains(ownerJoined, "--acceptance") {
+		t.Error("approver-app builds the acceptance variant; a key-creating probe bundle must never come out of the owner's target")
 	}
 	check := approverTargetBody(makefile, "approver-app-check")
 	if len(check) == 0 {
 		t.Fatal("the Makefile has no approver-app-check target: CI has nothing to run")
 	}
-	joined := strings.Join(check, "\n")
-	if !strings.Contains(joined, "bash macos/Approver/scripts/build-app.sh --adhoc") {
-		t.Error("approver-app-check does not build the bundle with --adhoc")
+	checkJoined := strings.Join(check, "\n")
+	if !strings.Contains(checkJoined, "bash macos/Approver/scripts/build-app.sh --adhoc") ||
+		!strings.Contains(checkJoined, `bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/adhoc/tailkeeper Approver.app"`) {
+		t.Error(`approver-app-check does not build the ad-hoc bundle and check it at build/adhoc/tailkeeper Approver.app`)
 	}
-	if !strings.Contains(joined, `bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/tailkeeper Approver.app"`) {
-		t.Error(`approver-app-check does not run check-bundle.sh --adhoc on "macos/Approver/build/tailkeeper Approver.app"`)
+	if !strings.Contains(checkJoined, "bash macos/Approver/scripts/build-app.sh --adhoc --acceptance") {
+		t.Error("approver-app-check never compiles the acceptance probes: an API change breaks the owner's probe build silently in CI")
+	}
+	if !strings.Contains(checkJoined, "acceptance probe") {
+		t.Error("approver-app-check does not require the acceptance bundle's refusal to name the probe: a bundle refused for the wrong reason reads as a pass")
+	}
+	if !strings.Contains(checkJoined, `bash macos/Approver/scripts/check-bundle-test.sh "macos/Approver/build/adhoc/tailkeeper Approver.app"`) {
+		t.Error("approver-app-check never runs check-bundle-test.sh: CI feeds check-bundle.sh no bad bundle, so its negatives are unproven")
 	}
 	action := approverTargetBody(makefile, "actionlint")
 	found := false
@@ -122,13 +141,14 @@ func TestTheApproverBundleTargetsExist(t *testing.T) {
 	}
 }
 
-// TestTheApproverScriptsFailClosed holds the shape of the three scripts B11
-// adds: each is a bash script that fails closed from its first line, the
-// build script knows both signing modes and the acceptance build, and the
-// check script checks the identifier, the executable, the exact entitlement
-// key set (which is what refuses get-task-allow) and the access groups.
+// TestTheApproverScriptsFailClosed holds the shape of the scripts B11 adds:
+// each is a bash script that fails closed from its first line, the build
+// script knows both signing modes and the acceptance build, and the check
+// script checks the identifier, the executable, the exact entitlement key
+// set (which is what refuses get-task-allow), the values the sandbox needs,
+// and the access groups.
 func TestTheApproverScriptsFailClosed(t *testing.T) {
-	for _, name := range []string{"build-app.sh", "notarize.sh", "check-bundle.sh"} {
+	for _, name := range []string{"build-app.sh", "notarize.sh", "check-bundle.sh", "epoch.sh", "check-bundle-test.sh"} {
 		data, err := os.ReadFile("../../macos/Approver/scripts/" + name)
 		if err != nil {
 			t.Fatalf("macos/Approver/scripts/%s is missing: %v", name, err)
@@ -139,6 +159,9 @@ func TestTheApproverScriptsFailClosed(t *testing.T) {
 		}
 		if !strings.Contains(text, "set -euo pipefail") {
 			t.Errorf("%s does not set -euo pipefail: a failed step would not stop it", name)
+		}
+		if strings.Contains(text, "set -x") || strings.Contains(text, "bash -x") {
+			t.Errorf("%s traces its own execution: the arguments it prints include the profile path", name)
 		}
 	}
 	build, err := os.ReadFile("../../macos/Approver/scripts/build-app.sh")
@@ -160,14 +183,162 @@ func TestTheApproverScriptsFailClosed(t *testing.T) {
 		"dev.shadow.tailkeeper.approver",
 		"Contents/MacOS/approver",
 		"the entitlement keys are not exactly the five ruling B11 names",
-		"com.apple.security.keychain-access-groups",
-		"com.apple.security.app-sandbox",
-		"com.apple.security.network.client",
+		"keychain-access-groups",
+		"com.apple.security.app-sandbox is not true",
+		"com.apple.security.network.client is not true",
+		"does not pair the team with dev.shadow.tailkeeper.approver",
 		"com.apple.developer.team-identifier",
 		"--adhoc",
+		"--release",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("check-bundle.sh does not check %s", want)
+		}
+	}
+}
+
+// TestTheApproverEntitlementsAreTheS0Shape holds the entitlement template and
+// the check against the shape the S0 spike proved and every signed profile on
+// this estate carries (review 3, C1): the five golden keys, the team-prefixed
+// application identifier, and the keychain groups key spelled without the
+// com.apple.security prefix no profile uses. Both sides must name the same
+// list, so a template edit cannot drift away from what the check enforces.
+func TestTheApproverEntitlementsAreTheS0Shape(t *testing.T) {
+	data, err := os.ReadFile("../../macos/Approver/app/approver.entitlements.in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := string(data)
+	golden := []string{
+		"com.apple.security.app-sandbox",
+		"com.apple.security.network.client",
+		"com.apple.application-identifier",
+		"com.apple.developer.team-identifier",
+		"keychain-access-groups",
+	}
+	var keys []string
+	for _, m := range regexp.MustCompile(`<key>([^<]*)</key>`).FindAllStringSubmatch(template, -1) {
+		keys = append(keys, m[1])
+	}
+	want := slices.Clone(golden)
+	slices.Sort(keys)
+	slices.Sort(want)
+	if !slices.Equal(keys, want) {
+		t.Errorf("the entitlements template carries keys %v, want exactly the five S0-proven names %v", keys, want)
+	}
+	if !strings.Contains(template, "<string>@TEAM@.dev.shadow.tailkeeper.approver</string>") {
+		t.Error("the application identifier is not the team-prefixed value the S0 spike proved")
+	}
+	if strings.Contains(template, "com.apple.security.keychain-access-groups") {
+		t.Error("the template spells the keychain groups key with the com.apple.security prefix no profile on this estate carries")
+	}
+	scriptData, err := os.ReadFile("../../macos/Approver/scripts/check-bundle.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(scriptData)
+	for _, name := range golden {
+		line := regexp.MustCompile(`(?m)^\t` + regexp.QuoteMeta(name) + `( \\| \| sort\)$)`)
+		if !line.MatchString(script) {
+			t.Errorf("check-bundle.sh does not hold %s as its own golden-list line", name)
+		}
+	}
+	if strings.Contains(script, "com.apple.security.keychain-access-groups") {
+		t.Error("check-bundle.sh still knows the com.apple.security spelling of the keychain groups key")
+	}
+}
+
+// TestTheGoAndSwiftSecurityEpochsAgreeThroughOneSource holds the one-epoch
+// rule (review 1 I-3 and review 3 I7): the Go binary's and the helper's
+// security epochs are the same number, the scripts take the epoch from the
+// Swift constant through epoch.sh instead of carrying their own copy, and
+// epoch.sh derives the groups the way the Swift side does — only e1 at
+// epoch 1, eN and eN-1 above it, never two back.
+func TestTheGoAndSwiftSecurityEpochsAgreeThroughOneSource(t *testing.T) {
+	goData, err := os.ReadFile("../../internal/approver/approver.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goEpoch := regexp.MustCompile(`(?m)^const SecurityEpoch = ([0-9]+)$`).FindStringSubmatch(string(goData))
+	if goEpoch == nil {
+		t.Fatal("internal/approver/approver.go has no const SecurityEpoch line")
+	}
+	swiftData, err := os.ReadFile("../../macos/Approver/Sources/ApproverCore/Ledger.swift")
+	if err != nil {
+		t.Fatal(err)
+	}
+	swiftEpoch := regexp.MustCompile(`(?m)^public let securityEpoch = ([0-9]+)$`).FindStringSubmatch(string(swiftData))
+	if swiftEpoch == nil {
+		t.Fatal("Ledger.swift has no public let securityEpoch line")
+	}
+	if goEpoch[1] != swiftEpoch[1] {
+		t.Errorf("the Go security epoch is %s and the Swift one is %s: a downgrade check would compare different epochs", goEpoch[1], swiftEpoch[1])
+	}
+	epochSh, err := os.ReadFile("../../macos/Approver/scripts/epoch.sh")
+	if err != nil {
+		t.Fatalf("macos/Approver/scripts/epoch.sh is missing: the scripts read the epoch from nowhere: %v", err)
+	}
+	epoch := string(epochSh)
+	for _, want := range []string{"securityEpoch", "Ledger.swift", "approver_epoch_groups"} {
+		if !strings.Contains(epoch, want) {
+			t.Errorf("epoch.sh does not mention %s", want)
+		}
+	}
+	for _, name := range []string{"build-app.sh", "check-bundle.sh"} {
+		data, err := os.ReadFile("../../macos/Approver/scripts/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		if !strings.Contains(text, "epoch.sh") || !strings.Contains(text, "approver_epoch_groups") {
+			t.Errorf("%s does not take its groups from epoch.sh", name)
+		}
+		if regexp.MustCompile(`(?m)^epoch=`).MatchString(text) {
+			t.Errorf("%s sets its own epoch: a bump in Ledger.swift would leave it behind", name)
+		}
+	}
+}
+
+// TestTheOwnerBuildStaysInsideItsLane holds the review 3 findings the owner's
+// build and notarise scripts must keep: the build happens in a temporary
+// folder the EXIT trap removes with the decoded profile in it (G16), the
+// scripts print no team, no profile and no notary profile name (G13, G14),
+// notarize.sh refuses to run without its profile name (G15), and the owner's
+// Makefile target never builds the acceptance variant (G17).
+func TestTheOwnerBuildStaysInsideItsLane(t *testing.T) {
+	build, err := os.ReadFile("../../macos/Approver/scripts/build-app.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(build)
+	if !strings.Contains(text, "mktemp -d") || !strings.Contains(text, "trap 'rm -rf \"$tmp\"' EXIT") {
+		t.Error("build-app.sh does not build in a temporary folder an EXIT trap removes: a failure leaves an unsealed bundle and a decoded profile behind")
+	}
+	if !strings.Contains(text, `decoded="$tmp/profile.plist"`) {
+		t.Error("build-app.sh does not write the decoded profile inside the trapped temporary folder")
+	}
+	notarize, err := os.ReadFile("../../macos/Approver/scripts/notarize.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntext := string(notarize)
+	if !strings.Contains(ntext, `${APPROVER_NOTARY_PROFILE:?`) {
+		t.Error("notarize.sh runs without its notary keychain profile name")
+	}
+	if !strings.Contains(ntext, "check-bundle.sh") {
+		t.Error("notarize.sh does not run check-bundle.sh before anything leaves for the notary")
+	}
+	// The printer check keeps the two commands that write to the terminal:
+	// epoch.sh's printf of a group name is the function's return value, not
+	// an output.
+	printer := regexp.MustCompile(`(?m)^[ \t]*(echo|cat)\b.*\$(\{?team|decoded|\{?profile|APPROVER_PROFILE|APPROVER_NOTARY_PROFILE)`)
+	for _, name := range []string{"build-app.sh", "notarize.sh", "check-bundle.sh", "check-bundle-test.sh", "epoch.sh"} {
+		data, err := os.ReadFile("../../macos/Approver/scripts/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if printer.MatchString(string(data)) {
+			t.Errorf("%s prints a team, a profile or a notary profile value", name)
 		}
 	}
 }

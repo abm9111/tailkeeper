@@ -69,13 +69,32 @@ enum Acceptance {
             print("\(probe): ok")
             return 0
         } catch {
-            print("\(probe): fail")
+            print("\(probe): fail (\(describe(error)))")
             return 1
         }
     }
 
     /// Why a probe did not reach its ok status. It carries no value.
     struct ProbeFailure: Error {}
+
+    /// The failure a probe's status line names (review 3, I6): the enclave
+    /// error's case, or the OSStatus a status case carries, so the first
+    /// signed run can tell a missing entitlement (-34018) from no usable
+    /// biometry (-25293) or a duplicate item (-25299). Never a key, an
+    /// identifier or the Team ID.
+    static func describe(_ error: Error) -> String {
+        guard let failure = error as? EnclaveError else {
+            return "unknown"
+        }
+        switch failure {
+        case .noFreshAuthentication:
+            return "noFreshAuthentication"
+        case .keyMissing:
+            return "keyMissing"
+        case .status(let status):
+            return "status \(status)"
+        }
+    }
 
     // MARK: the probes
 
@@ -211,12 +230,28 @@ enum Acceptance {
         print("clamshell: biometrics=\(biometrics ? "yes" : "no")")
     }
 
-    /// popup: the review popup over a made-up sheet. The person watches that
+    /// popup: the review popup over a made-up sheet, under the event loop
+    /// every windowed mode runs (review 2, C1): without NSApplication
+    /// running, no click or keystroke can arrive. The person watches that
     /// Approve stays disabled for 1.5 s, that Esc denies and that Return does
     /// not approve; the probe reports the answer.
     static func popup() async throws {
-        let reviewer = await MainActor.run { ReviewWindowController() }
-        let answer = await reviewer.review(Self.sheet())
+        let box = ProbeAnswerBox()
+        await MainActor.run {
+            AppLoop.run(
+                policy: .accessory,
+                delegate: nil,
+                background: {
+                    let reviewer = ReviewWindowController()
+                    box.set(await reviewer.review(Self.sheet()))
+                    return 0
+                },
+                finish: { _ in }
+            )
+        }
+        guard let answer = box.answer else {
+            throw ProbeFailure()
+        }
         switch answer {
         case .approve:
             print("popup: approved")
@@ -224,6 +259,25 @@ enum Acceptance {
             print("popup: denied")
         case .cancelled:
             print("popup: cancelled")
+        }
+    }
+
+    /// The answer the popup probe's loop produced, handed from the running
+    /// application out to the probe.
+    private final class ProbeAnswerBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: ReviewAnswer?
+
+        func set(_ answer: ReviewAnswer) {
+            lock.lock()
+            defer { lock.unlock() }
+            value = answer
+        }
+
+        var answer: ReviewAnswer? {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
         }
     }
 

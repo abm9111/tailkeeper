@@ -11,6 +11,11 @@ app=$1
 [ -d "$app" ] || { echo "notarize.sh: $app is not a bundle directory" >&2; exit 1; }
 : "${APPROVER_NOTARY_PROFILE:?notarize.sh: set APPROVER_NOTARY_PROFILE to the notary keychain profile}"
 
+# The release check runs before anything leaves for the notary (review 3,
+# I1): a bundle that fails the shape check must never be submitted.
+here=$(cd "$(dirname "$0")" && pwd)
+bash "$here/check-bundle.sh" --release "$app"
+
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 zip_path="$dir/approver.zip"
