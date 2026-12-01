@@ -116,7 +116,8 @@ public final class SetupModel {
     }
 
     /// didPaste runs for every edit that reaches a field, with the text the
-    /// edit inserts — the field editor's replacement string (review 4, D-I2),
+    /// edit inserts — what the controller's prefix and suffix diff of the
+    /// field's previous and new text leaves in the middle (review 5, E-C1),
     /// not the whole field text, so a select-all replace-paste of the same or
     /// a shorter length is still seen as a paste. The pasteboard is cleared
     /// when one change inserts more than one character, before anything else
