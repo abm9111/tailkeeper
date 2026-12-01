@@ -25,6 +25,11 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .target(
+            name: "ApproverUI",
+            dependencies: ["ApproverCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .target(
             name: "ApproverHost",
             dependencies: ["ApproverCore"],
             swiftSettings: [.swiftLanguageMode(.v6)]
@@ -37,6 +42,11 @@ let package = Package(
         .testTarget(
             name: "ApproverPlatformTests",
             dependencies: ["ApproverPlatform", "ApproverCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "ApproverUITests",
+            dependencies: ["ApproverUI", "ApproverCore"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
