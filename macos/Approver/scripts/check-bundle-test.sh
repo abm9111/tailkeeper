@@ -2,24 +2,36 @@
 # The negative controls for check-bundle.sh (review 3, I1 and I2): a check
 # that has only ever seen a good bundle proves nothing, so this first
 # requires the check to pass the bundle it was given, then re-signs ad-hoc
-# copies of it with the four defects the check must refuse — get-task-allow
-# among the entitlement keys, no hardened runtime, an extra keychain group,
-# and a sandbox switched off — and requires the release mode to refuse an
-# ad-hoc bundle. It also checks epoch.sh against the group rules for epochs
-# 1, 2 and 3 (review 1 I-3). Every signature here is ad hoc; nothing here
+# copies of it with the defects the check must refuse — get-task-allow among
+# the entitlement keys, no hardened runtime, an extra keychain group, the
+# application identifier's team prefix and its suffix, a network.client
+# switched off, a wrong bundle identifier, a symlink, a Contents/Frameworks
+# folder, a renamed executable and a byte changed after signing — and
+# requires the release mode to refuse an ad-hoc bundle and the acceptance
+# variant to be refused with the probe message (final F3, I-2). It also
+# checks epoch.sh against the group rules for epochs 1, 2 and 3 (review 1
+# I-3) and the owner build against profiles that grant no group the epoch
+# needs (final F3, M-1). Every signature here is ad hoc; nothing here
 # touches a certificate, a provisioning profile or a keychain.
+#
+# The sentinel at the bottom (final F3, I-2): a control script that dies
+# early must not read as a pass, so the EXIT trap refuses any stop before
+# the final line set finished=true.
 set -euo pipefail
 
-[ "$#" -eq 1 ] || { echo "usage: check-bundle-test.sh <ad-hoc app bundle>" >&2; exit 64; }
+[ "$#" -eq 2 ] || { echo "usage: check-bundle-test.sh <ad-hoc app bundle> <acceptance app bundle>" >&2; exit 64; }
 app=$1
+acceptance=$2
 [ -d "$app" ] || { echo "check-bundle-test.sh: $app is not a bundle directory" >&2; exit 1; }
+[ -d "$acceptance" ] || { echo "check-bundle-test.sh: $acceptance is not a bundle directory" >&2; exit 1; }
 
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck disable=SC1091
 . "$here/epoch.sh"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+finished=false
+trap 'rm -rf "$work"; if [ "$finished" != true ]; then echo "check-bundle-test.sh: ended before every control ran" >&2; exit 1; fi' EXIT
 
 die() {
 	echo "check-bundle-test.sh: $1" >&2
@@ -31,11 +43,25 @@ die() {
 bash "$here/check-bundle.sh" --adhoc "$app" >/dev/null ||
 	die "the good ad-hoc bundle does not pass its own check"
 
-# epoch.sh: only e1 at epoch 1, eN then eN-1 above it, never two back.
+# The acceptance variant must be refused by the ad-hoc check itself (review
+# 3, I2; final F3, I-2): the refusal is a control here now, so an early
+# exit inside the check cannot read as a pass in either direction.
+if out=$(bash "$here/check-bundle.sh" --adhoc "$acceptance" 2>&1); then
+	die "the acceptance bundle passed the shape check"
+fi
+case $out in
+*"acceptance probe"*) ;;
+*) die "the acceptance bundle was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: the acceptance bundle is refused with the probe message, as it must be"
+
+# epoch.sh: only e1 at epoch 1, eN then eN-1 above it, never two back. The
+# scratch Ledger copy travels as an explicit argument (final F3), never an
+# environment override.
 epoch_groups_for() {
 	ledger="$work/Ledger-e$1.swift"
 	printf 'public let securityEpoch = %s\n' "$1" > "$ledger"
-	APPROVER_LEDGER="$ledger" approver_epoch_groups ABCDE12345
+	approver_epoch_groups ABCDE12345 "$ledger"
 }
 [ "$(epoch_groups_for 1)" = "ABCDE12345.dev.shadow.tailkeeper.approver.e1" ] ||
 	die "epoch.sh does not list exactly e1 at epoch 1"
@@ -78,9 +104,18 @@ plant get-task-allow \
 plant app-sandbox-off \
 	"com.apple.security.app-sandbox is not true" \
 	"Set :com.apple.security.app-sandbox false"
+plant network-client-off \
+	"com.apple.security.network.client is not true" \
+	"Set :com.apple.security.network.client false"
 plant extra-group \
 	"the keychain access groups are not exactly this epoch's" \
 	"Add :keychain-access-groups: string ABCDE12345.dev.shadow.tailkeeper.approver.extra"
+plant app-id-prefix \
+	"the application identifier does not pair the team with dev.shadow.tailkeeper.approver" \
+	"Set :com.apple.application-identifier ZZZZZZZZZZ.dev.shadow.tailkeeper.approver"
+plant app-id-suffix \
+	"the application identifier does not pair the team with dev.shadow.tailkeeper.approver" \
+	"Set :com.apple.application-identifier ABCDE12345.com.other.app"
 
 # Without the hardened runtime: re-signed with the same entitlements and no
 # runtime option.
@@ -103,13 +138,94 @@ if bash "$here/check-bundle.sh" --release "$app" >/dev/null 2>&1; then
 fi
 echo "check-bundle-test.sh: the release check refuses an ad-hoc bundle, as it must"
 
+# The bundle-shape controls with no control of their own until now (final
+# F3, I-4): a wrong bundle identifier, a symlink, a Contents/Frameworks
+# folder, a renamed executable and a byte changed after signing. Each copy
+# is re-signed ad hoc after the change, so the refusal must come from the
+# branch the defect names, not from the signature itself.
+wrong_identifier_app="$work/wrong-bundle-id.app"
+cp -R "$app" "$wrong_identifier_app"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.other.bundle" "$wrong_identifier_app/Contents/Info.plist"
+codesign --force -s - --options runtime --entitlements "$work/original.plist" "$wrong_identifier_app" >/dev/null 2>&1
+if out=$(bash "$here/check-bundle.sh" --adhoc "$wrong_identifier_app" 2>&1); then
+	die "the wrong-bundle-identifier plant passed the check"
+fi
+case $out in
+*"the bundle identifier is not dev.shadow.tailkeeper.approver"*) ;;
+*) die "the wrong bundle identifier was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a wrong CFBundleIdentifier is refused, as it must be"
+
+symlink_app="$work/symlink.app"
+cp -R "$app" "$symlink_app"
+mkdir -p "$symlink_app/Contents/Resources"
+# codesign signs only a symlink whose target is a relative path inside the
+# bundle, so the link points at a sibling file: the signature verifies, and
+# the refusal must come from the check's own symlink branch.
+cp "$symlink_app/Contents/Info.plist" "$symlink_app/Contents/Resources/real.plist"
+ln -s real.plist "$symlink_app/Contents/Resources/link"
+codesign --force -s - --options runtime --entitlements "$work/original.plist" "$symlink_app" >/dev/null 2>&1
+if out=$(bash "$here/check-bundle.sh" --adhoc "$symlink_app" 2>&1); then
+	die "the symlink plant passed the check"
+fi
+case $out in
+*"the bundle contains a symlink"*) ;;
+*) die "the symlink was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a symlink inside the bundle is refused, as it must be"
+
+frameworks_app="$work/frameworks.app"
+cp -R "$app" "$frameworks_app"
+mkdir -p "$frameworks_app/Contents/Frameworks"
+codesign --force -s - --options runtime --entitlements "$work/original.plist" "$frameworks_app" >/dev/null 2>&1
+if out=$(bash "$here/check-bundle.sh" --adhoc "$frameworks_app" 2>&1); then
+	die "the Contents/Frameworks plant passed the check"
+fi
+case $out in
+*"the bundle has Contents/Frameworks"*) ;;
+*) die "the Contents/Frameworks folder was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a Contents/Frameworks folder is refused, as it must be"
+
+renamed_app="$work/renamed-executable.app"
+cp -R "$app" "$renamed_app"
+mv "$renamed_app/Contents/MacOS/approver" "$renamed_app/Contents/MacOS/other"
+/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable other" "$renamed_app/Contents/Info.plist"
+codesign --force -s - --options runtime --entitlements "$work/original.plist" "$renamed_app" >/dev/null 2>&1
+if out=$(bash "$here/check-bundle.sh" --adhoc "$renamed_app" 2>&1); then
+	die "the renamed-executable plant passed the check"
+fi
+case $out in
+*"the executable is not Contents/MacOS/approver"*) ;;
+*) die "the renamed executable was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a renamed executable is refused, as it must be"
+
+byte_changed_app="$work/byte-changed.app"
+cp -R "$app" "$byte_changed_app"
+printf 'X' | dd of="$byte_changed_app/Contents/MacOS/approver" bs=1 seek=4096 conv=notrunc 2>/dev/null
+if out=$(bash "$here/check-bundle.sh" --adhoc "$byte_changed_app" 2>&1); then
+	die "the byte-changed plant passed the check"
+fi
+case $out in
+*"the signature does not verify"*) ;;
+*) die "the byte changed after signing was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a byte changed after signing is refused, as it must be"
+
 # The owner's build against a stub toolchain (review 4, D-C2): no
 # certificate, no real profile, no real swift — stubs stand in, and
 # build-app.sh must read the profile's entitlement keys the way Apple
-# writes them and refuse a profile of another team. The stub swift copies
+# writes them, refuse a profile of another team, and refuse a profile that
+# grants no group the epoch needs (final F3, M-1). The stub swift copies
 # the ad-hoc bundle's binary, so the rendered entitlements can be read back
 # from the stub-signed bundle.
-write_stub_profile() { # write_stub_profile <file> <team> <app-id team> <group team>
+write_stub_profile() { # write_stub_profile <file> <team> <app-id team> <groups, one per line>
+	local groups_line
+	# The groups argument is split on purpose: one line per group name, and
+	# group names carry no spaces.
+	# shellcheck disable=SC2086
+	groups_line=$(printf '		<string>%s</string>\n' $4)
 	cat > "$1" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -127,7 +243,7 @@ write_stub_profile() { # write_stub_profile <file> <team> <app-id team> <group t
 		<string>$2</string>
 		<key>keychain-access-groups</key>
 		<array>
-			<string>$4.dev.shadow.tailkeeper.approver.e1</string>
+$groups_line
 		</array>
 	</dict>
 </dict>
@@ -192,7 +308,8 @@ export STUB_SWIFT_BIN_DIR="$work/binout"
 export STUB_SWIFT_BINARY="$app/Contents/MacOS/approver"
 stub_out="$work/stubout"
 good_profile="$work/profile-good.plist"
-write_stub_profile "$good_profile" ABCDE12345 ABCDE12345 ABCDE12345
+good_groups="ABCDE12345.dev.shadow.tailkeeper.approver.e1"
+write_stub_profile "$good_profile" ABCDE12345 ABCDE12345 "$good_groups"
 if ! out=$(PATH="$stub_bin:$PATH" APPROVER_PROFILE="$good_profile" STUB_SECURITY_PROFILE="$good_profile" \
 	bash "$here/build-app.sh" --out "$stub_out" 2>&1); then
 	die "the owner build refuses a profile in the real key shape: $out"
@@ -216,7 +333,7 @@ stub_app_id=$(/usr/libexec/PlistBuddy -c "Print :com.apple.application-identifie
 echo "check-bundle-test.sh: the owner build renders the S0 entitlement keys from the stub profile"
 
 wrong_identifier="$work/profile-wrong-identifier.plist"
-write_stub_profile "$wrong_identifier" ABCDE12345 ZZZZZZZZZZ ABCDE12345
+write_stub_profile "$wrong_identifier" ABCDE12345 ZZZZZZZZZZ "$good_groups"
 if out=$(PATH="$stub_bin:$PATH" APPROVER_PROFILE="$wrong_identifier" STUB_SECURITY_PROFILE="$wrong_identifier" \
 	bash "$here/build-app.sh" --out "$work/stubout2" 2>&1); then
 	die "the owner build accepted a profile whose application identifier is another team's"
@@ -228,7 +345,7 @@ esac
 echo "check-bundle-test.sh: the owner build refuses a profile whose application identifier is another team's"
 
 other_groups="$work/profile-other-team-groups.plist"
-write_stub_profile "$other_groups" ABCDE12345 ABCDE12345 ZZZZZZZZZZ
+write_stub_profile "$other_groups" ABCDE12345 ABCDE12345 "ZZZZZZZZZZ.dev.shadow.tailkeeper.approver.e1"
 if out=$(PATH="$stub_bin:$PATH" APPROVER_PROFILE="$other_groups" STUB_SECURITY_PROFILE="$other_groups" \
 	bash "$here/build-app.sh" --out "$work/stubout3" 2>&1); then
 	die "the owner build accepted a profile whose keychain groups belong to another team"
@@ -238,6 +355,18 @@ case $out in
 *) die "the other-team groups were refused for the wrong reason: $out" ;;
 esac
 echo "check-bundle-test.sh: the owner build refuses keychain groups of another team"
+
+unrelated_group="$work/profile-unrelated-group.plist"
+write_stub_profile "$unrelated_group" ABCDE12345 ABCDE12345 "ABCDE12345.com.other.app"
+if out=$(PATH="$stub_bin:$PATH" APPROVER_PROFILE="$unrelated_group" STUB_SECURITY_PROFILE="$unrelated_group" \
+	bash "$here/build-app.sh" --out "$work/stubout4" 2>&1); then
+	die "the owner build accepted a profile granting no group the epoch needs"
+fi
+case $out in
+*"the profile does not grant every keychain access group this epoch needs"*) ;;
+*) die "the unrelated group was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: the owner build refuses a profile granting no group the epoch needs"
 
 # The release-mode branches with a faked codesign display (review 4, N-3,
 # plants W8 and W9): the release check needs a Developer ID signature and a
@@ -267,17 +396,18 @@ release_team=ZZZZZZZZZZ
 printf 'not a profile: the stub security decodes whatever the fixture carries\n' \
 	> "$release_app/Contents/embedded.provisionprofile"
 release_ents="$work/release.entitlements"
-release_groups=""
+release_groups=$(approver_epoch_groups "$release_team")
+release_group_lines=""
 while IFS= read -r group; do
-	release_groups="$release_groups		<string>$group</string>
+	release_group_lines="$release_group_lines		<string>$group</string>
 "
-done < <(approver_epoch_groups "$release_team")
-APPROVER_TEAM="$release_team" APPROVER_GROUPS="$release_groups" awk \
+done <<< "$release_groups"
+APPROVER_TEAM="$release_team" APPROVER_GROUPS="$release_group_lines" awk \
 	'{ gsub(/@TEAM@/, ENVIRON["APPROVER_TEAM"]); gsub(/@GROUPS@/, ENVIRON["APPROVER_GROUPS"]); print }' \
 	"$here/../app/approver.entitlements.in" > "$release_ents"
 codesign --force -s - --options runtime --entitlements "$release_ents" "$release_app" >/dev/null 2>&1
 release_profile="$work/release-profile.plist"
-write_stub_profile "$release_profile" "$release_team" "$release_team" "$release_team"
+write_stub_profile "$release_profile" "$release_team" "$release_team" "ZZZZZZZZZZ.dev.shadow.tailkeeper.approver.e1"
 good_display=$(cat <<DISPLAY
 Executable=$release_app/Contents/MacOS/approver
 Identifier=dev.shadow.tailkeeper.approver
@@ -336,7 +466,7 @@ esac
 echo "check-bundle-test.sh: a signature whose team differs from the entitlement team is refused, as it must be"
 
 other_profile="$work/release-profile-other-team.plist"
-write_stub_profile "$other_profile" YYYYYYYYYY YYYYYYYYYY YYYYYYYYYY
+write_stub_profile "$other_profile" YYYYYYYYYY YYYYYYYYYY "YYYYYYYYYY.dev.shadow.tailkeeper.approver.e1"
 if out=$(run_release "$good_display" "$release_app" "$other_profile"); then
 	die "an embedded profile of another team passes the release check"
 fi
@@ -350,17 +480,18 @@ test_team_app="$work/release-test-team.app"
 cp -R "$app" "$test_team_app"
 printf 'not a profile: the stub security decodes whatever the fixture carries\n' \
 	> "$test_team_app/Contents/embedded.provisionprofile"
-test_groups=""
+test_groups=$(approver_epoch_groups ABCDE12345)
+test_group_lines=""
 while IFS= read -r group; do
-	test_groups="$test_groups		<string>$group</string>
+	test_group_lines="$test_group_lines		<string>$group</string>
 "
-done < <(approver_epoch_groups ABCDE12345)
-APPROVER_TEAM=ABCDE12345 APPROVER_GROUPS="$test_groups" awk \
+done <<< "$test_groups"
+APPROVER_TEAM=ABCDE12345 APPROVER_GROUPS="$test_group_lines" awk \
 	'{ gsub(/@TEAM@/, ENVIRON["APPROVER_TEAM"]); gsub(/@GROUPS@/, ENVIRON["APPROVER_GROUPS"]); print }' \
 	"$here/../app/approver.entitlements.in" > "$work/release-test-team.entitlements"
 codesign --force -s - --options runtime --entitlements "$work/release-test-team.entitlements" "$test_team_app" >/dev/null 2>&1
 test_profile="$work/release-profile-test-team.plist"
-write_stub_profile "$test_profile" ABCDE12345 ABCDE12345 ABCDE12345
+write_stub_profile "$test_profile" ABCDE12345 ABCDE12345 "$good_groups"
 test_display=$(printf '%s\n' "$good_display" | sed 's/ZZZZZZZZZZ/ABCDE12345/g')
 if out=$(run_release "$test_display" "$test_team_app" "$test_profile"); then
 	die "a release bundle signed with the test team passes the release check"
@@ -371,4 +502,5 @@ case $out in
 esac
 echo "check-bundle-test.sh: a release bundle with the test team identifier is refused, as it must be"
 
+finished=true
 echo "check-bundle-test.sh: every control behaved"

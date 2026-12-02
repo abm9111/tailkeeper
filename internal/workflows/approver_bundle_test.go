@@ -32,8 +32,10 @@ func approverTargetBody(makefile, target string) []string {
 
 // TestCIBuildsAndChecksTheAdHocApproverBundle holds the macOS CI leg that
 // slice 2b's bundle check needs (ruling B11): the test-os job must install
-// SwiftLint and print its version (B10), run the lint ratchet, and build the
-// ad-hoc bundle and run check-bundle.sh on it, each gated to the macOS leg of
+// the pinned SwiftLint and print its version (B10; edited in the final fix
+// round — the install is now the checksum-pinned portable release, no longer
+// brew, per VIGIL INFRA-001), run the lint ratchet, and build the ad-hoc
+// bundle and run check-bundle.sh on it, each gated to the macOS leg of
 // test-os and none of it in any other job. Without the step, the bundle's
 // shape is never checked anywhere the owner does not run by hand.
 func TestCIBuildsAndChecksTheAdHocApproverBundle(t *testing.T) {
@@ -44,7 +46,7 @@ func TestCIBuildsAndChecksTheAdHocApproverBundle(t *testing.T) {
 	}
 	install, lint, check := -1, -1, -1
 	for i, s := range j.Steps {
-		if strings.Contains(s.Run, "brew install swiftlint") && strings.Contains(s.Run, "swiftlint --version") {
+		if strings.Contains(s.Run, "portable_swiftlint.zip") && strings.Contains(s.Run, "shasum -a 256 -c") {
 			install = i
 		}
 		if s.Run == "make swift-lint" {
@@ -58,7 +60,7 @@ func TestCIBuildsAndChecksTheAdHocApproverBundle(t *testing.T) {
 		}
 	}
 	if install == -1 {
-		t.Fatal("the macOS leg never installs SwiftLint and prints its version: the ratchet's judge is unknown in CI")
+		t.Fatal("the macOS leg never installs the checksum-pinned SwiftLint and prints its version: the ratchet's judge is unknown in CI")
 	}
 	if lint == -1 {
 		t.Fatal("the macOS leg does not run make swift-lint: the lint ratchet never runs in CI")
@@ -87,10 +89,12 @@ func TestCIBuildsAndChecksTheAdHocApproverBundle(t *testing.T) {
 // TestTheApproverBundleTargetsExist holds the Makefile side of B11 and of
 // review 3 I1 and I2: the owner's signed target runs the build script and
 // then the release check, never the acceptance variant; the CI target builds
-// the ad-hoc bundle and checks it, builds the acceptance variant and requires
-// the check to refuse it with the probe message, and runs the negative
-// controls in check-bundle-test.sh; the actionlint target shellchecks the
-// helper's scripts like the repository's own.
+// the ad-hoc bundle and checks it, builds the acceptance variant, and runs
+// the negative controls in check-bundle-test.sh over both bundles — the
+// acceptance refusal moved into the control script in the final fix round
+// (F3 I-2), so the target hands over both bundle paths and the controls
+// require the refusal; the actionlint target shellchecks the helper's
+// scripts like the repository's own.
 func TestTheApproverBundleTargetsExist(t *testing.T) {
 	data, err := os.ReadFile("../../Makefile")
 	if err != nil {
@@ -123,11 +127,8 @@ func TestTheApproverBundleTargetsExist(t *testing.T) {
 	if !strings.Contains(checkJoined, "bash macos/Approver/scripts/build-app.sh --adhoc --acceptance") {
 		t.Error("approver-app-check never compiles the acceptance probes: an API change breaks the owner's probe build silently in CI")
 	}
-	if !strings.Contains(checkJoined, "acceptance probe") {
-		t.Error("approver-app-check does not require the acceptance bundle's refusal to name the probe: a bundle refused for the wrong reason reads as a pass")
-	}
-	if !strings.Contains(checkJoined, `bash macos/Approver/scripts/check-bundle-test.sh "macos/Approver/build/adhoc/tailkeeper Approver.app"`) {
-		t.Error("approver-app-check never runs check-bundle-test.sh: CI feeds check-bundle.sh no bad bundle, so its negatives are unproven")
+	if !strings.Contains(checkJoined, `bash macos/Approver/scripts/check-bundle-test.sh "macos/Approver/build/adhoc/tailkeeper Approver.app" "macos/Approver/build/acceptance/tailkeeper Approver.app"`) {
+		t.Error("approver-app-check never runs check-bundle-test.sh over both bundles: CI feeds check-bundle.sh no bad bundle, so its negatives are unproven")
 	}
 	action := approverTargetBody(makefile, "actionlint")
 	found := false

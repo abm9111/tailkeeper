@@ -3,3 +3,10 @@
 /.build/
 /.swiftpm/
 /build/
+
+# Apple signing material, defence in depth: profiles, certificates and
+# private keys are owner files outside the repository.
+*.provisionprofile
+*.p12
+*.cer
+*.mobileprovision

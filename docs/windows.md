@@ -175,6 +175,8 @@ One subtest skips outside CI only, so it is in neither list: the `symlink` case 
 - `TestChangelogTopSectionGivesReleaseNotes` (`internal/workflows`): the release job's command is a POSIX shell command that runs awk.
 - `TestChangelogNotesCheckFindsAnEmptySection` (`internal/workflows`): the release job's command is a POSIX shell command that runs awk.
 - `TestTheActionlintTargetFailsWhenAnyCheckOfTheRecipesFails` (`internal/workflows`): the target is a POSIX shell recipe that runs make with shell stand-ins.
+- `TestNotarizeRefusesWhenTheBundleCheckFails` (`internal/workflows`): the script it runs is a bash script, driven through recording stubs.
+- `TestTheAccessGroupFormatAgreesBetweenSwiftAndShell` (`internal/workflows`): it runs the epoch script through a bash subshell.
 - `TestTheGitHubActionsConfigParses` (`internal/workflows`): the recipe's configuration is for a Linux runner: its POSIX absolute path is not absolute on Windows.
 - `TestTheCronScriptExitsWithTheCodeOfTheFailingCommandAndPingsOnlyOnSuccess` (`internal/workflows`): the recipe's check script is a POSIX shell script.
 - `TestTheVerifyStepStopsBeforeInstallingWhenAnyCheckFails` (`internal/workflows`): the workflow step is a bash script.

@@ -64,11 +64,22 @@ test:
 # The Swift tests of the macOS approver helper. SWIFT_TEST_FLAGS adds flags to
 # swift test, for example --disable-sandbox on a host that forbids sandbox-exec;
 # it is empty by default, so SwiftPM keeps its build sandbox. Other hosts skip,
-# so `make verify` stays portable.
+# so `make verify` stays portable. APPROVER_REQUIRE_WINDOW=1 (CI pins it) adds
+# the window-session contract (final F2, I-3): seven window tests skip when
+# the runner has no display, and a green run that skipped them proves nothing,
+# so the target greps the XCTest output for skipped tests and fails above
+# zero instead of letting CI read a pass that never opened a window.
 SWIFT_TEST_FLAGS ?=
+APPROVER_REQUIRE_WINDOW ?=
 swift-test:
 ifeq ($(shell uname -s),Darwin)
-	swift test --package-path macos/Approver $(SWIFT_TEST_FLAGS)
+	@log=$$(mktemp) || exit 1; trap 'rm -f "$$log"' EXIT INT TERM; \
+	swift test --package-path macos/Approver $(SWIFT_TEST_FLAGS) >"$$log" 2>&1; status=$$?; cat "$$log"; \
+	[ "$$status" -eq 0 ] || exit "$$status"; \
+	if [ "$(APPROVER_REQUIRE_WINDOW)" = "1" ]; then \
+		skipped=$$(grep "' skipped" "$$log" | wc -l | tr -d ' '); \
+		[ "$$skipped" -eq 0 ] || { echo "swift-test: $$skipped test(s) skipped and APPROVER_REQUIRE_WINDOW=1: the window behaviours went untested"; exit 1; }; \
+	fi
 else
 	@echo "swift-test: skipped (macOS only)"
 endif
@@ -107,29 +118,21 @@ else
 endif
 
 # The bundle checks CI runs (rulings B10 and B11, review 3 I1 and I2): build
-# the ad-hoc bundle and check it, build the acceptance variant and require
-# the check to refuse it with the probe message, then run the negative
-# controls in check-bundle-test.sh — a check that has only ever seen a good
-# bundle proves nothing. SWIFT_BUILD_FLAGS adds flags to the script's swift
-# build the way SWIFT_TEST_FLAGS does for swift test; it is empty by default,
-# so CI runs the build as written.
+# the ad-hoc bundle and check it, build the acceptance variant, then run
+# check-bundle-test.sh over both — the acceptance refusal is a control there
+# now (final F3, I-2), and the target requires the script's own "every
+# control behaved" line, so an early exit inside it cannot read as a pass.
+# SWIFT_BUILD_FLAGS adds flags to the script's swift build the way
+# SWIFT_TEST_FLAGS does for swift test; it is empty by default, so CI runs
+# the build as written.
 SWIFT_BUILD_FLAGS ?=
 approver-app-check:
 ifeq ($(shell uname -s),Darwin)
 	bash macos/Approver/scripts/build-app.sh --adhoc
 	bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/adhoc/tailkeeper Approver.app"
 	bash macos/Approver/scripts/build-app.sh --adhoc --acceptance
-	@if out=$$(bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/acceptance/tailkeeper Approver.app" 2>&1); then \
-		echo "approver-app-check: the acceptance bundle passed the shape check"; \
-		exit 1; \
-	elif echo "$$out" | grep -q "acceptance probe"; then \
-		echo "approver-app-check: the acceptance bundle is refused with the probe message, as it must be"; \
-	else \
-		echo "approver-app-check: the acceptance bundle was refused for the wrong reason:"; \
-		echo "$$out"; \
-		exit 1; \
-	fi
-	bash macos/Approver/scripts/check-bundle-test.sh "macos/Approver/build/adhoc/tailkeeper Approver.app"
+	@out=$$(bash macos/Approver/scripts/check-bundle-test.sh "macos/Approver/build/adhoc/tailkeeper Approver.app" "macos/Approver/build/acceptance/tailkeeper Approver.app" 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
+	printf '%s\n' "$$out" | grep -q "every control behaved" || { echo "approver-app-check: check-bundle-test.sh never reached its final line"; exit 1; }
 else
 	@echo "approver-app-check: skipped (macOS only)"
 endif

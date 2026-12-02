@@ -96,15 +96,13 @@ app_id=$(/usr/libexec/PlistBuddy -c "Print :com.apple.application-identifier" "$
 	fail "the application identifier does not pair the team with dev.shadow.tailkeeper.approver"
 
 # The access groups of this epoch (ruling B9): the current group and, above
-# epoch 1, the one before — from epoch.sh, never a copy.
-expected_groups=()
-while IFS= read -r group; do
-	expected_groups+=("$group")
-done < <(approver_epoch_groups "$team")
+# epoch 1, the one before — from epoch.sh, never a copy. Captured in a
+# variable first: under set -e a process substitution would swallow a
+# failing epoch read (final F3, VIGIL CODE-002).
+expected_groups=$(approver_epoch_groups "$team")
 actual_groups=$(sed -n '/keychain-access-groups/,/<\/array>/p' "$formatted" |
 	sed -n 's|^[[:space:]]*<string>\(.*\)</string>|\1|p')
-expected_joined=$(printf '%s\n' "${expected_groups[@]}")
-[ "$actual_groups" = "$expected_joined" ] ||
+[ "$actual_groups" = "$expected_groups" ] ||
 	fail "the keychain access groups are not exactly this epoch's"
 
 if [ "$mode" = release ]; then
@@ -123,22 +121,24 @@ if [ "$mode" = release ]; then
 	profile_team=$(plutil -extract TeamIdentifier.0 raw -o - "$decoded")
 	[ "$profile_team" = "$team" ] || fail "the embedded profile is for another team"
 	# A closed file list (review 3, plant P13b): every Mach-O in the bundle
-	# lives in Contents/MacOS.
+	# lives in Contents/MacOS. Captured in a variable first: under set -e a
+	# process substitution would swallow a failing find (final F3, M-2).
+	file_list=$(find "$app" -type f -exec file {} +)
 	while IFS= read -r listed; do
 		case $listed in
 		"$app/Contents/MacOS/"*) ;;
 		*Mach-O*) fail "the bundle holds a Mach-O outside Contents/MacOS" ;;
 		esac
-	done < <(find "$app" -type f -exec file {} +)
+	done <<< "$file_list"
 fi
 
 # The names are matched at word boundaries, and three short ones are left
 # out: released code already carries the words "either" (a Requirement case),
 # "keys" and "keychain" (the Keychain's own status text), so those three
-# would refuse every release. The eight checked names cannot appear in a
+# would refuse every release. The 10 checked names cannot appear in a
 # binary built without --acceptance.
 binary="$app/Contents/MacOS/approver"
-for name in sign-p sign-b no-second-sheet biometric-only exists-uiskip clamshell popup cleanup acceptance; do
+for name in sign-p sign-b no-second-sheet biometric-only exists-uiskip clamshell popup cleanup cancel-sheet acceptance; do
 	if LC_ALL=C grep -a -q -w -F -- "$name" "$binary"; then
 		fail "the binary names the acceptance probe $name; build without --acceptance"
 	fi

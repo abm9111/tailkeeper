@@ -5,28 +5,34 @@
 # epoch 1 while the helper uses another. build-app.sh and check-bundle.sh
 # source this file; check-bundle-test.sh checks its groups against the rules
 # for epochs 1, 2 and 3. The Team ID arrives as an argument and is never
-# printed here.
+# printed here. The Ledger path is an explicit argument too, never an
+# environment override (final F3): a build cannot be pointed at a different
+# copy by an exported variable.
 set -euo pipefail
 
-# approver_epoch prints the security epoch: the `public let securityEpoch`
-# line of the Ledger copy named by APPROVER_LEDGER (the package's own
+# approver_epoch [ledger] prints the security epoch: the `public let
+# securityEpoch` line of the Ledger named by the argument (the package's own
 # Ledger.swift by default, found next to this file).
 approver_epoch() {
-	local ledger=${APPROVER_LEDGER:-"$(cd "$(dirname "${BASH_SOURCE[0]}")/../Sources/ApproverCore" && pwd)/Ledger.swift"}
+	local ledger=${1:-"$(cd "$(dirname "${BASH_SOURCE[0]}")/../Sources/ApproverCore" && pwd)/Ledger.swift"}
 	local number
 	number=$(sed -n 's/^public let securityEpoch = \([0-9][0-9]*\)$/\1/p' "$ledger" | head -n 1)
-	[ -n "$number" ] || { echo "epoch.sh: no public let securityEpoch line in $ledger" >&2; return 1; }
+	[ -n "$number" ] || { echo "epoch.sh: no public let securityEpoch line in the Ledger" >&2; return 1; }
 	printf '%s\n' "$number"
 }
 
-# approver_epoch_groups <teamID> prints the keychain access groups the
-# entitlement lists for that team (ruling B9): only e1 at epoch 1, eN and
+# approver_epoch_groups <teamID> [ledger] prints the keychain access groups
+# the entitlement lists for that team (ruling B9): only e1 at epoch 1, eN and
 # eN-1 from epoch 2 — never more, so an older helper cannot reach two epochs
 # back.
 approver_epoch_groups() {
-	[ "$#" -eq 1 ] || { echo "epoch.sh: approver_epoch_groups needs exactly the team identifier" >&2; return 64; }
+	[ "$#" -ge 1 ] || { echo "epoch.sh: approver_epoch_groups needs the team identifier" >&2; return 64; }
 	local team=$1 e i
-	e=$(approver_epoch)
+	if [ "$#" -ge 2 ]; then
+		e=$(approver_epoch "$2")
+	else
+		e=$(approver_epoch)
+	fi
 	i=$e
 	while [ "$i" -ge 1 ] && [ "$i" -ge $((e - 1)) ]; do
 		printf '%s.dev.shadow.tailkeeper.approver.e%s\n' "$team" "$i"

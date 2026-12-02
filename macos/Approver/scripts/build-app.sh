@@ -58,10 +58,13 @@ if ! $adhoc; then
 	[ -f "$profile" ] || { echo "build-app.sh: no provisioning profile at APPROVER_PROFILE" >&2; exit 1; }
 fi
 
-# The versions the bundle carries (review 3, M6): the short version is the
-# newest vX.Y.Z tag without its v (0.0.0 while there is none), the build
-# version the number of commits, so both stay numeric.
-short=$(git -C "$repo" tag -l 'v*.*.*' --sort=-v:refname | head -n 1)
+# The versions the bundle carries (review 3, M6; final F3): the short
+# version comes only from a tag that is exactly vX.Y.Z — the old glob also
+# accepted v1.2.3-rc1, and any tag text could inject plist content — taken
+# as the newest such tag, so tag the release before building (final F3,
+# M-9); otherwise the bundle reports 0.0.0. The build version is the number
+# of commits, so both stay numeric.
+short=$(git -C "$repo" tag -l --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
 short=${short#v}
 [ -n "$short" ] || short=0.0.0
 build=$(git -C "$repo" rev-list --count HEAD 2>/dev/null || echo 0)
@@ -127,6 +130,10 @@ else
 		{ echo "build-app.sh: the profile's application identifier is not the helper's" >&2; exit 1; }
 	profile_groups=$(plutil -extract 'Entitlements.keychain-access-groups' json -o - "$decoded") ||
 		{ echo "build-app.sh: the profile grants no keychain access group array" >&2; exit 1; }
+	# The array's entries one per line, captured in a variable first: under
+	# set -e a process substitution's producer failure would be invisible
+	# (final F3, VIGIL CODE-002).
+	profile_group_list=$(tr -d '[]" ' <<< "$profile_groups" | tr ',' '\n')
 	# A prefix check over the array's entries, never a grep over the whole
 	# profile: the application identifier line alone would satisfy a grep
 	# while the groups themselves belong to another team.
@@ -135,23 +142,49 @@ else
 		case $group in
 		"$team."*) group_under_team=true ;;
 		esac
-	done < <(tr -d '[]" ' <<< "$profile_groups" | tr ',' '\n')
+	done <<< "$profile_group_list"
 	$group_under_team ||
 		{ echo "build-app.sh: the profile grants no keychain access group under the team" >&2; exit 1; }
+	# Every group this epoch needs (final F3, M-1): the profile wildcard
+	# covers the team, or the profile grants each group epoch.sh lists by
+	# name — a team-prefixed group of another app alone would build a
+	# helper whose keychain group the entitlement does not carry.
+	epoch_groups=$(approver_epoch_groups "$team")
+	groups_wildcard=false
+	while IFS= read -r group; do
+		case $group in
+		"$team.*") groups_wildcard=true ;;
+		esac
+	done <<< "$profile_group_list"
+	if ! $groups_wildcard; then
+		every_group=true
+		while IFS= read -r wanted; do
+			[ -n "$wanted" ] || continue
+			case "$profile_group_list" in
+			*"$wanted"*) ;;
+			*) every_group=false ;;
+			esac
+		done <<< "$epoch_groups"
+		$every_group ||
+			{ echo "build-app.sh: the profile does not grant every keychain access group this epoch needs" >&2; exit 1; }
+	fi
 	cp "$profile" "$bundle/Contents/embedded.provisionprofile"
 	identity="Developer ID Application"
 	sign_args=(--timestamp)
 fi
 
-groups=""
+# The entitlement groups, captured in a variable first: under set -e a
+# process substitution would swallow a failing epoch read (final F3, M-2).
+groups=$(approver_epoch_groups "$team")
+group_lines=""
 while IFS= read -r group; do
-	groups="$groups		<string>$group</string>
+	group_lines="$group_lines		<string>$group</string>
 "
-done < <(approver_epoch_groups "$team")
+done <<< "$groups"
 # The group lines carry newlines, so they travel through the environment: an
 # awk -v assignment cannot hold one, and the names must not collide with a
 # shell variable (GROUPS is bash's own group-id array).
-APPROVER_TEAM="$team" APPROVER_GROUPS="$groups" awk \
+APPROVER_TEAM="$team" APPROVER_GROUPS="$group_lines" awk \
 	'{ gsub(/@TEAM@/, ENVIRON["APPROVER_TEAM"]); gsub(/@GROUPS@/, ENVIRON["APPROVER_GROUPS"]); print }' \
 	"$here/app/approver.entitlements.in" > "$entitlements"
 
