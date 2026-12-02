@@ -29,7 +29,7 @@ public enum SetupMessage {
     public static let allRefusals: [SetupRefusal] = [
         .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .storeFailed,
         .keysFailed, .testDenied, .stateUnsaved, .epochTooOld,
-        .alreadyConfigured, .proofFailed, .inProgress, .cancelled,
+        .alreadyConfigured, .proofFailed, .inProgress, .cancelled, .undoIncomplete,
     ]
 
     public static func text(for refusal: SetupRefusal) -> String {
@@ -60,6 +60,8 @@ public enum SetupMessage {
             return "A setup is already running on this Mac."
         case .cancelled:
             return "Setup was cancelled. Nothing was stored."
+        case .undoIncomplete:
+            return "Setup did not finish and could not remove what it stored. Open settings and use Remove."
         }
     }
 }
@@ -161,7 +163,7 @@ public final class SetupModel {
         case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .testDenied, .proofFailed:
             return true
         case .storeFailed, .keysFailed, .stateUnsaved, .epochTooOld, .alreadyConfigured,
-             .inProgress, .cancelled:
+             .inProgress, .cancelled, .undoIncomplete:
             return false
         }
     }

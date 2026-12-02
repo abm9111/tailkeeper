@@ -50,8 +50,12 @@ public enum Display {
         guard !added.isEmpty || !removed.isEmpty else { return nil }
         let name = sanitise(deviceName)
         let id = sanitise(deviceID)
-        let addedTags = added.map { sanitise($0) }
-        let removedTags = removed.map { sanitise($0) }
+        // Tags sanitise at ReviewSheet.tagLimit, not the 64-character name
+        // cap: a valid tag reaches 68 characters, and the 64 cap turned two
+        // tags differing after character 64 into the same "..." line (final
+        // review F1, M1).
+        let addedTags = added.map { sanitise($0, limit: ReviewSheet.tagLimit) }
+        let removedTags = removed.map { sanitise($0, limit: ReviewSheet.tagLimit) }
         let suffix = " on \"\(name)\" (\(id))"
         var addedShown = addedTags.count
         var removedShown = removedTags.count
@@ -74,6 +78,31 @@ public enum Display {
         if let part = side("add", tags: added, shown: addedShown) { parts.append(part) }
         if let part = side("remove", tags: removed, shown: removedShown) { parts.append(part) }
         return parts.joined(separator: " and ")
+    }
+
+    /// reasonFits reports whether reason can show the whole change: every tag
+    /// sanitises whole at ReviewSheet.tagLimit (no tag cut to "...") and the
+    /// whole reason fits maxReasonLength with no tag hidden behind "and N
+    /// more". The session refuses a plan whose answer is false before the
+    /// popup: a sheet that cannot show the change faithfully must not open
+    /// (final review F1, M1).
+    public static func reasonFits(
+        deviceName: String,
+        deviceID: String,
+        added: [String],
+        removed: [String]
+    ) -> Bool {
+        guard !added.isEmpty || !removed.isEmpty else { return false }
+        for tag in added + removed
+        where sanitise(tag, limit: ReviewSheet.tagLimit) != sanitise(tag, limit: .max) {
+            return false
+        }
+        let addedTags = added.map { sanitise($0, limit: ReviewSheet.tagLimit) }
+        let removedTags = removed.map { sanitise($0, limit: ReviewSheet.tagLimit) }
+        let suffix = " on \"\(sanitise(deviceName))\" (\(sanitise(deviceID)))"
+        let whole = change(added: addedTags, addedShown: addedTags.count,
+            removed: removedTags, removedShown: removedTags.count) + suffix
+        return whole.utf8.count <= maxReasonLength
     }
 
     private static func side(_ verb: String, tags: [String], shown: Int) -> String? {

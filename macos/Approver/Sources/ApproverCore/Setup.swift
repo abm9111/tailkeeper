@@ -14,7 +14,9 @@ import Foundation
 /// always and key B only when it does, and deleteKeys removes both.
 public protocol KeyMaker: Sendable {
     func createKeys(biometric: Bool) throws -> [(KeyClass, [UInt8])]
-    func deleteKeys()
+    /// throws so a failed deletion is reported (final review F1, M5): setup's
+    /// undo must be able to tell the owner a key could not be removed.
+    func deleteKeys() throws
 }
 
 /// Where setup stores the write client's credentials. The live value is
@@ -43,6 +45,11 @@ public enum SetupRefusal: Error, Equatable {
     /// The person closed the setup window (review 3, I8): the window, not the
     /// session, throws it, and it ends the run without storing anything.
     case cancelled
+    /// The undo could not remove everything setup stored or created (final
+    /// review F1, M5): the run replaces its original refusal with this one, so
+    /// the owner is told to run Remove in the settings window instead of being
+    /// told the stored credential is gone.
+    case undoIncomplete
 }
 
 /// One setup run: validate the paste, check the epoch, refuse a helper that is
@@ -148,7 +155,12 @@ public actor SetupSession {
             let created = try await keyedSteps(epoch: body.epoch, tailnetID: body.tailnetID)
             return created
         } catch {
-            await undo(tailnetID: body.tailnetID)
+            // A failed undo replaces the refusal: the owner must be told the
+            // cleanup did not finish, not that the stored credential is gone
+            // (final review F1, M5).
+            if !(await undo(tailnetID: body.tailnetID)) {
+                throw SetupRefusal.undoIncomplete
+            }
             throw error
         }
     }
@@ -233,7 +245,11 @@ public actor SetupSession {
 
     private func createKeys() throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
         do {
-            return try keys.createKeys(biometric: auth.touchIDAvailable)
+            // biometryUsable, not touchIDAvailable (final review F1, C1):
+            // before setup runs key B does not exist, so touchIDAvailable
+            // would be false on every Mac and a Touch ID Mac would never get
+            // key B.
+            return try keys.createKeys(biometric: auth.biometryUsable)
         } catch {
             throw .keysFailed
         }
@@ -307,13 +323,23 @@ public actor SetupSession {
     }
 
     /// undo removes the secret first, then the keys, on a thrown refusal or a
-    /// cancellation after the secret was stored (review 4, D-I1). A removal
-    /// that fails is not retried here: the refusal already tells the owner
-    /// setup failed, and the settings window's Remove is the way to clear
-    /// anything left behind.
-    private func undo(tailnetID: String) async {
-        try? await secrets.remove(tailnetID: tailnetID)
-        keys.deleteKeys()
+    /// cancellation after the secret was stored (review 4, D-I1). It reports
+    /// whether the removal fully succeeded (final review F1, M5): run throws
+    /// undoIncomplete when it did not, so the owner is told to use Remove in
+    /// the settings window instead of being told the credential is gone. A
+    /// failed removal is not retried here.
+    private func undo(tailnetID: String) async -> Bool {
+        do {
+            try await secrets.remove(tailnetID: tailnetID)
+        } catch {
+            return false
+        }
+        do {
+            try keys.deleteKeys()
+        } catch {
+            return false
+        }
+        return true
     }
 
     /// Paste is the trimmed pair the window handed over. It is a value, so the

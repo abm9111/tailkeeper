@@ -29,6 +29,7 @@ private struct SetupWindowOwner: OwnerAuthenticator {
 
 private struct SetupWindowAuthenticator: Authenticator {
     var touchIDAvailable: Bool { false }
+    var biometryUsable: Bool { false }
 
     func approve(reason: String, requirement: Requirement) async throws -> KeyClass {
         .passcode
@@ -46,7 +47,7 @@ private struct SetupWindowKeyMaker: KeyMaker {
         [(KeyClass.passcode, [UInt8](repeating: 0x04, count: 65))]
     }
 
-    func deleteKeys() {}
+    func deleteKeys() throws {}
 }
 
 private actor SetupWindowWriter: SecretWriter {

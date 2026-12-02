@@ -249,7 +249,7 @@ public struct HostLoop: Sendable {
         switch refusal {
         case .epochTooOld:
             return .epochTooOld
-        case .storeFailed, .stateUnsaved:
+        case .storeFailed, .stateUnsaved, .undoIncomplete:
             return .stateUnsaved
         case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .keysFailed, .testDenied,
              .proofFailed, .alreadyConfigured, .inProgress, .cancelled:

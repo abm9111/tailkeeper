@@ -16,13 +16,6 @@
 
 import Foundation
 
-/// What asks the person and names the key class that answered (S2 supplies
-/// LocalAuthentication and the Secure Enclave; tests supply a fake).
-public protocol Authenticator: Sendable {
-    var touchIDAvailable: Bool { get }
-    func approve(reason: String, requirement: Requirement) async throws -> KeyClass
-}
-
 /// The write client's credentials for one tailnet (S2 supplies the Keychain).
 public protocol SecretStore: Sendable {
     func credentials(tailnetID: String) async throws -> (clientID: String, secret: String)
@@ -371,6 +364,13 @@ public actor ApprovalSession {
             await persistAdmission(peerEpoch: peerEpoch)
             return .result(Self.refusedResult(.unsupportedTool))
         }
+        // A reason that would cut a tag or hide one behind "and N more" cannot
+        // be shown faithfully, so the change refuses before the popup (final review F1, M1).
+        guard Display.reasonFits(deviceName: fetched.facts.deviceName, deviceID: fetched.facts.deviceID,
+            added: change.added, removed: change.removed) else {
+            await persistAdmission(peerEpoch: peerEpoch)
+            return .result(Self.refusedResult(.unsupportedTool))
+        }
         let sheet = ReviewSheet.build(
             plan: plan,
             facts: fetched.facts,
@@ -408,10 +408,11 @@ public actor ApprovalSession {
         return .proceed(())
     }
 
-    /// recheckSettings reads the owner's settings fresh after the prompt and
-    /// before anything is signed or a write token is requested: the kill switch
-    /// works while a popup is open (review 1, I-1), and an opt-in the decision
-    /// used that has since been turned off refuses (review 4, n-2).
+    /// recheckSettings reads the owner's settings fresh after the prompt, and
+    /// again immediately before the write token is minted: the kill switch
+    /// works while a popup is open (review 1, I-1) and stops the token itself
+    /// (final review F1, M3), and an opt-in the decision used that has since
+    /// been turned off refuses (review 4, n-2).
     private func recheckSettings(_ prepared: PreparedApproval) async -> Stage<Void> {
         do {
             try await state.update { fresh in
@@ -561,6 +562,10 @@ public actor ApprovalSession {
         // caller that cancelled after the approval gets the same unrecorded
         // notRun — no write token, no POST, no ledger entry, no silence.
         guard !Task.isCancelled else { return Self.notRunResult() }
+        // The settings are read fresh once more immediately before the token
+        // request (final review F1, M3): off means no tokens, so a switch
+        // flipped after the post-sheet check stops the token before it exists.
+        if case let .result(result) = await recheckSettings(approved.prepared) { return result }
         let writeToken: String
         do {
             writeToken = try await tailscale.token(
@@ -791,15 +796,18 @@ public actor ApprovalSession {
         }
         return 0
     }
+}
 
-    private static func hex(_ bytes: [UInt8]) -> String {
-        let digits = Array("0123456789abcdef".utf8)
-        var out: [UInt8] = []
-        out.reserveCapacity(bytes.count * 2)
-        for byte in bytes {
-            out.append(digits[Int(byte >> 4)])
-            out.append(digits[Int(byte & 0x0F)])
-        }
-        return String(decoding: out, as: UTF8.self)
+/// hex is the lowercase hex a ledger entry records the plan digest under. It
+/// sits at file scope so the actor stays inside the lint ratchet's type-body
+/// limit.
+private func hex(_ bytes: [UInt8]) -> String {
+    let digits = Array("0123456789abcdef".utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count * 2)
+    for byte in bytes {
+        out.append(digits[Int(byte >> 4)])
+        out.append(digits[Int(byte & 0x0F)])
     }
+    return String(decoding: out, as: UTF8.self)
 }

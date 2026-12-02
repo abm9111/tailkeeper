@@ -50,6 +50,7 @@ private struct SetupUIOwner: OwnerAuthenticator {
 
 private struct SetupUIAuthenticator: Authenticator {
     var touchIDAvailable: Bool { false }
+    var biometryUsable: Bool { false }
 
     /// The test-approval sheet gate: when set, the approve await parks there
     /// and honours cancellation like the real sheet does (review 4, D-I1).
@@ -105,7 +106,7 @@ private final class SetupUIKeyMaker: KeyMaker, @unchecked Sendable {
         return [(KeyClass.passcode, Array(setupUIProofKey.publicKey.x963Representation))]
     }
 
-    func deleteKeys() {
+    func deleteKeys() throws {
         lock.lock()
         defer { lock.unlock() }
         deleteCount += 1
@@ -485,6 +486,17 @@ final class SetupModelTests: XCTestCase {
             SetupMessage.text(for: .alreadyConfigured),
             "Changes are already set up on this Mac. Remove them in settings first."
         )
+    }
+
+    /// Final review F1, M5: a failed undo names the way out — Remove in the
+    /// settings window — and ends the run instead of waiting for a retry.
+    @MainActor
+    func testUndoIncompleteTextNamesRemoveAndEndsTheRun() {
+        XCTAssertEqual(
+            SetupMessage.text(for: .undoIncomplete),
+            "Setup did not finish and could not remove what it stored. Open settings and use Remove."
+        )
+        XCTAssertFalse(SetupModel.isRecoverable(.undoIncomplete), "undoIncomplete kept the window up for a retry")
     }
 
     /// Review 4, D-I1: closing the window during the test-approval sheet

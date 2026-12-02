@@ -189,22 +189,35 @@ private actor SessionTransport: Transport {
     private let thrownOnPost: Error?
     private let log: SessionEventLog?
     private let onWriteToken: (@Sendable () async -> Void)?
+    /// Fires when the write stage's device re-read arrives (the second device
+    /// GET): a point after the post-sheet settings check and before the write
+    /// token request, so a test can change state exactly between them.
+    private let onWriteDeviceRead: (@Sendable () async -> Void)?
+    private var deviceReads = 0
     private var requests: [HTTPRequest] = []
 
     init(
         _ responses: [HTTPResponse],
         thrownOnPost: Error? = nil,
         log: SessionEventLog? = nil,
-        onWriteToken: (@Sendable () async -> Void)? = nil
+        onWriteToken: (@Sendable () async -> Void)? = nil,
+        onWriteDeviceRead: (@Sendable () async -> Void)? = nil
     ) {
         self.responses = responses
         self.thrownOnPost = thrownOnPost
         self.log = log
         self.onWriteToken = onWriteToken
+        self.onWriteDeviceRead = onWriteDeviceRead
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         requests.append(request)
+        if request.method == "GET", request.url.path.hasPrefix("/api/v2/device/"), let onWriteDeviceRead {
+            deviceReads += 1
+            if deviceReads == 2 {
+                await onWriteDeviceRead()
+            }
+        }
         if let log {
             if request.url.path == "/api/v2/oauth/token", let scope = tokenScope(request) {
                 await log.append("token:" + scope)
@@ -256,6 +269,12 @@ private actor SessionSigner: Signer {
 
 private actor SessionAuthenticator: Authenticator {
     nonisolated let touchIDAvailable: Bool
+
+    /// The fake's biometry answer is the same flag: the approval session
+    /// decides on touchIDAvailable, so these tests never need them to differ.
+    nonisolated var biometryUsable: Bool {
+        touchIDAvailable
+    }
 
     private let result: KeyClass
     private let denies: Bool
@@ -1039,6 +1058,9 @@ final class SessionTests: XCTestCase {
         let transport = SessionTransport(happyResponses())
         let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
         let signer = SessionSigner(signature: [0x30])
+        // With the pre-token settings re-read (final review F1, M3) the third
+        // save is the fresh read before the write token, so this failure now
+        // stops the token itself: no token, no POST.
         let stateStore = SessionStateStore(failSaveAt: 3)
         let session = makeSession(
             transport: transport,
@@ -1052,6 +1074,7 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(result.outcome, .refused(.stateUnsaved))
         let requests = await transport.recorded()
         XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "a save that fails before the token still minted one")
     }
 
     func testSaveFailureAfterPostIsOutcomeUnknown() async throws {
@@ -1059,7 +1082,10 @@ final class SessionTests: XCTestCase {
         let transport = SessionTransport(happyResponses())
         let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
         let signer = SessionSigner(signature: [0x30])
-        let stateStore = SessionStateStore(failSaveAt: 4)
+        // The pre-token settings re-read (final review F1, M3) inserts one
+        // save between the post-sheet check and the in-flight update, so the
+        // save that fails after the POST is now the fifth.
+        let stateStore = SessionStateStore(failSaveAt: 5)
         let session = makeSession(
             transport: transport,
             authenticator: authenticator,
@@ -1271,7 +1297,11 @@ final class SessionTests: XCTestCase {
         let transport = SessionTransport(firstResponses + happyResponses())
         let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
         let signer = SessionSigner(signature: [0x30])
-        let stateStore = SessionStateStore(failSaveAt: 3)
+        // The pre-token settings re-read (final review F1, M3) inserts one
+        // save between the post-sheet check and the in-flight update, so the
+        // first run's failing save — the one before the write — is now the
+        // fourth.
+        let stateStore = SessionStateStore(failSaveAt: 4)
         let first = makeSession(
             transport: transport,
             authenticator: authenticator,
@@ -2104,12 +2134,17 @@ final class SessionTests: XCTestCase {
         assertResultRoundTrips(busy, now: sessionNow)
     }
 
-    // Review 4, n-1: the in-flight update is the last gate before the write, so
-    // it must re-read the kill switch even when the post-prompt read passed.
+    // Review 4, n-1, final review F1 M3: the settings are re-read fresh
+    // immediately before the write token is minted, so a switch flipped after
+    // the post-sheet check stops the token request itself and no write token
+    // ever exists. The flip lands at the write stage's device re-read, which
+    // is exactly between the post-sheet check and the token request (the
+    // edited assertion is new: before the fix the token was already minted
+    // when the in-flight update refused).
     func testKillSwitchAfterThePostPromptCheckStopsTheWrite() async throws {
         let sealed = sealedPlanBytes(before: ["tag:ci"], after: [])
         let stateStore = SessionStateStore()
-        let transport = SessionTransport(happyResponses(), onWriteToken: {
+        let transport = SessionTransport(happyResponses(), onWriteDeviceRead: {
             _ = try? await stateStore.update { fresh in
                 fresh.killSwitch = true
             }
@@ -2128,8 +2163,72 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(result.outcome, .refused(.killSwitchOn))
         let requests = await transport.recorded()
         XCTAssertTrue(tagWriteRequests(requests).isEmpty, "the write ran with the kill switch on")
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "the write token was minted with the kill switch on")
         let snapshot = await stateStore.snapshot()
         XCTAssertTrue(snapshot.killSwitch, "the approval released the owner's kill switch")
+    }
+
+    // Final review F1, M1: a reason that would cut a tag at the tag limit or
+    // hide one behind "and N more" cannot be shown faithfully, so the session
+    // refuses before the popup: no slot spent, the reviewer never called.
+    func testReasonThatWouldCutOrElideATagRefusesBeforeThePopup() async throws {
+        let cutTag = "tag:" + String(repeating: "a", count: 90)
+        let elidedTags = (0..<20).map { "tag:" + String(repeating: "a", count: 64) + "-\($0)" }.sorted()
+        for after in [[cutTag], elidedTags] {
+            let sealed = sealedPlanBytes(before: ["tag:ci"], after: after)
+            let stateStore = SessionStateStore()
+            let transport = SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+            ])
+            let reviewer = SessionReviewer(answer: .approve)
+            let session = makeSession(
+                transport: transport,
+                authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+                signer: SessionSigner(signature: [0x30]),
+                stateStore: stateStore,
+                reviewer: reviewer
+            )
+
+            let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+
+            XCTAssertEqual(result.outcome, .refused(.unsupportedTool), "a reason that cannot show every tag was accepted")
+            let reviews = await reviewer.reviewCount()
+            XCTAssertEqual(reviews, 0, "the popup was shown a change the reason cannot show")
+            let snapshot = await stateStore.snapshot()
+            XCTAssertTrue(snapshot.ledger.isEmpty, "a refused reason wrote a ledger entry")
+        }
+    }
+
+    // Final review F1, M6: the write-token request must carry the write scope
+    // and the plan's tags — a token for narrower tags cannot make the write,
+    // and a token for wider tags would exceed what was approved.
+    func testWriteTokenRequestCarriesThePlanScopeAndTags() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: ["tag:ci", "tag:deploy"])
+        let transport = SessionTransport([
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+            deviceResponse(tags: ["tag:ci"]),
+            tokenResponse(fakeWriteAccess),
+            writeResponse(200),
+            deviceResponse(tags: ["tag:ci", "tag:deploy"]),
+        ])
+        let session = makeSession(
+            transport: transport,
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .biometric),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: SessionStateStore()
+        )
+
+        let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+
+        XCTAssertEqual(result.outcome, .applied)
+        let requests = await transport.recorded()
+        let writeTokens = writeTokenRequests(requests)
+        XCTAssertEqual(writeTokens.count, 1, "the happy path sent exactly one write-token request")
+        let fields = formFields(writeTokens[0].body)
+        XCTAssertEqual(fields["scope"], "devices:core", "the write token did not ask for the write scope")
+        XCTAssertEqual(fields["tags"], "tag:ci tag:deploy", "the write token did not carry the plan's tags")
     }
 
     // Review 4, n-3: the race tests covered the apply path only. A deny during

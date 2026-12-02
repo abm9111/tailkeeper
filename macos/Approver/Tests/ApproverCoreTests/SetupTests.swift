@@ -79,6 +79,13 @@ private struct SetupOwner: OwnerAuthenticator {
 private actor SetupAuthenticator: Authenticator {
     nonisolated let touchIDAvailable: Bool
 
+    /// The fake's biometry answer is the same flag unless a test says
+    /// otherwise: biometryUsable is what setup creates key B on, while
+    /// touchIDAvailable also asks whether key B exists.
+    nonisolated var biometryUsable: Bool {
+        touchIDAvailable
+    }
+
     private let answer: KeyClass
     /// When false, the answer follows the requirement: biometricOnly is
     /// answered by key B, every other requirement by key P. When true, the
@@ -204,13 +211,15 @@ private final class SetupKeyMaker: KeyMaker, @unchecked Sendable {
     private let lock = NSLock()
     private let proof: SetupProofKeys
     private let fails: Bool
+    private let failsDelete: Bool
     private let log: SetupEventLog?
     private var biometricFlags: [Bool] = []
     private var deletes = 0
 
-    init(proof: SetupProofKeys, fails: Bool = false, log: SetupEventLog? = nil) {
+    init(proof: SetupProofKeys, fails: Bool = false, failsDelete: Bool = false, log: SetupEventLog? = nil) {
         self.proof = proof
         self.fails = fails
+        self.failsDelete = failsDelete
         self.log = log
     }
 
@@ -223,10 +232,11 @@ private final class SetupKeyMaker: KeyMaker, @unchecked Sendable {
         return proof.publicKeys(biometricAvailable: biometric)
     }
 
-    func deleteKeys() {
+    func deleteKeys() throws {
         lock.lock()
         defer { lock.unlock() }
         deletes += 1
+        if failsDelete { throw SetupTestError.keysFailed }
     }
 
     func recordedBiometricFlags() -> [Bool] {
@@ -244,6 +254,7 @@ private final class SetupKeyMaker: KeyMaker, @unchecked Sendable {
 
 private actor SetupSecrets: SecretWriter {
     private let fails: Bool
+    private let failsRemove: Bool
     private let log: SetupEventLog?
     /// Two ways for the store to park after it records the secret, so a test
     /// can cancel the run while the store is in flight. The cancel gate
@@ -258,11 +269,13 @@ private actor SetupSecrets: SecretWriter {
 
     init(
         fails: Bool = false,
+        failsRemove: Bool = false,
         log: SetupEventLog? = nil,
         holdAfterStore: SetupCancelGate? = nil,
         parkAfterStore: SetupGate? = nil
     ) {
         self.fails = fails
+        self.failsRemove = failsRemove
         self.log = log
         self.holdAfterStore = holdAfterStore
         self.parkAfterStore = parkAfterStore
@@ -278,6 +291,7 @@ private actor SetupSecrets: SecretWriter {
 
     func remove(tailnetID: String) async throws {
         removed.append(tailnetID)
+        if failsRemove { throw SetupTestError.storeFailed }
     }
 
     func storedCredentials() -> [(tailnetID: String, clientID: String, secret: String)] {
@@ -761,6 +775,46 @@ final class SetupTests: XCTestCase {
         XCTAssertEqual(keys.deleteCount(), 1, "a bad proof left the keys behind")
         let configured = await state.snapshot().configured
         XCTAssertFalse(configured, "a bad proof left the helper configured")
+    }
+
+    /// Final review F1, M5: a failed undo is reported as undoIncomplete
+    /// instead of the original refusal, so the owner is told to run Remove in
+    /// settings instead of being told the stored credential is gone.
+    func testUndoFailureReportsUndoIncomplete() async throws {
+        let secrets = SetupSecrets(failsRemove: true)
+        let keys = SetupKeyMaker(proof: SetupProofKeys(), failsDelete: true)
+        let proof = SetupProofKeys()
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            signer: proof.signer(garbage: true),
+            keys: keys,
+            secrets: secrets
+        )
+        let refusal = await runSetup(session)
+        XCTAssertEqual(refusal, .undoIncomplete, "a failed undo reported the original refusal instead")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "the undo did not try the secret removal")
+        XCTAssertEqual(keys.deleteCount(), 0, "the undo kept going after the secret removal failed")
+    }
+
+    /// Final review F1, M5: a key deletion that fails on its own — the secret
+    /// came off fine — is still reported, because the keys left behind can
+    /// still approve.
+    func testFailedKeyDeletionAloneReportsUndoIncomplete() async throws {
+        let secrets = SetupSecrets()
+        let keys = SetupKeyMaker(proof: SetupProofKeys(), failsDelete: true)
+        let proof = SetupProofKeys()
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            signer: proof.signer(garbage: true),
+            keys: keys,
+            secrets: secrets
+        )
+        let refusal = await runSetup(session)
+        XCTAssertEqual(refusal, .undoIncomplete, "a failed key deletion alone did not report undoIncomplete")
+        let removed = await secrets.removedTailnets()
+        XCTAssertEqual(removed, [setupTailnetID], "the undo did not try the secret removal")
+        XCTAssertEqual(keys.deleteCount(), 1, "the undo did not try the key deletion")
     }
 
     func testAnsweredClassMustMatchTheRequestedKey() async throws {

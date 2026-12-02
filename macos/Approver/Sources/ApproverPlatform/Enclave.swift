@@ -452,6 +452,15 @@ public struct LocalAuthenticator: Authenticator, OwnerAuthenticator, Sendable {
         self.keys = keys
     }
 
+    /// biometryUsable is usable biometry now, without asking whether key B
+    /// exists (final review F1, C1): setup asks this, so a Touch ID Mac
+    /// creates key B before the key exists; touchIDAvailable keeps meaning
+    /// usable biometry and a created key B, which is what the key-class
+    /// decision reads.
+    public var biometryUsable: Bool {
+        evaluator.canEvaluateBiometrics()
+    }
+
     /// touchIDAvailable is usable biometry now and key B already created.
     public var touchIDAvailable: Bool {
         let group = KeychainNames.accessGroup(teamID: teamID, epoch: securityEpoch)

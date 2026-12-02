@@ -13,6 +13,7 @@ import ApproverHost
 import ApproverPlatform
 import ApproverUI
 import Foundation
+import Security
 
 /// The Secure Enclave signer as setup's KeyMaker (ruling B7).
 extension SecureEnclaveSigner: KeyMaker {
@@ -24,10 +25,15 @@ extension SecureEnclaveSigner: KeyMaker {
         try createKeys(biometryAvailable: biometric)
     }
 
-    /// deleteKeys is KeyMaker's removal, which reports nothing: the remover
-    /// uses the reported form, setup's undo does not need the statuses.
-    public func deleteKeys() {
-        _ = deleteKeys() as [KeyClass: OSStatus]
+    /// deleteKeys is KeyMaker's removal, which reports a failed deletion
+    /// (final review F1, M5): a status that is neither success nor "already
+    /// gone" throws, so setup's undo can tell the owner Remove is needed.
+    public func deleteKeys() throws {
+        for (_, status) in deleteKeys() as [KeyClass: OSStatus] {
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw EnclaveError.status(status)
+            }
+        }
     }
 }
 

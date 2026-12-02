@@ -1,8 +1,23 @@
 // The signed message (ruling R6): the exact bytes a Touch ID approval covers,
 // and the one operation the Secure Enclave key performs. In this slice a
 // software P-256 key signs in the tests; the protocol is the whole contract.
+// The Authenticator protocol lives here beside the Signer it pairs with: it
+// moved out of Session.swift because that file sat at the lint ratchet's
+// file-length limit when the final-review fix needed the lines.
 
 import Foundation
+
+/// What asks the person and names the key class that answered (S2 supplies
+/// LocalAuthentication and the Secure Enclave; tests supply a fake).
+public protocol Authenticator: Sendable {
+    /// Whether this Mac can evaluate biometrics now, whether or not key B
+    /// already exists: setup creates key B on this answer (final review F1,
+    /// C1). touchIDAvailable keeps meaning usable biometry and a created
+    /// key B, which is what the key-class decision reads.
+    var biometryUsable: Bool { get }
+    var touchIDAvailable: Bool { get }
+    func approve(reason: String, requirement: Requirement) async throws -> KeyClass
+}
 
 /// The message both sides sign and verify (R6): "tailkeeper-plan-v1", a
 /// newline, the plan ID, a newline, and "sha256:" with the lowercase hex
