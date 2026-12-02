@@ -6,7 +6,7 @@ A Tailscale command line and MCP server for agents and the people who supervise 
 
 **Personal mode protects against misuse through tool calls, not against code that runs as you.** tailkeeper runs as your user, so an agent with an unsandboxed shell can rewrite its configuration and audit log, edit `allowed_signers` and the gate configuration, remove the kill switch and run the whole approval ceremony itself. Code that holds the write secret can also call the Tailscale API directly, outside tailkeeper. The gate stops misuse that arrives through tailkeeper's tools; hardened mode (M6) stops the rest. Personal mode does not stop code running as you. Run your agent in a sandbox that cannot write tailkeeper's configuration directory or reach the secret store, and keep the read and write credentials separate. Hardened mode (M6), which moves tailkeeper's write credentials, gate configuration and audit key into a service account, is the answer to same-user code.
 
-A Touch ID approver for macOS is in progress: slice S1's host-neutral core has landed, and S0, S2 and S3 are open, so nothing of it ships yet.
+A Touch ID approver for macOS is in progress: slices S1, S2a and S2b have landed — the helper's core, its platform adapters and its macOS app, which the owner builds and accepts by the runbook (`docs/approver-acceptance.md`) — and S3, the Go↔helper session that makes it usable, is open, so nothing of it ships yet.
 
 This build also has one credential-free build-info tool.
 To identify the installed Tailkeeper build without loading configuration or credentials,

@@ -202,6 +202,51 @@ func TestTheThreatModelNamesTheSessionAndEpochLimits(t *testing.T) {
 	}
 }
 
+// TestTheFinalRunbookRowsAndAgentGateLinesMatchTheSlice holds the final
+// round's doc fixes (final review F3 M-7, final review F2 I-1 and I-2): the
+// runbook says its build commands run from the repository root, the notarise
+// command names the notary profile, manual item 3 uses the sign-p probe for
+// the real system sheet, the popup row states the no-click 1.5 s enable and
+// shows both of its expected lines, a manual row covers ⌘Q in the popup
+// (the helper answers it as a deny), and AGENTS.md's gate names the helper
+// scripts actionlint checks and the ad-hoc bundle check the macOS gate runs.
+func TestTheFinalRunbookRowsAndAgentGateLinesMatchTheSlice(t *testing.T) {
+	runbook, err := os.ReadFile("../../docs/approver-acceptance.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(runbook)
+	if !strings.Contains(doc, "Run every command in this section from the repository root.") {
+		t.Error("the runbook does not say its build commands run from the repository root")
+	}
+	if !strings.Contains(doc, "APPROVER_NOTARY_PROFILE=\"<notary profile name>\" \\\n\tbash macos/Approver/scripts/notarize.sh") {
+		t.Error("the runbook's notarise command does not set APPROVER_NOTARY_PROFILE")
+	}
+	if !strings.Contains(doc, "against `sign-p` for the real system sheet") {
+		t.Error("the runbook's item 3 does not use the sign-p probe for the real system sheet")
+	}
+	if !strings.Contains(doc, "Approve enables 1.5 s after the popup appears, with no click, even when another app was in front") {
+		t.Error("the runbook's popup row does not state the no-click 1.5 s enable")
+	}
+	if !strings.Contains(doc, "`popup: denied` then `popup: ok`") {
+		t.Error("the runbook's popup row does not show both expected lines")
+	}
+	if !strings.Contains(doc, "⌘Q while the popup is up answers deny") {
+		t.Error("the runbook has no row for ⌘Q in the popup")
+	}
+	agents, err := os.ReadFile("../../AGENTS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adoc := string(agents)
+	if !strings.Contains(adoc, "and, with shellcheck, `scripts/` and `macos/Approver/scripts/`") {
+		t.Error("AGENTS.md does not say make actionlint covers macos/Approver/scripts too")
+	}
+	if !strings.Contains(adoc, "`make swift-test`, `make swift-lint` and `make approver-app-check`") {
+		t.Error("AGENTS.md's macOS gate does not list make approver-app-check")
+	}
+}
+
 // TestTheDesignNamesTheHelperTargetsAsTheyAre holds the design paragraph's
 // fix (review 3, M4): the helper is no longer "two SwiftPM targets"; the
 // paragraph names the five libraries and the executable the package builds

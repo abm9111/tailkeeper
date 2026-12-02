@@ -17,10 +17,13 @@ Nothing in this runbook prints the Team ID: the build script reads it from the p
 
 ## Build, check, notarise, install
 
+Run every command in this section from the repository root.
+
 ```
 APPROVER_PROFILE="$HOME/Library/Developer/tailkeeper/<profile file>" \
 	make approver-app
-bash macos/Approver/scripts/notarize.sh "macos/Approver/build/release/tailkeeper Approver.app"
+APPROVER_NOTARY_PROFILE="<notary profile name>" \
+	bash macos/Approver/scripts/notarize.sh "macos/Approver/build/release/tailkeeper Approver.app"
 ```
 
 `make approver-app` builds into `macos/Approver/build/release/` and runs `check-bundle.sh --release` as its last step, so a bundle that is not shaped like the S0 spike's build — the Developer ID Application signature, the team-prefixed application identifier, the embedded profile for the same team, a closed file list — never gets as far as notarising. `notarize.sh` runs the same release check again before anything leaves for the notary, then submits the zip, staples the ticket back onto the bundle, and assesses the result. Copy the notarised bundle into `/Applications` and open it once by hand — Gatekeeper's first-run check is part of item 1.
@@ -53,7 +56,7 @@ Run each probe and record its printed line and exit status in the owner's notes:
 | `biometric-only` | the biometric sheet hides the password fallback | `biometric-only: ok` where Touch ID is usable |
 | `exists-uiskip` | the existence query never shows a sheet | `exists-uiskip: ok` |
 | `clamshell` | what setup reports with the lid closed | `clamshell: biometrics=yes` or `=no`, exit 0 |
-| `popup` | Approve disabled 1.5 s, Esc denies, Return never approves | close with Esc: `popup: denied`, exit 0 |
+| `popup` | Approve disabled 1.5 s, Esc denies, Return never approves; Approve enables 1.5 s after the popup appears, with no click, even when another app was in front | close with Esc: `popup: denied` then `popup: ok`, exit 0 |
 | `cleanup` | every acceptance item and key deleted | `cleanup: ok` |
 | `cancel-sheet` | a cancel while the sheet is up ends the evaluation within a second of the cancel (the context invalidation the approval and setup cancels rely on) | leave the sheet alone: `cancel-sheet: ok`, the sheet gone about a second after the probe cancels itself |
 
@@ -65,9 +68,10 @@ A failing probe stops the release. A probe that cannot reach ok prints `<probe>:
 |---|---|---|
 | 1 | Clean Mac: signed, notarised build installs and launches; the setup window stores the write client and creates the approval keys behind the sheets | S3: the helper's setup window cannot run until tailkeeper sends it the setup frame (S3 wires `setup_writes`); in slice 2b, run the install-and-launch half only |
 | 2 | Apple Silicon with Touch ID; Intel T2 without; clamshell; Apple Watch; a new fingerprint invalidates key B and forces re-setup | Slice 2b: as far as this Mac's hardware allows — sign-p, sign-b, either, biometric-only and clamshell; every other row is not available on this Mac and stays open |
-| 3 | Software granted Accessibility clicks the helper's Approve; the system sheet still requires the fingerprint or password; synthetic typing into the password sheet is attempted and its result recorded; an overlay window over the popup | Slice 2b: run it against the popup probe; "a real approval through setup's test step" needs Go's setup side and is S3 |
+| 3 | Software granted Accessibility clicks the helper's Approve; the system sheet still requires the fingerprint or password; synthetic typing into the password sheet is attempted and its result recorded; an overlay window over the popup | Slice 2b: run it against the `popup` probe for the helper's own buttons and against `sign-p` for the real system sheet — sign-p opens the password sheet a real approval opens; "a real approval through setup's test step" needs Go's setup side and is S3 |
 | 3b | The popup answers a real click: Approve stays disabled for 1.5 s, then approves; Esc denies; Return never approves | Slice 2b: run it against the `popup` probe with a real click and an Esc keypress |
 | 3c | Paste works in setup's window (the Edit menu routes ⌘V/⌘A/⌘C), and the clipboard is cleared after the paste | S3: setup's window is not reachable until Go sends the setup frame |
+| 3d | ⌘Q while the popup is up answers deny: the session ends with the denied result and nothing is signed | Slice 2b: run it against the `popup` probe — quit with ⌘Q while the popup is up and the probe prints `popup: denied` |
 | 4 | An older signed helper cannot read the current items after an epoch change; Remove keeps the tombstone | S3: Remove through the settings window keeps the ledger, the epoch, the kill switch and the limits, but Remove needs a configured helper, and only Go's setup configures one — slice 2b has no way to reach a configured helper to Remove from; the epoch move itself stays covered by the migration tests, and a manual epoch swap is the row below |
 | 4b | Two tailnets, then Remove through the settings window: both stored clients and both epochs' keys are gone, the tombstone keeps the ledger, the epoch, the kill switch and the limits | S3: a second tailnet's client can only be set up from Go's setup session (the settings window has no setup of its own, and setup refuses while configured); with two tailnets set up, Remove runs in slice 2b and both go |
 | 4c | Two tailnets, then a security-epoch swap (an owner-built helper one epoch higher): the launch move copies both secrets into the new group and cleans the old one, and both work after re-setup | S3: the second tailnet needs Go's setup side first; the owner then builds the higher-epoch helper by hand, swaps, and records what the move printed |
