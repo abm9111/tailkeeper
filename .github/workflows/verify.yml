@@ -85,7 +85,7 @@ jobs:
         # Pin the variables the Makefile reads for this target to the values
         # CI must run: an empty SWIFT_TEST_FLAGS (the workflows test refuses
         # any value there), and the window-session contract (final F2, I-3)
-        # as APPROVER_REQUIRE_WINDOW=1 — seven window tests skip when the
+        # as APPROVER_REQUIRE_WINDOW=1 — window tests skip when the
         # runner has no display, and the target then fails the job instead
         # of reading a green run that skipped them.
         env:
@@ -108,7 +108,7 @@ jobs:
           shasum -a 256 -c "$tmp/swiftlint.sha256"
           unzip -q -o "$tmp/portable_swiftlint.zip" -d "$tmp"
           echo "$tmp" >> "$GITHUB_PATH"
-          "$tmp/portable_swiftlint" --version
+          "$tmp/swiftlint" --version
       - name: Lint the approver helper
         if: runner.os == 'macOS'
         run: make swift-lint

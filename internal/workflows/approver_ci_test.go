@@ -98,7 +98,7 @@ func TestApproverCIStepsCannotBeSoftenedAndSwiftLintIsPinned(t *testing.T) {
 }
 
 // TestTheSwiftTestStepRequiresAWindowSession holds final review F2 I-3 on the
-// CI side: seven window tests skip when the runner has no display session,
+// CI side: window tests skip when the runner has no display session,
 // and a green run that skipped them proves nothing, so the swift-test step
 // pins APPROVER_REQUIRE_WINDOW=1 and the Makefile target greps the XCTest
 // output for skipped counts above zero and fails the job on one.

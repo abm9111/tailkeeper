@@ -133,7 +133,7 @@ else
 	# The array's entries one per line, captured in a variable first: under
 	# set -e a process substitution's producer failure would be invisible
 	# (final F3, VIGIL CODE-002).
-	profile_group_list=$(tr -d '[]" ' <<< "$profile_groups" | tr ',' '\n')
+	profile_group_list=$(tr -d '[]" \t\r' <<< "$profile_groups" | tr ',' '\n')
 	# A prefix check over the array's entries, never a grep over the whole
 	# profile: the application identifier line alone would satisfy a grep
 	# while the groups themselves belong to another team.
@@ -145,25 +145,33 @@ else
 	done <<< "$profile_group_list"
 	$group_under_team ||
 		{ echo "build-app.sh: the profile grants no keychain access group under the team" >&2; exit 1; }
-	# Every group this epoch needs (final F3, M-1): the profile wildcard
-	# covers the team, or the profile grants each group epoch.sh lists by
-	# name — a team-prefixed group of another app alone would build a
-	# helper whose keychain group the entitlement does not carry.
-	epoch_groups=$(approver_epoch_groups "$team")
+	# Every group this epoch needs (final F3, M-1; re-check G): the profile
+	# wildcard covers the team, or the profile grants each group epoch.sh
+	# lists as an exact whole entry — neither another app's group nor a
+	# longer suffix like e10 satisfies e1.
+	epoch_groups=$(approver_epoch_groups "$team") || exit 1
+	[ -n "$epoch_groups" ] || { echo "build-app.sh: epoch.sh produced no keychain access group" >&2; exit 1; }
 	groups_wildcard=false
 	while IFS= read -r group; do
-		case $group in
-		"$team.*") groups_wildcard=true ;;
-		esac
+		if [ "$group" = "$team.*" ]; then
+			groups_wildcard=true
+		fi
 	done <<< "$profile_group_list"
 	if ! $groups_wildcard; then
 		every_group=true
 		while IFS= read -r wanted; do
 			[ -n "$wanted" ] || continue
-			case "$profile_group_list" in
-			*"$wanted"*) ;;
-			*) every_group=false ;;
-			esac
+			matched=false
+			while IFS= read -r granted; do
+				if [ "$granted" = "$wanted" ]; then
+					matched=true
+					break
+				fi
+			done <<< "$profile_group_list"
+			if ! $matched; then
+				every_group=false
+				break
+			fi
 		done <<< "$epoch_groups"
 		$every_group ||
 			{ echo "build-app.sh: the profile does not grant every keychain access group this epoch needs" >&2; exit 1; }
@@ -175,12 +183,15 @@ fi
 
 # The entitlement groups, captured in a variable first: under set -e a
 # process substitution would swallow a failing epoch read (final F3, M-2).
-groups=$(approver_epoch_groups "$team")
+groups=$(approver_epoch_groups "$team") || exit 1
+[ -n "$groups" ] || { echo "build-app.sh: epoch.sh produced no keychain access group" >&2; exit 1; }
 group_lines=""
 while IFS= read -r group; do
+	[ -n "$group" ] || continue
 	group_lines="$group_lines		<string>$group</string>
 "
 done <<< "$groups"
+[ -n "$group_lines" ] || { echo "build-app.sh: rendered no keychain access group" >&2; exit 1; }
 # The group lines carry newlines, so they travel through the environment: an
 # awk -v assignment cannot hold one, and the names must not collide with a
 # shell variable (GROUPS is bash's own group-id array).

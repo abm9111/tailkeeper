@@ -2,7 +2,7 @@
 # limit is the worst value Sources/ held when the ratchet was measured
 # (task 5, 2026-12-01; re-measured in the final fix round, 2026-12-02):
 # cyclomatic complexity 18, function body 97 lines, type body 533 lines and
-# file length 805 lines. Nothing can grow past those, and a force cast,
+# file length 813 lines. Nothing can grow past those, and a force cast,
 # force try or force unwrap is refused outright. Tests are excluded from
 # force_unwrapping and the three length rules in Tests/.swiftlint.yml: a
 # test asserts with force unwraps and long bodies on purpose, while the

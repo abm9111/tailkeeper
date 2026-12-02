@@ -64,8 +64,10 @@ test:
 # The Swift tests of the macOS approver helper. SWIFT_TEST_FLAGS adds flags to
 # swift test, for example --disable-sandbox on a host that forbids sandbox-exec;
 # it is empty by default, so SwiftPM keeps its build sandbox. Other hosts skip,
-# so `make verify` stays portable. APPROVER_REQUIRE_WINDOW=1 (CI pins it) adds
-# the window-session contract (final F2, I-3): seven window tests skip when
+# so `make verify` stays portable. Every XCTest bundle that starts must also
+# print its matching passed line (re-check G, item 3), so a process exit
+# mid-bundle cannot read as green. APPROVER_REQUIRE_WINDOW=1 (CI pins it) adds
+# the window-session contract (final F2, I-3): window tests skip when
 # the runner has no display, and a green run that skipped them proves nothing,
 # so the target greps the XCTest output for skipped tests and fails above
 # zero instead of letting CI read a pass that never opened a window.
@@ -76,6 +78,11 @@ ifeq ($(shell uname -s),Darwin)
 	@log=$$(mktemp) || exit 1; trap 'rm -f "$$log"' EXIT INT TERM; \
 	swift test --package-path macos/Approver $(SWIFT_TEST_FLAGS) >"$$log" 2>&1; status=$$?; cat "$$log"; \
 	[ "$$status" -eq 0 ] || exit "$$status"; \
+	awk -F"'" 'NF == 3 && $$1 == "Test Suite " && $$2 ~ /\.xctest$$/ { \
+		if ($$3 ~ /^ started at /) { open[$$2]++; total++ } \
+		else if ($$3 ~ /^ passed at / && open[$$2] > 0) { open[$$2]-- } } \
+		END { if (total == 0) { print "swift-test: no XCTest bundle ran"; exit 1 } \
+			for (b in open) if (open[b] != 0) { print "swift-test: " b " started without a matching passed line"; exit 1 } }' "$$log" || exit 1; \
 	if [ "$(APPROVER_REQUIRE_WINDOW)" = "1" ]; then \
 		skipped=$$(grep "' skipped" "$$log" | wc -l | tr -d ' '); \
 		[ "$$skipped" -eq 0 ] || { echo "swift-test: $$skipped test(s) skipped and APPROVER_REQUIRE_WINDOW=1: the window behaviours went untested"; exit 1; }; \

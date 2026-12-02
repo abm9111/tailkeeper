@@ -213,6 +213,22 @@ case $out in
 esac
 echo "check-bundle-test.sh: a byte changed after signing is refused, as it must be"
 
+# Plant S6b (re-check G): a resource fork added to the signed executable after
+# signing passes non-strict `codesign --verify` and fails only `--strict`.
+sideband_app="$work/sideband-detritus.app"
+cp -R "$app" "$sideband_app"
+xattr -w com.apple.ResourceFork stray "$sideband_app/Contents/MacOS/approver"
+/usr/bin/codesign --verify "$sideband_app" >/dev/null 2>&1 ||
+	die "the sideband control does not pass non-strict codesign --verify"
+if out=$(bash "$here/check-bundle.sh" --adhoc "$sideband_app" 2>&1); then
+	die "the sideband-detritus plant passed the check (codesign --verify ran without --strict)"
+fi
+case $out in
+*"the signature does not verify"*) ;;
+*) die "the sideband-detritus plant was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a bundle passing only non-strict codesign --verify is refused, as it must be"
+
 # The owner's build against a stub toolchain (review 4, D-C2): no
 # certificate, no real profile, no real swift — stubs stand in, and
 # build-app.sh must read the profile's entitlement keys the way Apple
@@ -367,6 +383,47 @@ case $out in
 *) die "the unrelated group was refused for the wrong reason: $out" ;;
 esac
 echo "check-bundle-test.sh: the owner build refuses a profile granting no group the epoch needs"
+
+# Whole-entry group match (re-check G minor): e10 contains e1 as a substring
+# and must not satisfy epoch 1's e1 requirement.
+superstring_group="$work/profile-superstring-group.plist"
+write_stub_profile "$superstring_group" ABCDE12345 ABCDE12345 "ABCDE12345.dev.shadow.tailkeeper.approver.e10"
+if out=$(PATH="$stub_bin:$PATH" APPROVER_PROFILE="$superstring_group" STUB_SECURITY_PROFILE="$superstring_group" \
+	bash "$here/build-app.sh" --out "$work/stubout5" 2>&1); then
+	die "the owner build matched e1 as a substring of e10"
+fi
+case $out in
+*"the profile does not grant every keychain access group this epoch needs"*) ;;
+*) die "the superstring group was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: the owner build compares keychain groups as whole entries, not substrings"
+
+# Unparsable Ledger epoch line (re-check G, VIGIL CODE-002): a typed or zero
+# securityEpoch line must fail epoch.sh and stop build-app.sh instead of
+# signing an empty group string.
+bad_pkg="$work/bad-epoch-pkg/macos/Approver"
+mkdir -p "$bad_pkg/scripts" "$bad_pkg/app" "$bad_pkg/Sources/ApproverCore"
+cp "$here/build-app.sh" "$here/epoch.sh" "$bad_pkg/scripts/"
+cp "$here/../app/Info.plist" "$here/../app/approver.entitlements.in" "$bad_pkg/app/"
+printf 'public let securityEpoch: Int = 1\n' > "$bad_pkg/Sources/ApproverCore/Ledger.swift"
+if approver_epoch_groups ABCDE12345 "$bad_pkg/Sources/ApproverCore/Ledger.swift" >/dev/null 2>&1; then
+	die "epoch.sh accepted a typed securityEpoch line"
+fi
+if out=$(PATH="$stub_bin:$PATH" bash "$bad_pkg/scripts/build-app.sh" --adhoc --out "$work/bad-epoch-out" 2>&1); then
+	die "build-app.sh succeeded with an unparsable Ledger securityEpoch line"
+fi
+case $out in
+*"no public let securityEpoch line in the Ledger"*) ;;
+*) die "the unparsable Ledger line failed for the wrong reason: $out" ;;
+esac
+[ ! -e "$work/bad-epoch-out/tailkeeper Approver.app" ] ||
+	die "build-app.sh left a bundle behind after a failed epoch read"
+zero_ledger="$work/Ledger-e0.swift"
+printf 'public let securityEpoch = 0\n' > "$zero_ledger"
+if approver_epoch_groups ABCDE12345 "$zero_ledger" >/dev/null 2>&1; then
+	die "epoch.sh accepted epoch 0"
+fi
+echo "check-bundle-test.sh: an unparsable or non-positive Ledger epoch stops the build"
 
 # The release-mode branches with a faked codesign display (review 4, N-3,
 # plants W8 and W9): the release check needs a Developer ID signature and a

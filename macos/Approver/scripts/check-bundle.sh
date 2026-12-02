@@ -99,8 +99,11 @@ app_id=$(/usr/libexec/PlistBuddy -c "Print :com.apple.application-identifier" "$
 # epoch 1, the one before — from epoch.sh, never a copy. Captured in a
 # variable first: under set -e a process substitution would swallow a
 # failing epoch read (final F3, VIGIL CODE-002).
-expected_groups=$(approver_epoch_groups "$team")
-actual_groups=$(sed -n '/keychain-access-groups/,/<\/array>/p' "$formatted" |
+expected_groups=$(approver_epoch_groups "$team") ||
+	fail "could not read the security epoch"
+[ -n "$expected_groups" ] ||
+	fail "epoch.sh produced no keychain access group"
+actual_groups=$(sed -n '/<key>keychain-access-groups<\/key>/,/<\/array>/p' "$formatted" |
 	sed -n 's|^[[:space:]]*<string>\(.*\)</string>|\1|p')
 [ "$actual_groups" = "$expected_groups" ] ||
 	fail "the keychain access groups are not exactly this epoch's"
