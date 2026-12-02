@@ -14,7 +14,7 @@ private let testClientIDOne = "kExampleClientOne"
 private let testClientIDTwo = "kExampleClientTwo"
 
 /// One ordered list of what the epoch move did, shared by the three fakes.
-private final class MigrationRecorder: @unchecked Sendable {
+final class MigrationRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String] = []
 
@@ -34,7 +34,7 @@ private final class MigrationRecorder: @unchecked Sendable {
 /// A Keychain of items keyed by service, account and access group, so the move
 /// from one group to the next is observable. Nothing here touches the real
 /// Keychain.
-private final class FakeMigrationKeychain: @unchecked Sendable {
+final class FakeMigrationKeychain: @unchecked Sendable {
     private struct ItemKey: Hashable {
         let service: String
         let account: String
@@ -46,6 +46,7 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
     private var items: [ItemKey: Data] = [:]
     private var failingAddService: String?
     private var deletesToFail = 0
+    private var hiddenStateGroups: Set<String> = []
 
     init(recorder: MigrationRecorder) {
         self.recorder = recorder
@@ -88,6 +89,17 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
         deletesToFail = count
     }
 
+    /// hideStateReads makes reads of the state item in one group answer "not
+    /// found" while the item itself stays in place — the way a keychain can
+    /// report an item this process can no longer read. The add of that same
+    /// item then answers the status the fake's add rule gives an existing
+    /// item, which is the divergence the move's duplicate tolerance covers.
+    func hideStateReads(in group: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        hiddenStateGroups.insert(group)
+    }
+
     private func add(_ query: [String: any Sendable]) -> OSStatus {
         lock.lock()
         defer { lock.unlock() }
@@ -96,6 +108,7 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
             return errSecParam
         }
         if failingAddService == key.service { return errSecAuthFailed }
+        guard items[key] == nil else { return errSecDuplicateItem }
         recorder.note("add:\(key.account)@\(key.group)")
         items[key] = data
         return errSecSuccess
@@ -105,6 +118,9 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let key = Self.itemKey(of: query) else { return (errSecParam, nil) }
+        if key.service == KeychainNames.stateService, hiddenStateGroups.contains(key.group) {
+            return (errSecItemNotFound, nil)
+        }
         guard let data = items[key] else { return (errSecItemNotFound, nil) }
         return (errSecSuccess, data)
     }
@@ -128,6 +144,7 @@ private final class FakeMigrationKeychain: @unchecked Sendable {
             deletesToFail -= 1
             return errSecInteractionNotAllowed
         }
+        guard items[key] != nil else { return errSecItemNotFound }
         items[key] = nil
         recorder.note("delete:\(key.service):\(key.account)@\(key.group)")
         return errSecSuccess
@@ -256,7 +273,7 @@ final class MigrationTests: XCTestCase {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -278,7 +295,7 @@ final class MigrationTests: XCTestCase {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -301,23 +318,62 @@ final class MigrationTests: XCTestCase {
         )
     }
 
-    // Review 1, I-2: the move gates on the previous group, not the current
-    // one. Both states present means the copies landed and only the cleanup
-    // is owed: the current state stays exactly as it is and the previous
-    // group's items and keys go.
-    func testBothStatesPresentKeepsCurrentAndCleansPrevious() async throws {
+    // Final review F1, M-2: when both the previous and the current state
+    // exist — a settings write landed between a failed move and its retry —
+    // the move merges the two instead of dropping one. The ledger unions by
+    // plan ID keeping the more final outcome, the kill switch turns on if
+    // either state had it, the recorded epoch takes the higher, and the
+    // limits, the configured flag and the opt-in stay as the current state
+    // has them; then the previous group is cleaned as always. (This test
+    // replaces testBothStatesPresentKeepsCurrentAndCleansPrevious: the task
+    // rules that both-present no longer means "current untouched", because
+    // keeping the current state alone lost the previous state's ledger.)
+    func testBothStatesPresentMergesAndCleansPrevious() async throws {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        var old = legacyState()
+        old.ledger.append(
+            LedgerEntry(
+                planID: "plan-1111111111111111",
+                sealedSHA256Hex: String(repeating: "cd", count: 32),
+                at: Date(timeIntervalSince1970: 1_700_000_100),
+                keyClass: .passcode,
+                outcome: "denied"
+            )
+        )
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
-            data: try JSONEncoder().encode(legacyState())
+            data: try JSONEncoder().encode(old)
         )
         var kept = HelperState()
-        kept.killSwitch = true
-        try keychain.seed(
+        kept.killSwitch = false
+        kept.highestEpoch = 0
+        kept.configured = true
+        kept.passwordAsPresence = false
+        var newerLimits = Limits()
+        try newerLimits.begin(now: Date(timeIntervalSince1970: 1_700_000_500))
+        newerLimits.end(approved: true, now: Date(timeIntervalSince1970: 1_700_000_500))
+        kept.limits = newerLimits
+        kept.ledger = [
+            LedgerEntry(
+                planID: testPlanID,
+                sealedSHA256Hex: String(repeating: "ef", count: 32),
+                at: Date(timeIntervalSince1970: 1_700_000_600),
+                keyClass: .passcode,
+                outcome: "denied"
+            ),
+            LedgerEntry(
+                planID: "plan-fedcba9876543210",
+                sealedSHA256Hex: String(repeating: "9e", count: 32),
+                at: Date(timeIntervalSince1970: 1_700_000_700),
+                keyClass: .biometric,
+                outcome: "outcome_unknown"
+            ),
+        ]
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: currentGroup,
@@ -333,7 +389,7 @@ final class MigrationTests: XCTestCase {
         let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
 
         XCTAssertEqual(outcome, .moved(secrets: 1))
-        guard let keptData = keychain.data(
+        guard let mergedData = keychain.data(
             service: KeychainNames.stateService,
             account: "state",
             group: currentGroup
@@ -341,11 +397,22 @@ final class MigrationTests: XCTestCase {
             XCTFail("the current state vanished")
             return
         }
+        let merged = try JSONDecoder().decode(HelperState.self, from: mergedData)
         XCTAssertEqual(
-            try JSONDecoder().decode(HelperState.self, from: keptData),
-            kept,
-            "the current state was overwritten by the move"
+            merged.ledger.map(\.planID),
+            [testPlanID, "plan-fedcba9876543210", "plan-1111111111111111"],
+            "the merged ledger is not the union of both states"
         )
+        XCTAssertEqual(
+            merged.ledger.first?.outcome,
+            "applied",
+            "the plan both states recorded kept the denial and lost the run"
+        )
+        XCTAssertTrue(merged.killSwitch, "the merge dropped the previous state's kill switch")
+        XCTAssertEqual(merged.highestEpoch, 1, "the merge dropped the previous state's epoch")
+        XCTAssertEqual(merged.limits, newerLimits, "the merge did not keep the newer state's limits")
+        XCTAssertTrue(merged.configured, "the merge changed the current state's configured flag")
+        XCTAssertFalse(merged.passwordAsPresence, "the merge changed the current state's opt-in")
         XCTAssertNil(
             keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup),
             "the previous secret survived the cleanup"
@@ -365,7 +432,7 @@ final class MigrationTests: XCTestCase {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -441,6 +508,112 @@ final class MigrationTests: XCTestCase {
         )
     }
 
+    // Final review F1, M-7: the state add that lands on an item the keychain
+    // already holds answers errSecDuplicateItem, and the move treats that as
+    // the copy having landed instead of failing the launch. The reads here
+    // say the current state is absent, so the move goes down the add path;
+    // the item that is really there keeps its value, exactly as a real
+    // SecItemAdd refused with -25299 leaves the item it refused to duplicate.
+    // The second scenario below asserts the merge itself: with both states
+    // readable the move must write the union of the two ledgers into the
+    // current group, which the code before this task never did — it kept the
+    // current state untouched and dropped the previous ledger — so this test
+    // fails against that source too.
+    func testDuplicateStateAddIsAlreadyMoved() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(legacyState())
+        )
+        keychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+        var kept = HelperState()
+        kept.killSwitch = true
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup,
+            data: try JSONEncoder().encode(kept)
+        )
+        keychain.hideStateReads(in: currentGroup)
+
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        XCTAssertEqual(outcome, .moved(secrets: 1))
+        guard let keptData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the current state vanished")
+            return
+        }
+        XCTAssertEqual(
+            try JSONDecoder().decode(HelperState.self, from: keptData),
+            kept,
+            "the duplicate add overwrote a state the move did not own"
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup),
+            "the previous secret survived the cleanup"
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: previousGroup),
+            "the previous state survived the cleanup"
+        )
+
+        let secondRecorder = MigrationRecorder()
+        let secondKeychain = FakeMigrationKeychain(recorder: secondRecorder)
+        let secondKeys = FakeMigrationKeys(recorder: secondRecorder)
+        secondKeychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(legacyState())
+        )
+        secondKeychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup,
+            data: try JSONEncoder().encode(kept)
+        )
+        secondKeychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+
+        let secondOutcome = try await run(keychain: secondKeychain, keys: secondKeys, epoch: 2)
+
+        XCTAssertEqual(secondOutcome, .moved(secrets: 1))
+        guard let mergedData = secondKeychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the merged state vanished")
+            return
+        }
+        XCTAssertEqual(
+            try JSONDecoder().decode(HelperState.self, from: mergedData).ledger.map(\.planID),
+            [testPlanID],
+            "the move kept the current state and lost the previous ledger"
+        )
+        XCTAssertNil(
+            secondKeychain.data(service: KeychainNames.stateService, account: "state", group: previousGroup),
+            "the previous state survived the cleanup"
+        )
+    }
+
     // Ruling B9: the state and every write client move; the moved state keeps
     // the ledger, epoch, kill switch and limits and needs setup again.
     func testMovesStateUnconfiguredAndSecrets() async throws {
@@ -448,7 +621,7 @@ final class MigrationTests: XCTestCase {
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
         let old = legacyState()
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -502,7 +675,7 @@ final class MigrationTests: XCTestCase {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -545,7 +718,7 @@ final class MigrationTests: XCTestCase {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -590,7 +763,7 @@ final class MigrationTests: XCTestCase {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -635,7 +808,7 @@ final class MigrationTests: XCTestCase {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -675,7 +848,7 @@ final class MigrationTests: XCTestCase {
             "key-b": errSecItemNotFound,
             "key-p": errSecItemNotFound,
         ])
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -704,7 +877,7 @@ final class MigrationTests: XCTestCase {
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
         let old = legacyState()
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,
@@ -735,7 +908,7 @@ final class MigrationTests: XCTestCase {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
         let keys = FakeMigrationKeys(recorder: recorder)
-        try keychain.seed(
+        keychain.seed(
             service: KeychainNames.stateService,
             account: "state",
             group: previousGroup,

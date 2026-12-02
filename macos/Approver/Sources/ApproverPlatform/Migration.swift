@@ -1,9 +1,13 @@
-// The epoch move (ruling B9, slice 2a M6, fixed by review 1, I-2). A new
-// security epoch has a new access group and new key tags. The move gates on
-// the previous group, not the current one: a previous state present means the
-// move is owed, and a current state only means the copies have landed and the
-// cleanup may still be owed. It copies the secrets, adds the current state
-// only when it is absent, then always deletes the previous group's secrets
+// The epoch move (ruling B9, slice 2a M6, fixed by review 1, I-2 and final
+// review F1, M-2). A new security epoch has a new access group and new key
+// tags. The move gates on the previous group, not the current one: a previous
+// state present means the move is owed, and a current state only means the
+// copies have landed and the cleanup may still be owed. It copies the
+// secrets, then writes the current state: when the current group has none the
+// moved state is added (configured and the opt-in reset, because Secure
+// Enclave keys do not move); when one is already there — a settings write
+// landed between a failed move and its retry — the two states are merged, so
+// neither ledger is lost. It then always deletes the previous group's secrets
 // and keys, and deletes the previous state last, as the marker that the move
 // is done. A previous state that is absent but previous secrets or keys that
 // are still there — left by an interrupted setup or move — are swept. The
@@ -85,7 +89,9 @@ public enum EpochMigration {
                 data: secret.data
             )
         }
-        if try readState(api: api, group: current) == nil {
+        if let currentState = try readState(api: api, group: current) {
+            try merge(oldState, into: currentState, api: api, group: current)
+        } else {
             var moved = oldState
             moved.configured = false
             moved.passwordAsPresence = false
@@ -164,6 +170,85 @@ public enum EpochMigration {
         guard status == errSecSuccess || status == errSecDuplicateItem else {
             throw KeychainError.status(status)
         }
+    }
+
+    /// merge folds a previous state into the one already in the current group
+    /// (final review F1, M-2): a settings write between a failed move and its
+    /// retry creates a current state of its own, and keeping that one alone
+    /// would lose the previous state's ledger. The ledgers union by plan ID
+    /// keeping the more final outcome, the kill switch turns on if either
+    /// state had it, the recorded epoch takes the higher, and the limits, the
+    /// configured flag and the opt-in stay as the current state has them —
+    /// only the current-epoch helper writes the current group, so its state
+    /// is the newer of the two. The merged state is written with one update;
+    /// a failing write throws before anything in the previous group is
+    /// deleted, so the next launch retries the whole move.
+    private static func merge(
+        _ old: HelperState,
+        into current: HelperState,
+        api: KeychainAPI,
+        group: String
+    ) throws {
+        var merged = current
+        merged.ledger = mergedLedger(current: current.ledger, previous: old.ledger)
+        merged.killSwitch = current.killSwitch || old.killSwitch
+        merged.highestEpoch = max(current.highestEpoch, old.highestEpoch)
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(merged)
+        } catch {
+            throw KeychainError.undecodable
+        }
+        try KeychainStore.save(
+            api: api,
+            service: KeychainNames.stateService,
+            account: KeychainStateStore.account,
+            group: group,
+            data: data
+        )
+    }
+
+    /// finality ranks a ledger outcome by how finished the plan is: a plan
+    /// that ran, may have run or failed at the device must stay spent
+    /// whatever the older state said, while a denial or a run that never
+    /// started leaves the plan reusable. Unknown outcomes rank lowest, so a
+    /// recognised entry always wins over one this version cannot read.
+    private static func finality(of outcome: String) -> Int {
+        switch outcome {
+        case "applied": return 4
+        case "outcome_unknown": return 3
+        case "precondition_failed": return 2
+        case "in_flight": return 1
+        default: return 0
+        }
+    }
+
+    /// mergedLedger unions both ledgers by plan ID. A plan recorded in both
+    /// keeps the entry with the more final outcome; at equal finality the
+    /// current state's entry wins, because it was written later.
+    private static func mergedLedger(
+        current: [LedgerEntry],
+        previous: [LedgerEntry]
+    ) -> [LedgerEntry] {
+        var byPlan: [String: LedgerEntry] = [:]
+        var order: [String] = []
+        for entry in current {
+            if byPlan[entry.planID] == nil {
+                order.append(entry.planID)
+            }
+            byPlan[entry.planID] = entry
+        }
+        for entry in previous {
+            if let kept = byPlan[entry.planID] {
+                if finality(of: entry.outcome) > finality(of: kept.outcome) {
+                    byPlan[entry.planID] = entry
+                }
+            } else {
+                order.append(entry.planID)
+                byPlan[entry.planID] = entry
+            }
+        }
+        return order.compactMap { byPlan[$0] }
     }
 
     private static func readSecrets(api: KeychainAPI, group: String) throws -> [KeychainItem] {
