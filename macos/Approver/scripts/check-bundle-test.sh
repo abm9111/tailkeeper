@@ -236,8 +236,8 @@ echo "check-bundle-test.sh: a bundle passing only non-strict codesign --verify i
 # grants no group the epoch needs (final F3, M-1). The stub swift copies
 # the ad-hoc bundle's binary, so the rendered entitlements can be read back
 # from the stub-signed bundle.
-write_stub_profile() { # write_stub_profile <file> <team> <app-id team> <groups, one per line>
-	local groups_line
+write_stub_profile() { # write_stub_profile <file> <team> <app-id team> <groups, one per line> [app-id suffix]
+	local groups_line app_suffix=${5:-dev.shadow.tailkeeper.approver}
 	# The groups argument is split on purpose: one line per group name, and
 	# group names carry no spaces.
 	# shellcheck disable=SC2086
@@ -254,7 +254,7 @@ write_stub_profile() { # write_stub_profile <file> <team> <app-id team> <groups,
 	<key>Entitlements</key>
 	<dict>
 		<key>com.apple.application-identifier</key>
-		<string>$3.dev.shadow.tailkeeper.approver</string>
+		<string>$3.$app_suffix</string>
 		<key>com.apple.developer.team-identifier</key>
 		<string>$2</string>
 		<key>keychain-access-groups</key>
@@ -437,11 +437,40 @@ mkdir -p "$release_bin"
 cat > "$release_bin/codesign" <<'STUB'
 #!/bin/bash
 # Stub codesign for the release-mode controls: -dv prints the canned
-# display, --verify and everything else pass through to the real codesign.
+# display, --verify --strict -R=<req> checks the Developer ID requirement
+# string (or simulates a requirement failure when STUB_CODESIGN_REQ_FAIL=1)
+# before running strict verify on the bundle, and everything else passes
+# through to the real codesign.
 set -euo pipefail
 if [ "${1:-}" = "-dv" ] || { [ "${1:-}" = "-d" ] && [ "${2:-}" = "-v" ]; }; then
 	printf '%s\n' "$STUB_CODESIGN_DISPLAY" >&2
 	exit 0
+fi
+req=""
+has_verify=false
+has_strict=false
+target=""
+for arg in "$@"; do
+	case $arg in
+	-R=*) req=${arg#-R=} ;;
+	--verify) has_verify=true ;;
+	--strict) has_strict=true ;;
+	*) target=$arg ;;
+	esac
+done
+if [ -n "$req" ]; then
+	$has_verify && $has_strict || { echo "stub codesign: -R= without --verify --strict" >&2; exit 64; }
+	if [ -n "${STUB_CODESIGN_REQ_SEEN:-}" ]; then
+		printf 'checked\n' >> "$STUB_CODESIGN_REQ_SEEN"
+	fi
+	if [ "${STUB_CODESIGN_REQ_FAIL:-0}" = "1" ]; then
+		echo "$target: test-requirement: code failed to satisfy specified code requirement(s)" >&2
+		exit 1
+	fi
+	stub_team=$(printf '%s\n' "$STUB_CODESIGN_DISPLAY" | sed -n 's/^TeamIdentifier=//p')
+	want_req="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$stub_team\" and identifier \"dev.shadow.tailkeeper.approver\""
+	[ "$req" = "$want_req" ] || { echo "$target: test-requirement: code failed to satisfy specified code requirement(s)" >&2; exit 1; }
+	exec /usr/bin/codesign --verify --strict "$target"
 fi
 exec /usr/bin/codesign "$@"
 STUB
@@ -474,14 +503,19 @@ Authority=Developer ID Application: Fixture (ZZZZZZZZZZ)
 TeamIdentifier=ZZZZZZZZZZ
 DISPLAY
 )
-run_release() { # run_release <display> <app> [profile]: the release check under the stub display, with the fixture's own stub-decoded profile unless a control hands over another
+req_seen="$work/release-req-seen"
+run_release() { # run_release <display> <app> [profile] [req_fail]: the release check under the stub display, with the fixture's own stub-decoded profile unless a control hands over another
 	local profile=${3:-$release_profile}
+	local req_fail=${4:-0}
 	PATH="$release_bin:$PATH" STUB_CODESIGN_DISPLAY="$1" STUB_SECURITY_PROFILE="$profile" \
+		STUB_CODESIGN_REQ_SEEN="$req_seen" STUB_CODESIGN_REQ_FAIL="$req_fail" \
 		bash "$here/check-bundle.sh" --release "$2" 2>&1
 }
+rm -f "$req_seen"
 if ! out=$(run_release "$good_display" "$release_app"); then
 	die "a release-shaped fixture with a Developer ID display does not pass the release check: $out"
 fi
+[ -s "$req_seen" ] || die "the release check never verified the Developer ID requirement with codesign -R="
 echo "check-bundle-test.sh: the release control passes with a Developer ID display, as it must"
 
 wrong_authority=$(printf '%s\n' "$good_display" | sed 's/^Authority=Developer ID Application: /Authority=Software Signing: /')
@@ -558,6 +592,49 @@ case $out in
 *) die "the test-team bundle was refused for the wrong reason: $out" ;;
 esac
 echo "check-bundle-test.sh: a release bundle with the test team identifier is refused, as it must be"
+
+# Agy review M-1: the release check must also verify the embedded profile's
+# application identifier and keychain access groups (accepting the team
+# wildcard a real Developer ID profile grants, refusing another App ID of the
+# same team, and refusing groups that omit the epoch's) and must verify the
+# Developer ID designated requirement with `codesign --verify --strict -R=...`.
+wildcard_profile="$work/release-profile-wildcard.plist"
+write_stub_profile "$wildcard_profile" "$release_team" "$release_team" "ZZZZZZZZZZ.*"
+if ! out=$(run_release "$good_display" "$release_app" "$wildcard_profile"); then
+	die "a release profile granting the team wildcard does not pass the release check: $out"
+fi
+echo "check-bundle-test.sh: a release profile granting the team wildcard passes, as it must"
+
+other_app_profile="$work/release-profile-other-app.plist"
+write_stub_profile "$other_app_profile" "$release_team" "$release_team" "ZZZZZZZZZZ.*" "com.other.app"
+if out=$(run_release "$good_display" "$release_app" "$other_app_profile"); then
+	die "an embedded profile for another App ID of the same team passes the release check"
+fi
+case $out in
+*"the embedded profile's application identifier is not the helper's"*) ;;
+*) die "the other-app-id profile was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: an embedded profile for another App ID of the same team is refused, as it must be"
+
+missing_group_profile="$work/release-profile-missing-group.plist"
+write_stub_profile "$missing_group_profile" "$release_team" "$release_team" "ZZZZZZZZZZ.com.other.app"
+if out=$(run_release "$good_display" "$release_app" "$missing_group_profile"); then
+	die "an embedded profile omitting the epoch's keychain group passes the release check"
+fi
+case $out in
+*"the embedded profile does not grant every keychain access group this epoch needs"*) ;;
+*) die "the missing-group profile was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: an embedded profile omitting the epoch's keychain group is refused, as it must be"
+
+if out=$(run_release "$good_display" "$release_app" "$release_profile" 1); then
+	die "a release bundle failing the Developer ID requirement passes the release check"
+fi
+case $out in
+*"the release signature does not satisfy the Developer ID requirement"*) ;;
+*) die "the requirement-failure bundle was refused for the wrong reason: $out" ;;
+esac
+echo "check-bundle-test.sh: a release bundle failing the Developer ID requirement is refused, as it must be"
 
 finished=true
 echo "check-bundle-test.sh: every control behaved"

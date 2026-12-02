@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/abm9111/tailkeeper/internal/approver"
 )
 
 // approverTargetBody returns the command lines of one Makefile target, each
@@ -418,6 +420,70 @@ func TestTheOwnerBuildStaysInsideItsLane(t *testing.T) {
 		}
 		if printer.MatchString(string(data)) {
 			t.Errorf("%s prints a team, a profile or a notary profile value", name)
+		}
+	}
+}
+
+// TestTheReleaseCheckVerifiesTheProfileAndTheDeveloperIDRequirement holds agy
+// review M-1: check-bundle.sh --release must verify the embedded provisioning
+// profile's application identifier and keychain access groups (matching
+// build-app.sh's rules: <team>.* or every epoch group as a whole entry) and
+// must run `codesign --verify --strict -R=...` with the full Developer ID
+// designated requirement matching approver.HelperRequirement; and
+// check-bundle-test.sh must exercise the wildcard pass, a profile for another
+// App ID of the same team, a profile omitting the epoch's keychain group, and
+// a requirement failure.
+func TestTheReleaseCheckVerifiesTheProfileAndTheDeveloperIDRequirement(t *testing.T) {
+	wantReq, err := approver.HelperRequirement("ZZZZZZZZZZ", "dev.shadow.tailkeeper.approver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellReq := strings.ReplaceAll(strings.ReplaceAll(wantReq, `"ZZZZZZZZZZ"`, `\"$team\"`), `"dev.shadow.tailkeeper.approver"`, `\"dev.shadow.tailkeeper.approver\"`)
+	wantCodesign := `if ! codesign --verify --strict -R="` + shellReq + `" "$app" >/dev/null 2>&1; then`
+
+	checkData, err := os.ReadFile("../../macos/Approver/scripts/check-bundle.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := string(checkData)
+	releaseIdx := strings.Index(check, `if [ "$mode" = release ]; then`)
+	if releaseIdx == -1 {
+		t.Fatal("check-bundle.sh has no release-mode branch")
+	}
+	releaseBlock := check[releaseIdx:]
+	if !strings.Contains(releaseBlock, wantCodesign) {
+		t.Errorf("check-bundle.sh release mode does not verify the Developer ID designated requirement with %s", wantCodesign)
+	}
+	for _, want := range []string{
+		`'Entitlements.com\.apple\.application-identifier'`,
+		`'Entitlements.keychain-access-groups'`,
+		`[ "$group" = "$team.*" ]`,
+		`[ "$granted" = "$wanted" ]`,
+		"the embedded profile's application identifier is not the helper's",
+		"the embedded profile does not grant every keychain access group this epoch needs",
+		"the release signature does not satisfy the Developer ID requirement",
+	} {
+		if !strings.Contains(releaseBlock, want) {
+			t.Errorf("check-bundle.sh release mode does not check %q", want)
+		}
+	}
+
+	controlsData, err := os.ReadFile("../../macos/Approver/scripts/check-bundle-test.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controls := string(controlsData)
+	if !strings.Contains(controls, "the release check never verified the Developer ID requirement with codesign -R=") {
+		t.Error("check-bundle-test.sh does not assert that the passing release control invoked codesign -R=")
+	}
+	for _, control := range [][2]string{
+		{"a release profile granting the team wildcard does not pass the release check", "a release profile granting the team wildcard passes, as it must"},
+		{"an embedded profile for another App ID of the same team passes the release check", "the embedded profile's application identifier is not the helper's"},
+		{"an embedded profile omitting the epoch's keychain group passes the release check", "the embedded profile does not grant every keychain access group this epoch needs"},
+		{"a release bundle failing the Developer ID requirement passes the release check", "the release signature does not satisfy the Developer ID requirement"},
+	} {
+		if !strings.Contains(controls, control[0]) || !strings.Contains(controls, control[1]) {
+			t.Errorf("check-bundle-test.sh lacks the release control %q -> %q", control[0], control[1])
 		}
 	}
 }

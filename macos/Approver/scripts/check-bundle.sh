@@ -7,12 +7,14 @@
 # sandbox and the network client are true by value, the application
 # identifier pairs the team with the helper, and the keychain groups are
 # exactly this epoch's (from epoch.sh, so a bump is never missed). --release
-# is the owner's mode, run before notarising (review 3, I1): it additionally
-# requires a Developer ID Application signature whose team equals the
-# entitlement team and is not the test team, an embedded provisioning profile
-# for the same team, and a closed file list with no Mach-O outside
-# Contents/MacOS. Nothing the check reads is printed but the verdicts: no
-# Team ID, no entitlement value, no certificate.
+# is the owner's mode, run before notarising (review 3, I1; agy review M-1): it
+# additionally requires a Developer ID Application signature whose team equals
+# the entitlement team and is not the test team, verifies the full Developer ID
+# designated requirement with codesign -R=, checks an embedded provisioning
+# profile for the same team, application identifier and keychain groups, and
+# requires a closed file list with no Mach-O outside Contents/MacOS. Nothing
+# the check reads is printed but the verdicts: no Team ID, no entitlement
+# value, no certificate.
 set -euo pipefail
 
 mode=""
@@ -117,12 +119,58 @@ if [ "$mode" = release ]; then
 	[ -n "$signer_team" ] || fail "the signature names no team identifier"
 	[ "$signer_team" != "ABCDE12345" ] || fail "the release bundle is signed with the test team identifier"
 	[ "$signer_team" = "$team" ] || fail "the signing team is not the entitlement team"
+	case $team in
+	[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]) ;;
+	*) fail "the team identifier is not ten upper-case letters or digits" ;;
+	esac
+	if ! codesign --verify --strict -R="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\" and identifier \"dev.shadow.tailkeeper.approver\"" "$app" >/dev/null 2>&1; then
+		fail "the release signature does not satisfy the Developer ID requirement"
+	fi
 	[ -f "$app/Contents/embedded.provisionprofile" ] ||
 		fail "the release bundle carries no embedded provisioning profile"
 	decoded=$(mktemp)
 	security cms -D -i "$app/Contents/embedded.provisionprofile" > "$decoded"
-	profile_team=$(plutil -extract TeamIdentifier.0 raw -o - "$decoded")
+	profile_team=$(plutil -extract TeamIdentifier.0 raw -o - "$decoded") ||
+		fail "the embedded profile names no team identifier"
 	[ "$profile_team" = "$team" ] || fail "the embedded profile is for another team"
+	profile_app_id=$(plutil -extract 'Entitlements.com\.apple\.application-identifier' raw -o - "$decoded") ||
+		fail "the embedded profile names no application identifier entitlement"
+	[ "$profile_app_id" = "$team.dev.shadow.tailkeeper.approver" ] ||
+		fail "the embedded profile's application identifier is not the helper's"
+	profile_groups=$(plutil -extract 'Entitlements.keychain-access-groups' json -o - "$decoded") ||
+		fail "the embedded profile grants no keychain access group array"
+	profile_group_list=$(tr -d '[]" \t\r' <<< "$profile_groups" | tr ',' '\n')
+	group_under_team=false
+	groups_wildcard=false
+	while IFS= read -r group; do
+		case $group in
+		"$team."*) group_under_team=true ;;
+		esac
+		if [ "$group" = "$team.*" ]; then
+			groups_wildcard=true
+		fi
+	done <<< "$profile_group_list"
+	$group_under_team ||
+		fail "the embedded profile grants no keychain access group under the team"
+	if ! $groups_wildcard; then
+		every_group=true
+		while IFS= read -r wanted; do
+			[ -n "$wanted" ] || continue
+			matched=false
+			while IFS= read -r granted; do
+				if [ "$granted" = "$wanted" ]; then
+					matched=true
+					break
+				fi
+			done <<< "$profile_group_list"
+			if ! $matched; then
+				every_group=false
+				break
+			fi
+		done <<< "$expected_groups"
+		$every_group ||
+			fail "the embedded profile does not grant every keychain access group this epoch needs"
+	fi
 	# A closed file list (review 3, plant P13b): every Mach-O in the bundle
 	# lives in Contents/MacOS. Captured in a variable first: under set -e a
 	# process substitution would swallow a failing find (final F3, M-2).

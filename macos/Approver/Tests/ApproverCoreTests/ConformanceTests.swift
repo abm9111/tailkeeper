@@ -12,9 +12,10 @@ let corpusRoot = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("../internal/approver/testdata/conformance")
     .standardizedFileURL
 
-/// The manifest format this test reads; the Go generator writes version 5,
-/// whose fourth edition adds the setup body's boundary cases (review 1 I-7).
-private let manifestVersion = 5
+/// The manifest format this test reads; the Go generator writes version 6,
+/// whose fifth edition puts setup-null-tags in canonical key order with
+/// bad_field on both sides (agy review M-2).
+private let manifestVersion = 6
 
 /// The corpus is only a conformance corpus if it is this large.
 private let minimumEntries = 80
@@ -562,5 +563,23 @@ final class ConformanceTests: XCTestCase {
             "\npassword-as-presence",
             "the flag adds no line or the wrong one"
         )
+    }
+
+    // Agy review M-2: a canonical setup body with null tags reaches
+    // Messages.decodeSetup and is refused as bad_field, matching Go's
+    // DecodeSetup and the version-6 corpus file bodies/setup-null-tags.bin.
+    func testSetupNullTagsIsCanonicalAndRefusedAsBadField() throws {
+        let inMemory = Frame(kind: .setup, body: .object([
+            ("epoch", .number("1")),
+            ("tags", .null),
+            ("tailnet_id", .string("T1234CNTRL")),
+        ]))
+        XCTAssertEqual(bodyCase(.setup, inMemory).accept, false)
+        XCTAssertEqual(bodyCase(.setup, inMemory).reason, "bad_field")
+        let bytes = try corpusBytes("bodies/setup-null-tags.bin")
+        let decoded = try Wire.decode(bytes)
+        XCTAssertEqual(decoded, inMemory)
+        XCTAssertEqual(bodyCase(.setup, decoded).accept, false)
+        XCTAssertEqual(bodyCase(.setup, decoded).reason, "bad_field")
     }
 }

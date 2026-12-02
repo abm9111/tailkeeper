@@ -213,15 +213,21 @@ public enum Messages {
               let epochValue = field(members, "epoch"),
               let epoch = integer(epochValue),
               let tagsValue = field(members, "tags"),
-              case let .array(tagValues) = tagsValue,
               let tailnetValue = field(members, "tailnet_id"),
               let tailnet = string(tailnetValue) else {
             throw .message(.notCanonical)
         }
         var tags: [String] = []
-        for value in tagValues {
-            guard let tag = string(value) else { throw .message(.notCanonical) }
-            tags.append(tag)
+        switch tagsValue {
+        case .null:
+            break
+        case let .array(tagValues):
+            for value in tagValues {
+                guard let tag = string(value) else { throw .message(.notCanonical) }
+                tags.append(tag)
+            }
+        default:
+            throw .message(.notCanonical)
         }
         guard epoch >= 1 else {
             throw .message(.badField("the setup body names epoch \(epoch), and an epoch is at least 1"))

@@ -266,3 +266,48 @@ func TestTheDesignNamesTheHelperTargetsAsTheyAre(t *testing.T) {
 		}
 	}
 }
+
+// TestTheRunbookStatesOneTailnetPerMacInSliceTwoB holds agy review M-3: in
+// slice 2b SetupSession refuses while configured and Remove deletes every
+// stored tailnet secret, so the helper holds one tailnet per Mac and rows 4b
+// and 4c must say so instead of claiming Go's setup session alone enrols a
+// second tailnet against the 2b helper; whether S3 enrols a second tailnet is
+// S3's decision.
+func TestTheRunbookStatesOneTailnetPerMacInSliceTwoB(t *testing.T) {
+	data, err := os.ReadFile("../../docs/approver-acceptance.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, rowPrefix := range []string{"| 4b |", "| 4c |"} {
+		var row string
+		for _, line := range strings.Split(doc, "\n") {
+			if strings.HasPrefix(line, rowPrefix) {
+				row = line
+				break
+			}
+		}
+		if row == "" {
+			t.Fatalf("the runbook has no %s row", rowPrefix)
+		}
+		for _, want := range []string{
+			"| S3:",
+			"one tailnet per Mac",
+			"setup refuses while configured",
+			"Remove removes every tailnet",
+			"whether S3 enrols a second tailnet is S3's decision",
+		} {
+			if !strings.Contains(row, want) {
+				t.Errorf("row %s does not state %q", rowPrefix, want)
+			}
+		}
+	}
+	for _, stale := range []string{
+		"a second tailnet's client can only be set up from Go's setup session",
+		"with two tailnets set up, Remove runs in slice 2b",
+	} {
+		if strings.Contains(doc, stale) {
+			t.Errorf("the runbook still carries the stale two-tailnet claim %q", stale)
+		}
+	}
+}
