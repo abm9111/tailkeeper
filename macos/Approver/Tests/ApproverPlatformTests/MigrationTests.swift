@@ -80,6 +80,12 @@ final class FakeMigrationKeychain: @unchecked Sendable {
         failingAddService = service
     }
 
+    func allowAdds() {
+        lock.lock()
+        defer { lock.unlock() }
+        failingAddService = nil
+    }
+
     /// failNextDeletes makes the next count of delete calls fail the way a
     /// session that lost its keychain entitlement fails (review 1, I-2), so a
     /// test can stage the crash an interrupted move met.
@@ -423,11 +429,13 @@ final class MigrationTests: XCTestCase {
         )
     }
 
-    // Review 1, I-2: a move that was interrupted after the copies landed
-    // finishes its cleanup on the next launch. The first launch's deletes
-    // fail with -25308; the next launch re-copies what is already there,
-    // skips the state add because the current state exists, and deletes the
-    // previous state last as the done marker.
+    // Review 1, I-2 (updated for agy review I-2): a move that was interrupted
+    // after the copies landed finishes its cleanup on the next launch. The
+    // first launch copies the secret, writes the unconfigured state and fails
+    // with -25308 in the cleanup; the next launch sees configured == false in
+    // the current group, so it copies no secrets again (secrets: 0) while
+    // keeping what the first launch already copied, merges the state, sweeps
+    // the previous secrets and keys, and deletes the previous state last.
     func testInterruptedCleanupFinishesOnNextLaunch() async throws {
         let recorder = MigrationRecorder()
         let keychain = FakeMigrationKeychain(recorder: recorder)
@@ -459,7 +467,12 @@ final class MigrationTests: XCTestCase {
 
         let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
 
-        XCTAssertEqual(outcome, .moved(secrets: 1))
+        XCTAssertEqual(outcome, .moved(secrets: 0))
+        XCTAssertEqual(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: currentGroup),
+            secretItem(testClientIDOne),
+            "the second launch lost the secret the first launch copied"
+        )
         XCTAssertNil(
             keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup),
             "the second launch left the previous secret behind"
@@ -961,5 +974,339 @@ final class MigrationTests: XCTestCase {
                 KeychainNames.accessGroup(teamID: testTeamID, epoch: 2),
             ]
         )
+    }
+
+    // agy review I-2: when the first launch's epoch move fails and the owner
+    // then runs Remove in settings, the current group holds a tombstone
+    // (configured == false). The next launch's epoch move must copy no
+    // secrets into the current group while still merging the previous state's
+    // ledger, kill switch and epoch and sweeping the previous group.
+    func testRemoveAfterFailedMoveDoesNotResurrectSecret() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(legacyState())
+        )
+        keychain.seed(
+            service: KeychainNames.clientService,
+            account: testTailnetOne,
+            group: previousGroup,
+            data: secretItem(testClientIDOne)
+        )
+        keychain.failAdds(for: KeychainNames.clientService)
+
+        do {
+            _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+            XCTFail("the failing first move was reported as done")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .status(errSecAuthFailed))
+        }
+
+        var tombstoned = HelperState()
+        tombstoned.tombstone()
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup,
+            data: try JSONEncoder().encode(tombstoned)
+        )
+        keychain.allowAdds()
+
+        let outcome = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        XCTAssertEqual(outcome, .moved(secrets: 0))
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: currentGroup),
+            "the epoch move resurrected a removed secret into the current group"
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.clientService, account: testTailnetOne, group: previousGroup),
+            "the epoch move left the previous secret behind"
+        )
+        XCTAssertNil(
+            keychain.data(service: KeychainNames.stateService, account: "state", group: previousGroup),
+            "the epoch move left the previous state behind"
+        )
+        XCTAssertEqual(
+            recorder.recorded().filter { $0.hasPrefix("key:") }.count,
+            2,
+            "the epoch move did not delete both previous keys"
+        )
+        guard let mergedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the current tombstone vanished")
+            return
+        }
+        let merged = try JSONDecoder().decode(HelperState.self, from: mergedData)
+        XCTAssertFalse(merged.configured, "the epoch move cleared the tombstone")
+        XCTAssertFalse(merged.passwordAsPresence, "the epoch move turned the opt-in back on")
+        XCTAssertTrue(merged.used(planID: testPlanID), "the tombstone lost the previous ledger")
+        XCTAssertTrue(merged.killSwitch, "the tombstone lost the previous kill switch")
+        XCTAssertEqual(merged.highestEpoch, 1, "the tombstone lost the previous epoch")
+    }
+
+    // agy review I-2: a plan whose device POST returned 4xx is recorded as
+    // "failed", which Ledger.used treats as spent. Merging it with "denied",
+    // "not_run" or "in_flight" must keep "failed" and keep used(planID:) true.
+    func testMergeKeepsFailedPlanSpent() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        let failedAgainstDenied = "plan-2222222222222222"
+        let failedAgainstNotRun = "plan-3333333333333333"
+        let failedAgainstInFlight = "plan-4444444444444444"
+        let digest = String(repeating: "aa", count: 32)
+        var old = HelperState()
+        old.ledger = [
+            LedgerEntry(
+                planID: failedAgainstDenied,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_100),
+                keyClass: .biometric,
+                outcome: "failed"
+            ),
+            LedgerEntry(
+                planID: failedAgainstNotRun,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_200),
+                keyClass: .biometric,
+                outcome: "failed"
+            ),
+            LedgerEntry(
+                planID: failedAgainstInFlight,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_300),
+                keyClass: .biometric,
+                outcome: "in_flight"
+            ),
+        ]
+        var kept = HelperState()
+        kept.ledger = [
+            LedgerEntry(
+                planID: failedAgainstDenied,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_400),
+                keyClass: .passcode,
+                outcome: "denied"
+            ),
+            LedgerEntry(
+                planID: failedAgainstNotRun,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_500),
+                keyClass: .passcode,
+                outcome: "not_run"
+            ),
+            LedgerEntry(
+                planID: failedAgainstInFlight,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_600),
+                keyClass: .biometric,
+                outcome: "failed"
+            ),
+        ]
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(old)
+        )
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup,
+            data: try JSONEncoder().encode(kept)
+        )
+
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        guard let mergedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the merged state vanished")
+            return
+        }
+        let merged = try JSONDecoder().decode(HelperState.self, from: mergedData)
+        XCTAssertTrue(
+            merged.used(planID: failedAgainstDenied),
+            "a failed plan merged with denied became reusable"
+        )
+        XCTAssertTrue(
+            merged.used(planID: failedAgainstNotRun),
+            "a failed plan merged with not_run became reusable"
+        )
+        XCTAssertTrue(
+            merged.used(planID: failedAgainstInFlight),
+            "a failed plan merged with in_flight became reusable"
+        )
+        XCTAssertEqual(merged.ledger.first { $0.planID == failedAgainstDenied }?.outcome, "failed")
+        XCTAssertEqual(merged.ledger.first { $0.planID == failedAgainstNotRun }?.outcome, "failed")
+        XCTAssertEqual(merged.ledger.first { $0.planID == failedAgainstInFlight }?.outcome, "failed")
+    }
+
+    // agy review I-2: HelperState.record permits appending "denied" after a
+    // spent outcome for the same plan ID. Folding multiple entries for one
+    // plan in current (and in previous) must keep the spent outcome, never
+    // letting a later "denied" flip used(planID:) back to false.
+    func testMergeKeepsAppliedOverLaterDeniedInCurrent() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        let secondPlan = "plan-5555555555555555"
+        let digest = String(repeating: "bb", count: 32)
+        var old = HelperState()
+        try old.record(
+            LedgerEntry(
+                planID: secondPlan,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_100),
+                keyClass: .biometric,
+                outcome: "failed"
+            )
+        )
+        try old.record(
+            LedgerEntry(
+                planID: secondPlan,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_200),
+                keyClass: .passcode,
+                outcome: "denied"
+            )
+        )
+        var kept = HelperState()
+        try kept.record(
+            LedgerEntry(
+                planID: testPlanID,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_300),
+                keyClass: .biometric,
+                outcome: "applied"
+            )
+        )
+        try kept.record(
+            LedgerEntry(
+                planID: testPlanID,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_400),
+                keyClass: .passcode,
+                outcome: "denied"
+            )
+        )
+        try kept.record(
+            LedgerEntry(
+                planID: secondPlan,
+                sealedSHA256Hex: digest,
+                at: Date(timeIntervalSince1970: 1_700_000_500),
+                keyClass: .passcode,
+                outcome: "not_run"
+            )
+        )
+        XCTAssertTrue(kept.used(planID: testPlanID))
+        XCTAssertTrue(old.used(planID: secondPlan))
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(old)
+        )
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup,
+            data: try JSONEncoder().encode(kept)
+        )
+
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        guard let mergedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the merged state vanished")
+            return
+        }
+        let merged = try JSONDecoder().decode(HelperState.self, from: mergedData)
+        XCTAssertTrue(
+            merged.used(planID: testPlanID),
+            "a later denied entry in current un-spent an applied plan"
+        )
+        XCTAssertEqual(merged.ledger.filter { $0.planID == testPlanID }.map(\.outcome), ["applied"])
+        XCTAssertTrue(
+            merged.used(planID: secondPlan),
+            "a later denied entry in previous un-spent a failed plan"
+        )
+        XCTAssertEqual(merged.ledger.filter { $0.planID == secondPlan }.map(\.outcome), ["failed"])
+    }
+
+    // agy review I-2: a settings write after a failed move creates a current
+    // state with empty Limits(). Merging must keep the previous state's
+    // active ten-minute deny silence and popup timestamps instead of wiping
+    // both.
+    func testMergeKeepsActiveSuppressionAndPopups() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        var old = legacyState()
+        try old.limits.begin(now: base)
+        old.limits.end(approved: true, now: base)
+        try old.limits.begin(now: base.addingTimeInterval(10))
+        old.limits.end(approved: true, now: base.addingTimeInterval(10))
+        try old.limits.begin(now: base.addingTimeInterval(20))
+        old.limits.end(approved: false, now: base.addingTimeInterval(20))
+        let kept = HelperState()
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(old)
+        )
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup,
+            data: try JSONEncoder().encode(kept)
+        )
+
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        guard let mergedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the merged state vanished")
+            return
+        }
+        var merged = try JSONDecoder().decode(HelperState.self, from: mergedData)
+        XCTAssertThrowsError(try merged.limits.check(now: base.addingTimeInterval(619))) { error in
+            XCTAssertEqual(
+                error as? Refusal,
+                .suppressedAfterDeny(until: base.addingTimeInterval(620)),
+                "the merge wiped the active ten-minute deny silence"
+            )
+        }
+        for step in 0..<17 {
+            let now = base.addingTimeInterval(621 + Double(step) * 601)
+            try merged.limits.begin(now: now)
+            merged.limits.end(approved: true, now: now)
+        }
+        let twentyFirst = base.addingTimeInterval(621 + 17 * 601)
+        XCTAssertThrowsError(try merged.limits.check(now: twentyFirst)) { error in
+            XCTAssertEqual(
+                error as? Refusal,
+                .dailyCap,
+                "the merge dropped the previous popup window"
+            )
+        }
     }
 }

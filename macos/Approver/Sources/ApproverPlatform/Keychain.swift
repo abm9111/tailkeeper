@@ -139,7 +139,7 @@ public enum KeychainNames {
 /// The dictionaries every operation shares. A match, update or delete query is
 /// the base query; an add carries the accessibility and the value; a read adds
 /// the return keys.
-private enum KeychainQuery {
+enum KeychainQuery {
     static func base(service: String, account: String, group: String) -> [String: any Sendable] {
         [
             kSecClass as String: kSecClassGenericPassword as String,
@@ -453,8 +453,8 @@ public struct KeychainStateStore: StateStore, Sendable {
 /// One write client per tailnet, selected by the tailnet ID and never by a
 /// context name (ruling R5).
 public struct KeychainSecretStore: SecretStore, Sendable {
-    private let teamID: String
-    private let api: KeychainAPI
+    let teamID: String
+    let api: KeychainAPI
 
     /// The stored value is S9's JSON: the OAuth client id and its secret.
     private struct Credentials: Codable {

@@ -147,4 +147,60 @@ final class LimitsTests: XCTestCase {
         var decoded = try JSONDecoder().decode(Limits.self, from: data)
         try decoded.begin(now: limitsBase)
     }
+
+    func testMergedUnionsPopupsKeepsLaterSuppressionAndDailyWindow() throws {
+        var older = Limits()
+        for offset in [0.0, 10.0] {
+            let now = limitsBase.addingTimeInterval(offset)
+            try older.begin(now: now)
+            older.end(approved: true, now: now)
+        }
+        var newer = Limits()
+        for offset in [10.0, 20.0] {
+            let now = limitsBase.addingTimeInterval(offset)
+            try newer.begin(now: now)
+            newer.end(approved: true, now: now)
+        }
+        var combined = newer.merged(with: older)
+        XCTAssertThrowsError(try combined.check(now: limitsBase.addingTimeInterval(599))) { error in
+            XCTAssertEqual(error as? Refusal, .rateLimited(until: limitsBase.addingTimeInterval(600)))
+        }
+        XCTAssertNoThrow(
+            try combined.check(now: limitsBase.addingTimeInterval(601)),
+            "a shared popup timestamp was counted twice"
+        )
+
+        var earlySilence = Limits()
+        try earlySilence.begin(now: limitsBase)
+        earlySilence.end(approved: false, now: limitsBase)
+        var lateSilence = Limits()
+        let lateDeny = limitsBase.addingTimeInterval(50)
+        try lateSilence.begin(now: lateDeny)
+        lateSilence.end(approved: false, now: lateDeny)
+        let expectedUntil = lateDeny.addingTimeInterval(Limits.suppression)
+        let mergedForward = earlySilence.merged(with: lateSilence)
+        let mergedBackward = lateSilence.merged(with: earlySilence)
+        let mergedFromEmpty = Limits().merged(with: lateSilence)
+        for candidate in [mergedForward, mergedBackward, mergedFromEmpty] {
+            var copy = candidate
+            XCTAssertThrowsError(try copy.check(now: lateDeny.addingTimeInterval(599))) { error in
+                XCTAssertEqual(error as? Refusal, .suppressedAfterDeny(until: expectedUntil))
+            }
+        }
+
+        var fullDay = Limits()
+        for step in 0..<20 {
+            let now = limitsBase.addingTimeInterval(Double(step) * 601)
+            try fullDay.begin(now: now)
+            fullDay.end(approved: true, now: now)
+        }
+        var sparse = Limits()
+        let overlap = limitsBase.addingTimeInterval(601)
+        try sparse.begin(now: overlap)
+        sparse.end(approved: true, now: overlap)
+        var mergedDay = sparse.merged(with: fullDay)
+        XCTAssertThrowsError(try mergedDay.check(now: limitsBase.addingTimeInterval(20 * 601))) { error in
+            XCTAssertEqual(error as? Refusal, .dailyCap)
+        }
+    }
 }

@@ -319,7 +319,7 @@ public enum KeyNames {
 public struct SecureEnclaveSigner: Signer, Sendable {
     private let teamID: String
     private let box: ApprovalContextBox
-    private let api: KeyAPI
+    let api: KeyAPI
     private let biometricsAvailable: @Sendable () -> Bool
 
     public init(

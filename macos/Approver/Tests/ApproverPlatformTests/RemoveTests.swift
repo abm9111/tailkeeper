@@ -151,4 +151,82 @@ final class RemoveTests: XCTestCase {
             "the remove did not ask to delete both keys"
         )
     }
+
+    // agy review I-2: above epoch 1 the entitlement lists both the current and
+    // the previous epoch group, and Remove deletes secrets and keys in every
+    // group KeychainNames.accessGroups names so a previous-epoch item cannot
+    // survive Remove.
+    func testRemoveDeletesAcrossBothEpochGroups() async throws {
+        let recorder = RemoveRecorder()
+        let currentGroup = KeychainNames.accessGroup(teamID: testTeamID, epoch: 2)
+        let previousGroup = KeychainNames.accessGroup(teamID: testTeamID, epoch: 1)
+        let api = KeychainAPI(
+            add: { _ in errSecUnimplemented },
+            copyMatching: { _ in (errSecItemNotFound, nil) },
+            update: { _, _ in errSecUnimplemented },
+            delete: { query in
+                guard (query[kSecClass as String] as? String) == (kSecClassGenericPassword as String),
+                      (query[kSecAttrService as String] as? String) == KeychainNames.clientService,
+                      (query[kSecUseDataProtectionKeychain as String] as? Bool) == true,
+                      query[kSecAttrAccount as String] == nil,
+                      let group = query[kSecAttrAccessGroup as String] as? String else {
+                    return errSecParam
+                }
+                recorder.note("client@\(group)")
+                return group == currentGroup ? errSecItemNotFound : errSecSuccess
+            }
+        )
+        let keyAPI = KeyAPI(
+            create: { _, _, _ in throw EnclaveError.keyMissing },
+            exists: { _, _ in false },
+            sign: { _, _, _, _ in throw EnclaveError.keyMissing },
+            delete: { tag, group in
+                recorder.note("\(tag)@\(group)")
+                return tag.hasSuffix(".key-b") ? errSecItemNotFound : errSecSuccess
+            }
+        )
+        let secrets = KeychainSecretStore(teamID: testTeamID, api: api)
+        let signer = SecureEnclaveSigner(
+            teamID: testTeamID,
+            box: ApprovalContextBox(),
+            api: keyAPI,
+            canEvaluateBiometrics: { false }
+        )
+
+        try await LiveRemover(secrets: secrets, signer: signer, epoch: 2).removeAll()
+
+        XCTAssertEqual(
+            recorder.recorded(),
+            [
+                "client@\(currentGroup)",
+                "client@\(previousGroup)",
+                "\(KeyNames.tag(.biometric, epoch: 2))@\(currentGroup)",
+                "\(KeyNames.tag(.passcode, epoch: 2))@\(currentGroup)",
+                "\(KeyNames.tag(.biometric, epoch: 1))@\(previousGroup)",
+                "\(KeyNames.tag(.passcode, epoch: 1))@\(previousGroup)",
+            ],
+            "Remove did not delete secrets and keys across both epoch groups"
+        )
+
+        let failingKeys = KeyAPI(
+            create: { _, _, _ in throw EnclaveError.keyMissing },
+            exists: { _, _ in false },
+            sign: { _, _, _, _ in throw EnclaveError.keyMissing },
+            delete: { _, group in
+                group == previousGroup ? errSecAuthFailed : errSecSuccess
+            }
+        )
+        let failingSigner = SecureEnclaveSigner(
+            teamID: testTeamID,
+            box: ApprovalContextBox(),
+            api: failingKeys,
+            canEvaluateBiometrics: { false }
+        )
+        do {
+            try await LiveRemover(secrets: secrets, signer: failingSigner, epoch: 2).removeAll()
+            XCTFail("a failing previous-epoch key delete was reported as removed")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .status(errSecAuthFailed))
+        }
+    }
 }
