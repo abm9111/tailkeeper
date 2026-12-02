@@ -36,5 +36,5 @@ type_body_length:
   error: 533
 
 file_length:
-  warning: 805
-  error: 805
+  warning: 813
+  error: 813
