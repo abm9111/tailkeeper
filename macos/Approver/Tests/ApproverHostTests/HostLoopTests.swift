@@ -476,6 +476,41 @@ final class HostLoopTests: XCTestCase {
         XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
     }
 
+    /// Final re-check G, item 1: a failed public_keys write runs the undo in
+    /// finishSetup's own catch, not only in the loop's EOF branch. The peer
+    /// here never reads and never closes: the helper's write never drains, so
+    /// it fails by its own deadline, and the cancel watcher has seen no EOF —
+    /// the loop reaches finishSetup's `.keys` catch with a live but
+    /// unreadable peer, which is exactly the branch task 29 emptied. (The
+    /// brief's shutdown(SHUT_RD) shape was measured first: on this Mac the
+    /// kernel silently discards what the helper writes after it, the write
+    /// succeeds and no catch ever runs, so the deaf peer is the shape that
+    /// fails the write without an EOF.)
+    func testAPublicKeysWriteFailureOnAHalfClosedPeerUndoes() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let undo = SetupUndoRecorder()
+        // The public_keys frame must outgrow the socket buffer a never-reading
+        // peer offers, so the write blocks and fails by its deadline instead
+        // of landing.
+        let point = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        let keys = (0..<200).map { _ in (KeyClass.passcode, point) }
+        async let code = loop.setup(
+            with: DelayedSetupRunner(keys: keys),
+            undo: { tailnetID in await undo.record(tailnetID) }
+        )
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        // The peer stays open and deaf: no read, no shutdown, no close, so no
+        // EOF travels while the write fails.
+
+        let exitCode = await code
+        XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode, "a failed public_keys write was not a wire error")
+        let undone = await undo.undone
+        XCTAssertEqual(undone, ["T1234CNTRL"], "the finished setup was not undone when its public_keys write failed")
+    }
+
     /// Task 29: approve has a helper-side bound like setup's. The bound
     /// cancels the session task, whose reviewer answers notRun, and the one
     /// result travels.

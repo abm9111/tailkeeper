@@ -168,6 +168,11 @@ public struct HostLoop: Sendable {
                 try channel.write(Messages.publicKeys(keys), timeout: timeout)
                 return 0
             } catch {
+                // The finished setup's keys never reached Go (final re-check
+                // G, item 1): the undo runs here too, not only in the loop's
+                // EOF branch, so no working write credential is left on a Mac
+                // whose owner never saw the public keys.
+                await undo?(body.tailnetID)
                 channel.close()
                 return Self.wireErrorExitCode
             }

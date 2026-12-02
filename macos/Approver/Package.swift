@@ -73,7 +73,7 @@ let package = Package(
         ),
         .testTarget(
             name: "ApproverAppTests",
-            dependencies: ["ApproverApp", "ApproverCore", "ApproverHost", "ApproverPlatform"],
+            dependencies: ["ApproverApp", "ApproverCore", "ApproverHost", "ApproverPlatform", "ApproverUI"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
     ]

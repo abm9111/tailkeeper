@@ -136,57 +136,6 @@ final class WindowTests: XCTestCase {
         }
     }
 
-    /// The Quit menu item ⌘Q performs (final F2, I-1): the same item
-    /// HelperMenu installs for every mode, built here because HelperMenu
-    /// lives in ApproverApp, which this bundle does not import. The previous
-    /// menu and delegate are restored by the callers.
-    @MainActor
-    static func installQuitMenu() {
-        let item = NSMenuItem()
-        let menu = NSMenu(title: "tailkeeper Approver")
-        let quit = NSMenuItem(
-            title: "Quit tailkeeper Approver",
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
-        )
-        quit.keyEquivalentModifierMask = .command
-        menu.addItem(quit)
-        item.submenu = menu
-        NSApp.mainMenu = menu
-    }
-
-    /// Posts one ⌘Q keyDown through NSApp and lets the application dispatch
-    /// it, so the Quit menu item's key equivalent runs the way a person's
-    /// keystroke does.
-    @MainActor
-    static func postCommandQ(to app: NSApplication, window: NSWindow) {
-        let event = NSEvent.keyEvent(
-            with: .keyDown,
-            location: .zero,
-            modifierFlags: [.command],
-            timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window.windowNumber,
-            context: nil,
-            characters: "q",
-            charactersIgnoringModifiers: "q",
-            isARepeat: false,
-            keyCode: 12
-        )
-        guard let event else {
-            XCTFail("the ⌘Q key event could not be built")
-            return
-        }
-        app.postEvent(event, atStart: true)
-        while let next: NSEvent = app.nextEvent(
-            matching: .any, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true
-        ) {
-            app.sendEvent(next)
-            if next.type == .keyDown {
-                break
-            }
-        }
-    }
-
     @MainActor
     private func waitUntilWindow(_ controller: ReviewWindowController) async throws -> NSWindow {
         for _ in 0..<100 {
@@ -537,17 +486,20 @@ final class WindowTests: XCTestCase {
     /// Final F2, I-1: ⌘Q with the popup open is not a termination. The
     /// routed close answers deny through the popup's normal close path, and
     /// a real terminate request returns instead of ending the launch.
+    /// (Edited in the fix round, final re-check G, item 3: the old shape
+    /// posted a real ⌘Q — whose menu action is NSApplication.terminate — and
+    /// ended with app.terminate(nil), so a terminate-now regression killed
+    /// the whole test process mid-bundle with a green run instead of failing
+    /// an assertion. The Quit is now driven through the router directly:
+    /// applicationShouldTerminate must come back cancelled and the routed
+    /// close must answer deny, under an XCTWaiter with a ten-second timeout.
+    /// The now-unused installQuitMenu and postCommandQ helpers are removed.)
     @MainActor
     func testCommandQAnswersDenyAndTheLaunchWouldNotTerminate() async throws {
         try Self.requireWindowSession()
         let app = NSApplication.shared
-        let previousMenu = app.mainMenu
         let previousDelegate = app.delegate
-        defer {
-            app.mainMenu = previousMenu
-            app.delegate = previousDelegate
-        }
-        Self.installQuitMenu()
+        defer { app.delegate = previousDelegate }
         let router = TerminationRouter()
         app.delegate = router
 
@@ -556,12 +508,22 @@ final class WindowTests: XCTestCase {
         let review = Task { await controller.review(windowSheet()) }
         let window = try await waitUntilWindow(controller)
 
-        Self.postCommandQ(to: app, window: window)
+        XCTAssertEqual(
+            router.applicationShouldTerminate(app), .terminateCancel,
+            "the Quit route did not cancel the termination"
+        )
+        let answered = XCTestExpectation(description: "the routed close answered the popup")
+        let watcher = Task {
+            let answer = await review.value
+            guard answer == .deny else { return }
+            answered.fulfill()
+        }
+        let result = await XCTWaiter().fulfillment(of: [answered], timeout: 10)
+        XCTAssertEqual(result, .completed, "the routed close never answered the popup within ten seconds")
         let answer = await review.value
-        XCTAssertEqual(answer, .deny, "⌘Q with the popup open did not answer deny")
+        XCTAssertEqual(answer, .deny, "the routed close did not answer deny")
         XCTAssertFalse(window.isVisible, "the routed close did not close the popup")
-
-        app.terminate(nil)
-        XCTAssertTrue(window.windowNumber >= 0, "terminate ended the launch instead of being cancelled")
+        XCTAssertTrue(window.windowNumber >= 0, "the cancelled termination ended the launch")
+        watcher.cancel()
     }
 }

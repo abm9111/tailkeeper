@@ -121,8 +121,9 @@ enum Wiring {
         let state = KeychainStateStore(teamID: teamID, lockFile: paths.state)
         let reviewer = ReviewWindowController(touchIDAvailable: auth.touchIDAvailable)
         let router = TerminationRouter()
-        NSApplication.shared.delegate = router
-        router.route { reviewer.window?.performClose(nil) }
+        // The Quit route lives in ApproverApp (final re-check G, item 3), so
+        // a test installs and drives exactly this seam.
+        ApproveQuitRoute.install(router: router, reviewer: reviewer)
         let session = ApprovalSession(
             auth: auth,
             reviewer: reviewer,

@@ -154,53 +154,6 @@ private func makeSucceedingController(
     return (SetupWindowController(model: model, activator: activator), pasteboard)
 }
 
-/// The Quit menu item ⌘Q performs (final F2, I-1), built here because
-/// HelperMenu lives in ApproverApp, which this bundle does not import.
-@MainActor
-private func installQuitMenu() {
-    let item = NSMenuItem()
-    let menu = NSMenu(title: "tailkeeper Approver")
-    let quit = NSMenuItem(
-        title: "Quit tailkeeper Approver",
-        action: #selector(NSApplication.terminate(_:)),
-        keyEquivalent: "q"
-    )
-    quit.keyEquivalentModifierMask = .command
-    menu.addItem(quit)
-    item.submenu = menu
-    NSApp.mainMenu = menu
-}
-
-/// Posts one ⌘Q keyDown through NSApp and lets the application dispatch it.
-@MainActor
-private func postCommandQ(to app: NSApplication, window: NSWindow) throws {
-    let event = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: [.command],
-        timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber,
-        context: nil,
-        characters: "q",
-        charactersIgnoringModifiers: "q",
-        isARepeat: false,
-        keyCode: 12
-    )
-    guard let event else {
-        XCTFail("the ⌘Q key event could not be built")
-        return
-    }
-    app.postEvent(event, atStart: true)
-    while let next: NSEvent = app.nextEvent(
-        matching: .any, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true
-    ) {
-        app.sendEvent(next)
-        if next.type == .keyDown {
-            break
-        }
-    }
-}
-
 final class SetupWindowTests: XCTestCase {
     /// Final F2, I-3: without a display the window tests cannot say anything,
     /// so CI must not read a skip as a pass. When the environment asks for a
@@ -433,17 +386,21 @@ final class SetupWindowTests: XCTestCase {
     /// Final F2, I-1: ⌘Q with the setup window open routes to the model's own
     /// close path — the owned run is cancelled and the run finishes with the
     /// cancelled refusal — and the launch would not terminate.
+    /// (Edited in the fix round, final re-check G, item 3: the old shape
+    /// posted a real ⌘Q — whose menu action is NSApplication.terminate — and
+    /// ended with app.terminate(nil), so a terminate-now regression killed
+    /// the whole test process mid-bundle with a green run instead of failing
+    /// an assertion. The Quit is now driven through the router directly:
+    /// applicationShouldTerminate must come back cancelled and the routed
+    /// close must finish the run with the cancelled refusal, under an
+    /// XCTWaiter with a ten-second timeout. The now-unused installQuitMenu
+    /// and postCommandQ helpers are removed.)
     @MainActor
     func testCommandQRoutesSetupToTheCancelledRefusalWithoutTerminating() async throws {
         try Self.requireWindowSession()
         let app = NSApplication.shared
-        let previousMenu = app.mainMenu
         let previousDelegate = app.delegate
-        defer {
-            app.mainMenu = previousMenu
-            app.delegate = previousDelegate
-        }
-        installQuitMenu()
+        defer { app.delegate = previousDelegate }
         let router = TerminationRouter()
         app.delegate = router
 
@@ -452,19 +409,21 @@ final class SetupWindowTests: XCTestCase {
         router.route { Task { await model.windowClosed() } }
         controller.showWindow(nil)
 
-        try postCommandQ(to: app, window: try XCTUnwrap(controller.window))
-        var finished = false
-        for _ in 0..<300 {
-            if model.finished {
-                finished = true
-                break
+        XCTAssertEqual(
+            router.applicationShouldTerminate(app), .terminateCancel,
+            "the Quit route did not cancel the termination"
+        )
+        let finished = XCTestExpectation(description: "the routed close finished the setup run")
+        let watcher = Task {
+            while !model.finished {
+                try? await Task.sleep(nanoseconds: 10_000_000)
             }
-            try await Task.sleep(nanoseconds: 10_000_000)
+            finished.fulfill()
         }
-        XCTAssertTrue(finished, "⌘Q did not finish the setup run")
-        XCTAssertEqual(model.refusal, .cancelled, "⌘Q did not answer the cancelled refusal")
-
-        app.terminate(nil)
-        XCTAssertTrue(model.finished, "terminate ended the launch instead of being cancelled")
+        let result = await XCTWaiter().fulfillment(of: [finished], timeout: 10)
+        XCTAssertEqual(result, .completed, "the routed close never finished the setup run within ten seconds")
+        XCTAssertTrue(model.finished, "the routed close did not finish the setup run")
+        XCTAssertEqual(model.refusal, .cancelled, "the routed close did not answer the cancelled refusal")
+        watcher.cancel()
     }
 }
