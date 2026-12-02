@@ -144,12 +144,22 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         super.init(coder: coder)
     }
 
+    /// Whether the popup has already been approved by the person.
+    public var approved: Bool {
+        completedAnswer == .approve
+    }
+
     /// review shows the popup and waits for the answer. Cancellation closes
     /// the window and answers .cancelled (ruling B2); a task already
-    /// cancelled never builds the window (review 1, M-9).
+    /// cancelled never builds the window (review 1, M-9), and a reviewer
+    /// already closed by ⌘Q before the popup answers .deny at once without
+    /// showing a window (agy review I-3).
     public func review(_ sheet: ReviewSheet) async -> ReviewAnswer {
         guard !Task.isCancelled else {
             return .cancelled
+        }
+        if let answer = completedAnswer {
+            return answer
         }
         setUpWindow(sheet)
         return await withTaskCancellationHandler {
@@ -160,6 +170,19 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
             Task { @MainActor [weak self] in
                 self?.cancel()
             }
+        }
+    }
+
+    /// quit handles ⌘Q before or while the popup is open (agy review I-3):
+    /// before the window is built it marks the reviewer pre-closed so review
+    /// answers .deny at once without showing a window; while the window is
+    /// open it closes the window, which answers .deny through windowWillClose.
+    public func quit() {
+        guard completedAnswer == nil else { return }
+        if let window {
+            window.performClose(nil)
+        } else {
+            finish(.deny)
         }
     }
 

@@ -123,19 +123,13 @@ public struct HostLoop: Sendable {
                     return await finishSetup(outcome, body: body, undo: undo)
                 }
                 if Self.monotonic() >= deadline {
-                    session.cancel()
-                    _ = try? await session.value
-                    let outcome = await box.take() ?? .refusal(.cancelled)
-                    return await finishSetup(outcome, body: body, undo: undo)
+                    return await cancelSetup(session: session, box: box, body: body, undo: undo)
                 }
                 switch watchForCancel() {
                 case .idle:
                     continue
                 case .cancelled:
-                    session.cancel()
-                    _ = try? await session.value
-                    let outcome = await box.take() ?? .refusal(.cancelled)
-                    return await finishSetup(outcome, body: body, undo: undo)
+                    return await cancelSetup(session: session, box: box, body: body, undo: undo)
                 case .wire:
                     session.cancel()
                     _ = try? await session.value
@@ -151,6 +145,30 @@ public struct HostLoop: Sendable {
             channel.close()
             return Self.wireErrorExitCode
         }
+    }
+
+    /// cancelSetup ends a setup when Go's cancel or the setup bound wins the
+    /// race: if the session finished with keys anyway (e.g. markConfigured
+    /// completed during cancellation), it undoes the secret, keys and
+    /// configured state before reporting the cancelled refusal (agy review I-1).
+    private func cancelSetup(
+        session: Task<SetupOutcome, any Error>,
+        box: SetupBox,
+        body: SetupBody,
+        undo: (@Sendable (String) async -> Void)?
+    ) async -> Int32 {
+        session.cancel()
+        _ = try? await session.value
+        let outcome = await box.take() ?? .refusal(.cancelled)
+        let reported: SetupOutcome
+        switch outcome {
+        case .keys:
+            await undo?(body.tailnetID)
+            reported = .refusal(.cancelled)
+        case .refusal:
+            reported = outcome
+        }
+        return await finishSetup(reported, body: body, undo: undo)
     }
 
     /// finishSetup ends one setup: public_keys on success, or the one refused

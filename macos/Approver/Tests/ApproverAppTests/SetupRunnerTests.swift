@@ -52,6 +52,27 @@ private final class UndoingSetupModel: SetupWindowModeling {
     }
 }
 
+/// FinishingOnCancelModel stands in for a setup whose markConfigured finished
+/// just as the host's cancel arrived: cancelRunning waits for the run, which
+/// sets finished = true, refusal = nil, and publicKeys.
+@MainActor
+private final class FinishingOnCancelModel: SetupWindowModeling {
+    var finished = false
+    var refusal: SetupRefusal?
+    var publicKeys: [(KeyClass, [UInt8])] = []
+    private let point: [UInt8]
+
+    init(point: [UInt8]) {
+        self.point = point
+    }
+
+    func cancelRunning() async {
+        publicKeys = [(.passcode, point)]
+        refusal = nil
+        finished = true
+    }
+}
+
 @MainActor
 private final class CompletionBox {
     var done = false
@@ -128,5 +149,20 @@ final class SetupRunnerTests: XCTestCase {
             XCTAssertEqual(error as? SetupRefusal, .cancelled, "the host's cancel did not answer the cancelled refusal")
         }
         XCTAssertTrue(model.undoDone, "the runner answered before the model's undo finished")
+    }
+
+    /// Agy review I-1: if the session finished markConfigured with keys and no
+    /// refusal while cancelRunning waited for it, awaitModel returns the keys
+    /// instead of throwing cancelled and stranding configured = true.
+    @MainActor
+    func testAwaitModelReturnsKeysWhenSessionFinishesDuringCancel() async throws {
+        let model = FinishingOnCancelModel(point: Self.passcodePoint)
+        let waited = Task { try await WindowSetupRunner.awaitModel(model) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        waited.cancel()
+
+        let keys = try await waited.value
+        XCTAssertEqual(keys.map { $0.0 }, [.passcode], "awaitModel dropped the finished run's key class")
+        XCTAssertEqual(keys.map { $0.1 }, [Self.passcodePoint], "awaitModel dropped the finished run's keys")
     }
 }

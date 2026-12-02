@@ -121,9 +121,6 @@ enum Wiring {
         let state = KeychainStateStore(teamID: teamID, lockFile: paths.state)
         let reviewer = ReviewWindowController(touchIDAvailable: auth.touchIDAvailable)
         let router = TerminationRouter()
-        // The Quit route lives in ApproverApp (final re-check G, item 3), so
-        // a test installs and drives exactly this seam.
-        ApproveQuitRoute.install(router: router, reviewer: reviewer)
         let session = ApprovalSession(
             auth: auth,
             reviewer: reviewer,
@@ -133,8 +130,13 @@ enum Wiring {
             tailscale: TailscaleClient(transport: URLSessionTransport()),
             clock: SystemClock()
         )
+        // The Quit route lives in ApproverApp (final re-check G, item 3;
+        // agy review I-3), so a test installs and drives exactly this seam.
+        let quitRunner = ApproveQuitRoute.install(router: router, reviewer: reviewer, wrapping: session)
         let loop = HostLoop(channel: channel, epoch: securityEpoch)
-        return await loop.approve(with: session)
+        let code = await loop.approve(with: quitRunner)
+        withExtendedLifetime(router) {}
+        return code
     }
 
     /// setupSession is one setup launch, and its undo closure removes the

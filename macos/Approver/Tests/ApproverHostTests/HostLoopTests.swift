@@ -135,6 +135,32 @@ private actor BlockingSetupRunner: SetupRunner {
     }
 }
 
+/// FinishingOnCancelSetupRunner stands in for a setup whose markConfigured
+/// finished while the host's cancel or bound arrived: it waits until
+/// cancelled, then returns keys instead of throwing cancelled.
+private actor FinishingOnCancelSetupRunner: SetupRunner {
+    private let keys: [(KeyClass, [UInt8])]
+    private var started = false
+
+    init(keys: [(KeyClass, [UInt8])]) {
+        self.keys = keys
+    }
+
+    func run(body: SetupBody) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
+        _ = body
+        started = true
+        let deadline = Date().addingTimeInterval(5)
+        while !Task.isCancelled, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return keys
+    }
+
+    func hasStarted() -> Bool {
+        started
+    }
+}
+
 private actor SetupUndoRecorder {
     private(set) var undone: [String] = []
 
@@ -530,5 +556,65 @@ final class HostLoopTests: XCTestCase {
         XCTAssertEqual(exitCode, 0)
         let cancelled = await waitUntilCancelled(runner)
         XCTAssertTrue(cancelled, "the approve bound did not cancel the session task")
+    }
+
+    /// Agy review I-1: when Go sends cancel while markConfigured is finishing
+    /// and the runner returns keys, HostLoop.setup must undo and report
+    /// refused (not_configured) rather than writing public_keys or leaving
+    /// configured = true behind a refusal.
+    func testSetupCancelDuringMarkConfiguredUndoesAndReportsRefused() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let undo = SetupUndoRecorder()
+        let point = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        let runner = FinishingOnCancelSetupRunner(keys: [(.passcode, point)])
+        async let code = loop.setup(
+            with: runner,
+            undo: { tailnetID in await undo.record(tailnetID) }
+        )
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        let deadline = Date().addingTimeInterval(2)
+        while !(await runner.hasStarted()), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try peer.write(Messages.cancel(), timeout: 1)
+
+        let reply = try peer.read(timeout: 5)
+        let decoded = try Messages.decodeResult(reply)
+        XCTAssertEqual(decoded.outcome, "refused", "cancel during markConfigured did not report refused")
+        XCTAssertEqual(decoded.refusal, "not_configured", "cancel during markConfigured did not report not_configured")
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        let undone = await undo.undone
+        XCTAssertEqual(undone, ["T1234CNTRL"], "cancel during markConfigured did not undo the configured helper")
+    }
+
+    /// Agy review I-1: when the setup bound expires while markConfigured is
+    /// finishing and the runner returns keys, HostLoop.setup must undo and
+    /// report refused (not_configured).
+    func testSetupBoundDuringMarkConfiguredUndoesAndReportsRefused() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1, setupBound: 0.1)
+        let undo = SetupUndoRecorder()
+        let point = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        let runner = FinishingOnCancelSetupRunner(keys: [(.passcode, point)])
+        async let code = loop.setup(
+            with: runner,
+            undo: { tailnetID in await undo.record(tailnetID) }
+        )
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+
+        let reply = try peer.read(timeout: 5)
+        let decoded = try Messages.decodeResult(reply)
+        XCTAssertEqual(decoded.outcome, "refused", "bound during markConfigured did not report refused")
+        XCTAssertEqual(decoded.refusal, "not_configured", "bound during markConfigured did not report not_configured")
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        let undone = await undo.undone
+        XCTAssertEqual(undone, ["T1234CNTRL"], "bound during markConfigured did not undo the configured helper")
     }
 }

@@ -9,6 +9,7 @@
 
 import AppKit
 import ApproverCore
+import ApproverHost
 import ApproverUI
 import XCTest
 
@@ -167,6 +168,72 @@ private struct QuitRouteTransport: Transport {
 }
 
 @MainActor
+private final class QuitRouteImmediateScheduler: ApproveScheduler {
+    private var fires: [@MainActor @Sendable () -> Void] = []
+
+    func schedule(seconds: Double, fire: @escaping @MainActor @Sendable () -> Void) {
+        fires.append(fire)
+    }
+
+    func cancelAll() {
+        fires.removeAll()
+    }
+
+    func fireAll() {
+        let pending = fires
+        fires.removeAll()
+        for fire in pending {
+            fire()
+        }
+    }
+}
+
+private actor SheetSuspendingRunner: ApprovalRunner {
+    private let reviewer: ReviewWindowController
+    private var sheetEntered = false
+    private(set) var contextInvalidated = false
+
+    init(reviewer: ReviewWindowController) {
+        self.reviewer = reviewer
+    }
+
+    func hasEnteredSheet() -> Bool {
+        sheetEntered
+    }
+
+    private func markSheetEntered() {
+        sheetEntered = true
+    }
+
+    private func markInvalidated() {
+        contextInvalidated = true
+    }
+
+    func run(
+        sealed: [UInt8],
+        explainerModelled: Bool,
+        minAssurance: Assurance,
+        peerEpoch: Int
+    ) async -> ApprovalResult {
+        _ = (sealed, explainerModelled, minAssurance, peerEpoch)
+        let answer = await reviewer.review(quitRouteSheet())
+        guard answer == .approve else {
+            return ApprovalResult(outcome: .denied, keyClass: nil, signature: nil)
+        }
+        markSheetEntered()
+        return await withTaskCancellationHandler {
+            let deadline = Date().addingTimeInterval(5)
+            while !Task.isCancelled, Date() < deadline {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            return ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
+        } onCancel: {
+            Task { await self.markInvalidated() }
+        }
+    }
+}
+
+@MainActor
 final class QuitRouteTests: XCTestCase {
     /// Final F2, I-3: without a display the window tests cannot say anything,
     /// so CI must not read a skip as a pass. When the environment asks for a
@@ -285,5 +352,124 @@ final class QuitRouteTests: XCTestCase {
         let refusal = try XCTUnwrap(observed, "the routed close produced no refusal")
         XCTAssertEqual(refusal, .cancelled, "the routed close did not cancel the owned run")
         _ = await run.value
+    }
+
+    /// Agy review I-3: ⌘Q before the popup opens marks the reviewer pre-closed,
+    /// so review answers .deny at once without showing a window.
+    @MainActor
+    func testApproveQuitBeforePopupDeniesWithoutShowingWindow() async throws {
+        try Self.requireWindowSession()
+        let app = NSApplication.shared
+        let previousDelegate = app.delegate
+        defer { app.delegate = previousDelegate }
+
+        let controller = ReviewWindowController(activator: QuitRouteActivator())
+        let router = TerminationRouter()
+        ApproveQuitRoute.install(router: router, reviewer: controller)
+
+        XCTAssertEqual(
+            router.applicationShouldTerminate(app), .terminateCancel,
+            "the approve Quit route did not cancel the termination before the popup"
+        )
+
+        let answered = XCTestExpectation(description: "pre-closed reviewer answered immediately")
+        let answers = QuitRouteAnswers()
+        let review = Task {
+            let answer = await controller.review(quitRouteSheet())
+            await answers.put(answer)
+            answered.fulfill()
+        }
+        let result = await XCTWaiter().fulfillment(of: [answered], timeout: 10)
+        XCTAssertEqual(result, .completed, "pre-closed reviewer did not answer within ten seconds")
+        let observed = await answers.take()
+        XCTAssertEqual(observed, .deny, "⌘Q before the popup did not answer deny")
+        XCTAssertNil(controller.window, "⌘Q before the popup still created a window")
+        _ = await review.value
+    }
+
+    /// Agy review I-3: ⌘Q after Approve while the system sheet is up cancels
+    /// the approval session task and returns unrecorded notRun.
+    @MainActor
+    func testApproveQuitDuringSystemSheetCancelsSessionAndReturnsNotRun() async throws {
+        try Self.requireWindowSession()
+        let app = NSApplication.shared
+        let previousDelegate = app.delegate
+        defer { app.delegate = previousDelegate }
+
+        let scheduler = QuitRouteImmediateScheduler()
+        let controller = ReviewWindowController(scheduler: scheduler, activator: QuitRouteActivator())
+        let inner = SheetSuspendingRunner(reviewer: controller)
+        let router = TerminationRouter()
+        let wrapped = ApproveQuitRoute.install(router: router, reviewer: controller, wrapping: inner)
+
+        let finished = XCTestExpectation(description: "the approve session ended on Quit during the sheet")
+        let run = Task {
+            let result = await wrapped.run(
+                sealed: [],
+                explainerModelled: true,
+                minAssurance: .session,
+                peerEpoch: securityEpoch
+            )
+            finished.fulfill()
+            return result
+        }
+
+        let window = try await waitUntilWindow(controller)
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+        scheduler.fireAll()
+        let approveButton = try XCTUnwrap(controller.approveButton)
+        approveButton.performClick(nil)
+
+        let sheetDeadline = Date().addingTimeInterval(2)
+        while !(await inner.hasEnteredSheet()), Date() < sheetDeadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let entered = await inner.hasEnteredSheet()
+        XCTAssertTrue(entered, "the runner never reached the system sheet")
+
+        XCTAssertEqual(
+            router.applicationShouldTerminate(app), .terminateCancel,
+            "the approve Quit route did not cancel the termination during the sheet"
+        )
+        let waitResult = await XCTWaiter().fulfillment(of: [finished], timeout: 10)
+        XCTAssertEqual(waitResult, .completed, "⌘Q during the sheet did not end the session within ten seconds")
+        let approvalResult = await run.value
+        if case .notRun = approvalResult.outcome {
+        } else {
+            XCTFail("⌘Q during the sheet did not return notRun")
+        }
+        let invalidated = await inner.contextInvalidated
+        XCTAssertTrue(invalidated, "⌘Q during the sheet did not cancel the session task")
+    }
+
+    /// Agy review I-3: the acceptance popup probe installs the same router and
+    /// route, so ⌘Q while the popup is up answers .deny (printing popup: denied).
+    @MainActor
+    func testAcceptancePopupRouteSeamDeniesOnQuit() async throws {
+        try Self.requireWindowSession()
+        let app = NSApplication.shared
+        let previousDelegate = app.delegate
+        defer { app.delegate = previousDelegate }
+
+        let controller = ReviewWindowController(activator: QuitRouteActivator())
+        let answered = XCTestExpectation(description: "the acceptance popup probe answered Quit")
+        let answers = QuitRouteAnswers()
+        let probe = Task {
+            let answer = await ApproveQuitRoute.runPopup(reviewer: controller, sheet: quitRouteSheet())
+            await answers.put(answer)
+            answered.fulfill()
+        }
+
+        _ = try await waitUntilWindow(controller)
+        let router = try XCTUnwrap(app.delegate as? TerminationRouter, "the popup probe did not install a TerminationRouter")
+        XCTAssertEqual(
+            router.applicationShouldTerminate(app), .terminateCancel,
+            "the popup probe Quit route did not cancel the termination"
+        )
+        let result = await XCTWaiter().fulfillment(of: [answered], timeout: 10)
+        XCTAssertEqual(result, .completed, "the popup probe never answered Quit within ten seconds")
+        let observed = await answers.take()
+        XCTAssertEqual(observed, .deny, "the popup probe did not answer deny on ⌘Q")
+        _ = await probe.value
     }
 }

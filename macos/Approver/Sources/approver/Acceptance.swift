@@ -269,8 +269,10 @@ enum Acceptance {
     /// under is main's loop, so the hop costs nothing.
     @MainActor
     static func popup() async throws {
-        let reviewer = ReviewWindowController()
-        let answer = await reviewer.review(Self.sheet())
+        let answer = await ApproveQuitRoute.runPopup(
+            reviewer: ReviewWindowController(),
+            sheet: Self.sheet()
+        )
         switch answer {
         case .approve:
             print("popup: approved")

@@ -68,6 +68,9 @@ public final class WindowSetupRunner: SetupRunner {
         while !model.finished {
             if Task.isCancelled {
                 await model.cancelRunning()
+                if model.finished, model.refusal == nil {
+                    return model.publicKeys
+                }
                 throw SetupRefusal.cancelled
             }
             try? await Task.sleep(nanoseconds: pollNanoseconds)

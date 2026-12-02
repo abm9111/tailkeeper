@@ -526,4 +526,19 @@ final class WindowTests: XCTestCase {
         XCTAssertTrue(window.windowNumber >= 0, "the cancelled termination ended the launch")
         watcher.cancel()
     }
+
+    /// Agy review I-3: ⌘Q before the popup opens marks the reviewer pre-closed,
+    /// so review answers .deny at once without creating or showing a window.
+    @MainActor
+    func testQuitBeforeReviewAnswersDenyWithoutShowingWindow() async throws {
+        try Self.requireWindowSession()
+        let activator = RecordingActivator()
+        let controller = ReviewWindowController(scheduler: WindowFakeScheduler(), activator: activator)
+        controller.quit()
+
+        let answer = await controller.review(windowSheet())
+        XCTAssertEqual(answer, .deny, "pre-closed reviewer did not answer deny")
+        XCTAssertNil(controller.window, "pre-closed reviewer still created a window")
+        XCTAssertEqual(activator.activateCount, 0, "pre-closed reviewer still activated the app")
+    }
 }
