@@ -172,4 +172,25 @@ final class HelperMainTests: XCTestCase {
             "the launch order began before the application ran (the review 4, D-C1 shape)"
         )
     }
+
+    /// Final F2, M-4 survivor A4: a launch that cannot start at all — no
+    /// Application Support folder — ends with 1 through the same finish the
+    /// body's code takes, never 0, and never runs the application.
+    @MainActor
+    func testALaunchWithoutApplicationSupportEndsWithOne() {
+        let log = StepLog()
+        let wiring = HelperMain.Wiring(
+            body: { _ -> (@MainActor () async -> Int32)? in nil },
+            accessory: { _ in false },
+            finish: { code in
+                log.code = code
+                log.done = true
+            }
+        )
+        let fake = FakeApplication(log: log, watchdog: 5)
+        HelperMain.run(arguments: ["approve"], wiring: wiring, application: fake)
+        XCTAssertEqual(log.code, 1, "a launch that cannot start did not end with 1")
+        XCTAssertEqual(fake.runEntries, 0, "the application ran for a launch that cannot start")
+        XCTAssertFalse(log.steps.contains("order"), "the launch order began without Application Support")
+    }
 }

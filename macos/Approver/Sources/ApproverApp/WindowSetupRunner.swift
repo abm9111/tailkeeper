@@ -32,16 +32,25 @@ public final class WindowSetupRunner: SetupRunner {
     static let pollNanoseconds: UInt64 = 50_000_000
 
     private let session: SetupSession
+    /// The app delegate of a setup launch (final F2, I-1): a termination
+    /// request routes to the model's own close path instead of ending the
+    /// launch.
+    private let termination: (any TerminationRouting)?
     private var controller: SetupWindowController?
 
-    public init(session: SetupSession) {
+    public init(session: SetupSession, termination: (any TerminationRouting)? = nil) {
         self.session = session
+        self.termination = termination
     }
 
     public func run(body: SetupBody) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
         let model = SetupModel(session: session, body: body)
         let controller = SetupWindowController(model: model)
         self.controller = controller
+        // ⌘Q routes to the model's own close path (final F2, I-1): the owned
+        // run is cancelled, its undo is awaited, and the launch is not
+        // terminated.
+        termination?.route { Task { await model.windowClosed() } }
         // The window controller activates the app when the window is shown
         // (review 4, D-I5): the helper is exec'd without window-server focus.
         controller.showWindow(nil)

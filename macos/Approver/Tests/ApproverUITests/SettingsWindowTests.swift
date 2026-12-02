@@ -150,8 +150,14 @@ private func settle(_ condition: () async -> Bool) async {
 }
 
 final class SettingsWindowTests: XCTestCase {
+    /// Final F2, I-3: without a display the window tests cannot say anything,
+    /// so CI must not read a skip as a pass. When the environment asks for a
+    /// window session, a missing one is a failure, not a skip.
     private static func requireWindowSession() throws {
         guard !NSScreen.screens.isEmpty else {
+            if ProcessInfo.processInfo.environment["APPROVER_REQUIRE_WINDOW"] == "1" {
+                XCTFail("APPROVER_REQUIRE_WINDOW=1, but no window server session is available")
+            }
             throw XCTSkip("no window server session is available, so no window can be created")
         }
     }

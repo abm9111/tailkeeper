@@ -10,6 +10,7 @@
 // means this Mac could not provide one.
 
 import ApproverCore
+import ApproverHost
 import Foundation
 
 /// Why the session lock could not be taken for a reason no peer caused. The
@@ -100,6 +101,36 @@ public enum LockFiles {
     }
 }
 
+/// One of the helper's two lock files.
+public enum LockFile: String, Equatable, Sendable {
+    case state
+    case session
+}
+
+extension LockFiles {
+    /// requiredLocks names the lock files a launch must find openable before
+    /// it starts (final F2, M-2): approve and setup serialise on both locks;
+    /// a settings launch takes no session lock and needs only the state
+    /// lock; a launch whose argv names no mode is refused by the launch
+    /// order before any session, so it needs no lock it would never take.
+    public static func requiredLocks(for mode: Mode?) -> [LockFile] {
+        switch mode {
+        case .approve, .setup:
+            return [.state, .session]
+        case .settings, nil:
+            return [.state]
+        }
+    }
+
+    /// canOpen reports whether every required lock file opens, creating the
+    /// missing ones the way every lock opens them.
+    public static func canOpen(_ locks: [LockFile], in paths: LockPaths) -> Bool {
+        locks.allSatisfy { lock in
+            canOpen(lock == .state ? paths.state : paths.session)
+        }
+    }
+}
+
 /// What the session gate decided (task 25): the lock, a held lock (busy), or
 /// a lock this Mac could not provide at all — an open failure is never busy.
 public enum SessionGateOutcome: Sendable {
@@ -134,7 +165,17 @@ public enum SessionGate {
         do {
             guard try lock.acquire() else {
                 let busy = ApprovalResult(outcome: .refused(.busy), keyClass: nil, signature: nil)
-                try? channel.write(Messages.result(busy, now: Date()), timeout: 2)
+                do {
+                    // The busy result write is checked (final F2, M-3): a
+                    // gate that cannot write it is not busy — the peer
+                    // cannot tell a refusal from a finished session, so the
+                    // launch ends 70 with the one line, never 0.
+                    try channel.write(Messages.result(busy, now: Date()), timeout: 2)
+                } catch {
+                    note(openFailedLine)
+                    channel.close()
+                    return .lockFailed
+                }
                 channel.close()
                 return .busy
             }

@@ -4,6 +4,7 @@
 // users over one temporary directory; no test touches the real container.
 
 import ApproverCore
+import ApproverHost
 import Foundation
 import XCTest
 
@@ -199,5 +200,47 @@ final class SessionLockTests: XCTestCase {
         XCTAssertNotEqual(flags, -1, "the lock descriptor could not be read")
         XCTAssertNotEqual(flags & FD_CLOEXEC, 0, "the session lock descriptor is not close-on-exec")
         lock.release()
+    }
+
+    /// Final F2, M-2: settings takes no session lock — only approve and
+    /// setup must find both lock files openable, and a launch whose argv
+    /// names no mode is refused by the launch order and needs no lock it
+    /// would never take.
+    func testSettingsNeedsOnlyTheStateLock() {
+        XCTAssertEqual(LockFiles.requiredLocks(for: .settings), [.state], "settings must not need the session lock")
+        XCTAssertEqual(LockFiles.requiredLocks(for: .approve), [.state, .session])
+        XCTAssertEqual(LockFiles.requiredLocks(for: .setup), [.state, .session])
+        XCTAssertEqual(LockFiles.requiredLocks(for: nil), [.state], "an unknown argv needs no session lock")
+    }
+
+    /// Final F2 (task 29): the busy result write is checked. A gate that
+    /// cannot write its busy result is not busy — it is a launch this Mac
+    /// cannot provide, and it answers lockFailed (exit 70) after the one
+    /// line, never a silent exit 0.
+    func testAFailedBusyResultWriteReportsLockFailed() async throws {
+        let path = try lockDirectory().appendingPathComponent("session.lock").path
+        let holder = SessionLock(path: path)
+        XCTAssertTrue(try holder.acquire())
+        defer { holder.release() }
+
+        var descriptors: [Int32] = [0, 0]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
+            throw LockTestError.peer
+        }
+        let channel = FrameChannel(fd: descriptors[0])
+        let peer = FrameChannel(fd: descriptors[1])
+        peer.close()
+        channel.close()
+
+        var notes: [String] = []
+        let outcome = await SessionGate.admit(channel: channel, lockPath: path, note: { notes.append($0) })
+        if case .busy = outcome {
+            XCTFail("a gate whose busy result could not be written answered busy")
+        }
+        guard case .lockFailed = outcome else {
+            XCTFail("the failed busy write reported \(outcome), not lockFailed")
+            return
+        }
+        XCTAssertEqual(notes, [LockFiles.openFailedLine], "the failed busy write printed no line")
     }
 }

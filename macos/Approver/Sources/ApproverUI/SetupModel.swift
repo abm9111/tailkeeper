@@ -184,7 +184,10 @@ public final class SetupModel {
     /// runSession is one session run with its reporting. A refusal or result
     /// that arrives after the close reported is ignored (review 4, D-I1):
     /// the close's cancelled refusal stands, so a run that starts after it —
-    /// or reports after it — changes nothing.
+    /// or reports after it — changes nothing. A run that is over for good —
+    /// success or a non-recoverable refusal — clears the pasted client ID
+    /// and secret (VIGIL SEC-001); a recoverable refusal keeps them, because
+    /// the retry needs them.
     private func runSession() async {
         guard !closeReported else { return }
         refusal = nil
@@ -194,11 +197,23 @@ public final class SetupModel {
             publicKeys = keys
             message = Self.successMessage
             finished = true
+            clearCredentials()
         } catch {
             guard !closeReported else { return }
             refusal = error
             finished = !Self.isRecoverable(error)
             message = SetupMessage.text(for: error)
+            if finished {
+                clearCredentials()
+            }
         }
+    }
+
+    /// clearCredentials wipes the pasted client ID and secret once the run
+    /// is over for good: the values live nowhere once setup ended (VIGIL
+    /// SEC-001).
+    private func clearCredentials() {
+        clientID = ""
+        secret = ""
     }
 }

@@ -20,8 +20,10 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
 
     let clientField = NSTextField(frame: .zero)
     let secretField = NSSecureTextField(frame: .zero)
-    private let statusLabel = NSTextField(wrappingLabelWithString: "")
-    private let setUpButton = NSButton(title: "Set up", target: nil, action: nil)
+    /// Internal so the tests can read what the person was shown.
+    let statusLabel = NSTextField(wrappingLabelWithString: "")
+    /// Internal so the tests can click the button the person clicks.
+    let setUpButton = NSButton(title: "Set up", target: nil, action: nil)
     /// The text each field held after its last change, so controlTextDidChange
     /// can tell the text an edit inserted from the text the field already had
     /// (review 5, E-C1). Keyed by the field's identity; the shared field
@@ -163,8 +165,15 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
         setUpButton.isEnabled = false
         Task {
             await model.setUp()
+            // The status label carries the model's message (final F2, M-4's
+            // U5). Once the run is finished for good, Set up stays disabled
+            // (final F2, M-5) and both fields are cleared with the model's
+            // credentials (VIGIL SEC-001); a recoverable refusal keeps the
+            // fields for the retry and re-enables the button.
             statusLabel.stringValue = model.message
-            setUpButton.isEnabled = true
+            setUpButton.isEnabled = !model.finished
+            clientField.stringValue = model.clientID
+            secretField.stringValue = model.secret
         }
     }
 

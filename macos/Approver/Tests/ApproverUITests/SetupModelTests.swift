@@ -318,6 +318,41 @@ private func makeDefaultModel(pasteboard: RecordingPasteboard) -> SetupModel {
     )
 }
 
+/// The transport that refuses exactly one run's grant: the first call (run
+/// one's probe) succeeds, the second (run one's grant) fails, and every call
+/// after that succeeds — so the first run refuses tokenFailed and the retry
+/// succeeds.
+private actor SetupUIRetryHTTP: Transport {
+    private var calls = 0
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        calls += 1
+        if calls == 2 {
+            throw TailscaleError.badBody
+        }
+        let text = "{\"access_token\":\"fake-retry-token\",\"scope\":\"" + TailscaleClient.writeScope + "\"}"
+        return HTTPResponse(status: 200, headers: [:], body: Array(text.utf8))
+    }
+}
+
+@MainActor
+private func makeRetryModel(pasteboard: RecordingPasteboard) -> SetupModel {
+    let session = SetupSession(
+        owner: SetupUIOwner(fault: .none),
+        auth: SetupUIAuthenticator(setupFault: .none),
+        signer: SetupUISigner(fault: .none),
+        keys: SetupUIKeyMaker(fault: .none),
+        secrets: SetupUIWriter(fault: .none),
+        state: SetupUIState(fault: .none, configured: false),
+        tailscale: TailscaleClient(transport: SetupUIRetryHTTP())
+    )
+    return SetupModel(
+        session: session,
+        body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
+        pasteboard: pasteboard
+    )
+}
+
 final class SetupModelTests: XCTestCase {
     func testEveryRefusalHasAMessage() {
         var seen: Set<String> = []
@@ -609,5 +644,49 @@ final class SetupModelTests: XCTestCase {
         model.didPaste(.secret, inserted: "not-a-real-client-secret")
 
         XCTAssertEqual(pasteboard.clears, 3, "a replace-paste of the same length did not clear the pasteboard")
+    }
+
+    /// Final F2, M-4 survivor M6: a successful retry clears the earlier
+    /// refusal — a window that retried after a recoverable refusal must not
+    /// keep answering refused. And VIGIL SEC-001: the pasted credentials
+    /// survive a recoverable refusal (the retry needs them) and are gone
+    /// once the run is over.
+    @MainActor
+    func testASuccessfulRetryClearsTheEarlierRefusal() async {
+        let pasteboard = RecordingPasteboard()
+        let model = makeRetryModel(pasteboard: pasteboard)
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+
+        await model.setUp()
+        XCTAssertEqual(model.refusal, .tokenFailed, "the first run did not refuse tokenFailed")
+        XCTAssertTrue(model.clientID == setupUIClientID, "a recoverable refusal cleared the client ID the retry needs")
+        XCTAssertTrue(model.secret == setupUIPasteSecret, "a recoverable refusal cleared the secret the retry needs")
+
+        await model.setUp()
+        XCTAssertNil(model.refusal, "a successful retry kept the earlier refusal")
+        XCTAssertEqual(model.message, SetupModel.successMessage, "the retry did not report success")
+        XCTAssertEqual(model.clientID, "", "the pasted client ID outlived the finished setup")
+        XCTAssertEqual(model.secret, "", "the pasted secret outlived the finished setup")
+    }
+
+    /// VIGIL SEC-001: a non-recoverable refusal ends the run, so the pasted
+    /// credentials are cleared with it.
+    @MainActor
+    func testANonRecoverableRefusalClearsTheCredentials() async {
+        let pasteboard = RecordingPasteboard()
+        let model = makeSetupModel(
+            fault: .storeFails,
+            body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
+            pasteboard: pasteboard
+        )
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+
+        await model.setUp()
+        XCTAssertEqual(model.refusal, .storeFailed, "the run did not refuse storeFailed")
+        XCTAssertTrue(model.finished, "storeFailed is not recoverable; the run must finish")
+        XCTAssertEqual(model.clientID, "", "the pasted client ID outlived the failed run")
+        XCTAssertEqual(model.secret, "", "the pasted secret outlived the failed run")
     }
 }

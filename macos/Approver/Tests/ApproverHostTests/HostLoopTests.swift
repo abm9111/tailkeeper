@@ -448,4 +448,52 @@ final class HostLoopTests: XCTestCase {
         let undone = await undo.undone
         XCTAssertEqual(undone, ["T1234CNTRL"], "the finished setup was not undone for its tailnet")
     }
+
+    /// Final F2, M-4 survivor H7: a failed public_keys write runs the undo,
+    /// and the launch ends only after the undo finished — a slow undo is
+    /// awaited before the exit code comes back, so Go can never see a
+    /// finished launch whose undo is still running.
+    func testAFailedPublicKeysWriteUndoesBeforeTheLaunchEnds() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let undo = SetupUndoRecorder()
+        let passcodePoint = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        async let code = loop.setup(
+            with: DelayedSetupRunner(keys: [(.passcode, passcodePoint)]),
+            undo: { tailnetID in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                await undo.record(tailnetID)
+            }
+        )
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        peer.close()
+
+        let exitCode = await code
+        let undone = await undo.undone
+        XCTAssertEqual(undone, ["T1234CNTRL"], "the failed public_keys write did not run the undo")
+        XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
+    }
+
+    /// Task 29: approve has a helper-side bound like setup's. The bound
+    /// cancels the session task, whose reviewer answers notRun, and the one
+    /// result travels.
+    func testTheApproveBoundCancelsAnOpenPopup() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1, approveBound: 0.1)
+        let runner = BlockingRunner()
+        async let code = loop.approve(with: runner)
+
+        try handshake(peer)
+        try peer.write(Messages.approve(approveBody()), timeout: 1)
+
+        let reply = try peer.read(timeout: 5)
+        let decoded = try Messages.decodeResult(reply)
+        XCTAssertEqual(decoded.outcome, "not_run", "the approve bound did not answer notRun")
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        let cancelled = await waitUntilCancelled(runner)
+        XCTAssertTrue(cancelled, "the approve bound did not cancel the session task")
+    }
 }

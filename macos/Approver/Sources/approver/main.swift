@@ -32,11 +32,15 @@ HelperMain.run(
             } catch {
                 return nil
             }
-            // The launch-time check that this Mac can actually provide both
-            // lock files (task 25): a lock that cannot be opened ends the
-            // launch with 70 and one line on standard error, never 0, or the
-            // peer cannot tell the failure from a finished session.
-            guard LockFiles.canOpen(paths.state), LockFiles.canOpen(paths.session) else {
+            // The launch-time check that this Mac can actually provide the
+            // locks the mode needs (task 25, final F2 M-2): approve and setup
+            // must find both lock files openable — a lock that cannot be
+            // opened ends the launch with 70 and one line on standard error,
+            // never 0, or the peer cannot tell the failure from a finished
+            // session. Settings takes no session lock, so only the state
+            // lock is probed for it, and an unknown argv (refused by the
+            // launch order with 64) needs no lock it would never take.
+            guard LockFiles.canOpen(LockFiles.requiredLocks(for: try? Launch.mode(argv)), in: paths) else {
                 FileHandle.standardError.write(Data(LockFiles.openFailedLine.utf8))
                 return { LockFiles.openFailedExitCode }
             }

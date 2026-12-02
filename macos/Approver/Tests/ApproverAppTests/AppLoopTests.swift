@@ -135,13 +135,23 @@ private final class LoopWatchdog: @unchecked Sendable {
 
 @MainActor
 final class AppLoopTests: XCTestCase {
+    /// Final F2, I-3: without a display no event can be delivered, so CI
+    /// must not read a skip as a pass. When the environment asks for a window
+    /// session, a missing one is a failure, not a skip.
+    private static func requireWindowSession() throws {
+        guard !NSScreen.screens.isEmpty else {
+            if ProcessInfo.processInfo.environment["APPROVER_REQUIRE_WINDOW"] == "1" {
+                XCTFail("APPROVER_REQUIRE_WINDOW=1, but no window server session is available")
+            }
+            throw XCTSkip("no window server session is available, so no event can be delivered")
+        }
+    }
+
     /// The launch the way main runs it: the body starts in a main-actor
     /// task, the application runs above it, and a body that suspends like
     /// the epoch move does still runs and posts an event the loop delivers.
     func testLoopRunsBodyAfterARealSuspension() throws {
-        guard !NSScreen.screens.isEmpty else {
-            throw XCTSkip("no window server session is available, so no event can be delivered")
-        }
+        try Self.requireWindowSession()
         SendEventProbe.shared.watch()
         let app = NSApplication.shared
         let box = CodeBox()
@@ -179,9 +189,7 @@ final class AppLoopTests: XCTestCase {
 
     /// A body returning 42 ends the launch with 42, never 0 (review 4, D-I5).
     func testLoopExitsWithTheBodysCode() throws {
-        guard !NSScreen.screens.isEmpty else {
-            throw XCTSkip("no window server session is available, so the loop cannot end")
-        }
+        try Self.requireWindowSession()
         let app = NSApplication.shared
         let box = CodeBox()
         let watchdog = LoopWatchdog(

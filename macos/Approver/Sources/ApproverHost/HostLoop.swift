@@ -38,21 +38,29 @@ public struct HostLoop: Sendable {
     /// person has fifteen minutes to finish before the helper cancels the run
     /// and answers the one refused result.
     public static let setupBound: TimeInterval = 15 * 60
+    /// The longest an approval may stay open (final F2, task 29): the same
+    /// fifteen minutes as setup. A popup that outlives the bound is cancelled,
+    /// whose reviewer answers .cancelled, and the notRun result travels — so
+    /// the session lock is never held by a popup the person walked away from.
+    public static let approveBound: TimeInterval = 15 * 60
 
     private let channel: FrameChannel
     private let epoch: Int
     private let timeout: TimeInterval
     private let bound: TimeInterval
+    private let approveBound: TimeInterval
 
     public init(
         channel: FrameChannel,
         epoch: Int,
         timeout: TimeInterval = 10,
+        approveBound: TimeInterval = HostLoop.approveBound,
         setupBound: TimeInterval = HostLoop.setupBound
     ) {
         self.channel = channel
         self.epoch = epoch
         self.timeout = timeout
+        self.approveBound = approveBound
         self.bound = setupBound
     }
 
@@ -64,7 +72,7 @@ public struct HostLoop: Sendable {
             try handshake()
             let frame = try channel.read(timeout: timeout)
             let body = try Messages.decodeApprove(frame)
-            switch await runApproval(body, with: runner) {
+            switch await runApproval(body, with: runner, bound: approveBound) {
             case let .result(result):
                 try writeResult(result)
                 return 0
@@ -161,7 +169,6 @@ public struct HostLoop: Sendable {
                 return 0
             } catch {
                 channel.close()
-                await undo?(body.tailnetID)
                 return Self.wireErrorExitCode
             }
         case let .refusal(refusal):
@@ -184,11 +191,12 @@ public struct HostLoop: Sendable {
         try channel.write(Messages.hello(epoch: epoch), timeout: timeout)
     }
 
-    /// runApproval races the session against a cancel watcher. Whichever ends
-    /// first decides: a finished session's result is written, and a cancel, an
-    /// EOF or a stray frame cancels the session and returns its .cancelled
-    /// notRun (or a wire error when the channel is gone).
-    private func runApproval(_ body: ApproveBody, with runner: ApprovalRunner) async -> RunOutcome {
+    /// runApproval races the session against a cancel watcher and the
+    /// approve bound (task 29). Whichever ends first decides: a finished
+    /// session's result is written, and a cancel, an EOF, a stray frame or
+    /// the bound cancels the session and returns its .cancelled notRun (or a
+    /// wire error when the channel is gone).
+    private func runApproval(_ body: ApproveBody, with runner: ApprovalRunner, bound: TimeInterval) async -> RunOutcome {
         let box = ResultBox()
         let session = Task {
             let result = await runner.run(
@@ -200,11 +208,16 @@ public struct HostLoop: Sendable {
             await box.put(result)
             return result
         }
+        let deadline = Self.monotonic() + bound
         while true {
             if let result = await box.take() {
                 session.cancel()
                 _ = await session.value
                 return .result(result)
+            }
+            if Self.monotonic() >= deadline {
+                session.cancel()
+                return .result(await session.value)
             }
             switch watchForCancel() {
             case .idle:

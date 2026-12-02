@@ -99,7 +99,10 @@ enum Wiring {
     }
 
     /// approveSession is one approve launch: the session lock, the live
-    /// adapters, the host loop, exit 0 or 65.
+    /// adapters, the host loop, exit 0 or 65. ⌘Q routes to the popup's own
+    /// close path (final F2, I-1): the routed performClose answers deny the
+    /// same way a click on the window's close button does, and the
+    /// termination itself is cancelled.
     private static func approveSession(channel: FrameChannel, teamID: String, paths: LockPaths) async -> Int32 {
         let outcome = await SessionGate.admit(channel: channel, lockPath: paths.session)
         guard case .admitted(let lock) = outcome else {
@@ -116,9 +119,13 @@ enum Wiring {
         let auth = LocalAuthenticator(teamID: teamID, box: box, evaluator: SystemPolicyEvaluator())
         let signer = SecureEnclaveSigner(teamID: teamID, box: box)
         let state = KeychainStateStore(teamID: teamID, lockFile: paths.state)
+        let reviewer = ReviewWindowController(touchIDAvailable: auth.touchIDAvailable)
+        let router = TerminationRouter()
+        NSApplication.shared.delegate = router
+        router.route { reviewer.window?.performClose(nil) }
         let session = ApprovalSession(
             auth: auth,
-            reviewer: ReviewWindowController(touchIDAvailable: auth.touchIDAvailable),
+            reviewer: reviewer,
             signer: signer,
             secrets: KeychainSecretStore(teamID: teamID),
             state: state,
@@ -162,13 +169,18 @@ enum Wiring {
         let undo: @Sendable (String) async -> Void = { tailnetID in
             try? await secrets.remove(tailnetID: tailnetID)
             _ = signer.deleteKeys() as [KeyClass: OSStatus]
-            if var helper = try? await state.load() {
-                helper.configured = false
-                try? await state.save(helper)
-            }
+            // The clear goes through the state store's update, never a load
+            // then a save (VIGIL DATA-001): a settings kill switch toggled
+            // while the undo runs is kept, not reverted.
+            try? await state.update { $0.configured = false }
         }
+        // ⌘Q routes to the model's own close path (final F2, I-1): the
+        // router is the launch's application delegate and the runner gives
+        // it the model once the window exists.
+        let router = TerminationRouter()
+        NSApplication.shared.delegate = router
         let loop = HostLoop(channel: channel, epoch: securityEpoch)
-        return await loop.setup(with: WindowSetupRunner(session: session), undo: undo)
+        return await loop.setup(with: WindowSetupRunner(session: session, termination: router), undo: undo)
     }
 
     /// runSettings shows the settings window and awaits the app's

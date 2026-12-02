@@ -26,12 +26,41 @@ public protocol AppActivating: Sendable {
     func activate()
 }
 
-/// The live activator: NSApplication's own activate.
+/// The live activator: NSApplication's own activate, with the deprecated
+/// ignoring-other-apps form and an unconditional front order. A directly
+/// exec'd helper comes up while another app is frontmost; plain activate()
+/// measured non-key popups in the final review (final F2, I-2) — only the
+/// ignoring-other-apps form took focus, and the window must come to the
+/// front regardless of focus.
 public struct SystemActivator: AppActivating {
     public init() {}
 
     public func activate() {
-        NSApplication.shared.activate()
+        Self.activateIgnoringOtherApps(NSApplication.shared)
+        // The window order happens regardless: a helper exec'd from a session
+        // whose window was closed (a review answer never came) must still
+        // come up visible, active or not.
+        for window in NSApplication.shared.windows {
+            window.orderFrontRegardless()
+        }
+    }
+
+    /// activateIgnoringOtherApps calls the one form that takes focus from
+    /// the frontmost app. The call is made through the method's Objective-C
+    /// implementation, which carries no availability annotation: this one
+    /// shim is the only place the macOS 14 deprecation of
+    /// activate(ignoringOtherApps:) is silenced, because no other call
+    /// brings a directly exec'd helper's popup to the front (final F2, I-2).
+    @MainActor
+    static func activateIgnoringOtherApps(_ app: NSApplication) {
+        let selector = NSSelectorFromString("activateIgnoringOtherApps:")
+        guard let method = class_getInstanceMethod(NSApplication.self, selector) else {
+            app.activate()
+            return
+        }
+        typealias Call = @convention(c) (AnyObject, Selector, Bool) -> Void
+        let call = unsafeBitCast(method_getImplementation(method), to: Call.self)
+        call(app, selector, true)
     }
 }
 
@@ -219,25 +248,54 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         denyButton = deny
 
         let model = ReviewModel(sheet: sheet, touchIDAvailable: touchIDAvailable)
-        let actions = NSStackView(views: [Self.spacer(), approve, deny])
-        let column = NSStackView(views: model.rows.map(Self.rowLabel) + [actions])
+        // The rows scroll (final F2, M-1): a hostile plan can carry sixteen
+        // tags of sixty-eight characters, and an unbounded popup would put
+        // its buttons off screen. The content scrolls to at most two thirds
+        // of the screen's visible frame; Approve and Deny sit outside the
+        // scroll view, so they are always reachable.
+        let column = NSStackView(views: model.rows.map(Self.rowLabel))
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 6
-        column.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         column.translatesAutoresizingMaskIntoConstraints = false
 
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.documentView = column
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let actions = NSStackView(views: [Self.spacer(), approve, deny])
+        actions.translatesAutoresizingMaskIntoConstraints = false
+
+        let bound = Self.maximumContentHeight()
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 360))
-        container.addSubview(column)
+        container.addSubview(scroll)
+        container.addSubview(actions)
         NSLayoutConstraint.activate([
-            column.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
-            column.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            column.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-            column.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -16),
+            scroll.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            actions.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            actions.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            actions.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+            actions.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 12),
+            column.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor, constant: 16),
+            column.topAnchor.constraint(equalTo: scroll.contentView.topAnchor, constant: 16),
+            column.bottomAnchor.constraint(equalTo: scroll.contentView.bottomAnchor, constant: -16),
+            column.widthAnchor.constraint(equalToConstant: 396),
+        ])
+
+        // The scroll view's height is the content's fitting height, capped at
+        // the bound: a short sheet gets a window that fits it, a long sheet
+        // scrolls inside the bound.
+        container.layoutSubtreeIfNeeded()
+        let contentHeight = min(column.fittingSize.height + 32, bound)
+        NSLayoutConstraint.activate([
+            scroll.heightAnchor.constraint(equalToConstant: contentHeight),
         ])
 
         let popup = NSWindow(
-            contentRect: container.frame,
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -246,6 +304,8 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         popup.contentView = container
         popup.delegate = self
         window = popup
+        container.layoutSubtreeIfNeeded()
+        popup.setContentSize(NSSize(width: 460, height: container.fittingSize.height))
         popup.center()
         popup.makeKeyAndOrderFront(nil)
         // The popup is shown by a helper exec'd without a parent window
@@ -258,6 +318,14 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         // windowDidBecomeKey covers the case where the key arrives later, and
         // the restart on every loss and regain of key is the same path.
         scheduleApproveDelay()
+    }
+
+    /// maximumContentHeight is the scroll view's bound: two thirds of the
+    /// main screen's visible frame, so the button row below it stays on
+    /// screen (final F2, M-1). Without a screen the bound is 600 points.
+    static func maximumContentHeight() -> CGFloat {
+        guard let visibleHeight = NSScreen.main?.visibleFrame.height else { return 600 }
+        return visibleHeight * 2.0 / 3.0
     }
 
     private static func spacer() -> NSView {

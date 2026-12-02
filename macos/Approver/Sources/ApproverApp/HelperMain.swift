@@ -76,8 +76,13 @@ public enum HelperMain {
         }
         HelperMenu.install(in: app)
         guard let background = wiring.body(arguments) else {
+            // The launch cannot start at all: one line, then the same finish
+            // the body's code takes, with 1 — never 0 (final F2, M-4's A4).
+            // The live finish ends the process; a test's finish records the
+            // code, so the composition returns and no application runs.
             FileHandle.standardError.write(Data(noSupportLine.utf8))
-            exit(1)
+            wiring.finish(1)
+            return
         }
         AppLoop.start(background: background, finish: wiring.finish)
         application.run()

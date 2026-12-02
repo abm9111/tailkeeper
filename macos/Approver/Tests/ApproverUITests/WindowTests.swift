@@ -50,11 +50,15 @@ private func windowPlan(tags: [String], preImage: [String] = []) -> SealedPlan {
     )
 }
 
-private func windowSheet() -> ReviewSheet {
+private func windowSheet(
+    tags: [String] = ["tag:ci"],
+    preImage: [String] = ["tag:ci", "tag:web"],
+    currentTags: [String]? = nil
+) -> ReviewSheet {
     ReviewSheet.build(
-        plan: windowPlan(tags: ["tag:ci"], preImage: ["tag:ci", "tag:web"]),
+        plan: windowPlan(tags: tags, preImage: preImage),
         facts: Facts(
-            currentTags: ["tag:ci", "tag:web"],
+            currentTags: currentTags ?? ["tag:ci", "tag:web"],
             userOwned: false,
             deviceName: "build-box",
             deviceID: windowDeviceID
@@ -120,9 +124,66 @@ private final class RecordingActivator: AppActivating {
 }
 
 final class WindowTests: XCTestCase {
+    /// Final F2, I-3: without a display the window tests cannot say anything,
+    /// so CI must not read a skip as a pass. When the environment asks for a
+    /// window session, a missing one is a failure, not a skip.
     private static func requireWindowSession() throws {
         guard !NSScreen.screens.isEmpty else {
+            if ProcessInfo.processInfo.environment["APPROVER_REQUIRE_WINDOW"] == "1" {
+                XCTFail("APPROVER_REQUIRE_WINDOW=1, but no window server session is available")
+            }
             throw XCTSkip("no window server session is available, so no window can be created")
+        }
+    }
+
+    /// The Quit menu item ⌘Q performs (final F2, I-1): the same item
+    /// HelperMenu installs for every mode, built here because HelperMenu
+    /// lives in ApproverApp, which this bundle does not import. The previous
+    /// menu and delegate are restored by the callers.
+    @MainActor
+    static func installQuitMenu() {
+        let item = NSMenuItem()
+        let menu = NSMenu(title: "tailkeeper Approver")
+        let quit = NSMenuItem(
+            title: "Quit tailkeeper Approver",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quit.keyEquivalentModifierMask = .command
+        menu.addItem(quit)
+        item.submenu = menu
+        NSApp.mainMenu = menu
+    }
+
+    /// Posts one ⌘Q keyDown through NSApp and lets the application dispatch
+    /// it, so the Quit menu item's key equivalent runs the way a person's
+    /// keystroke does.
+    @MainActor
+    static func postCommandQ(to app: NSApplication, window: NSWindow) {
+        let event = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "q",
+            charactersIgnoringModifiers: "q",
+            isARepeat: false,
+            keyCode: 12
+        )
+        guard let event else {
+            XCTFail("the ⌘Q key event could not be built")
+            return
+        }
+        app.postEvent(event, atStart: true)
+        while let next: NSEvent = app.nextEvent(
+            matching: .any, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true
+        ) {
+            app.sendEvent(next)
+            if next.type == .keyDown {
+                break
+            }
         }
     }
 
@@ -338,5 +399,169 @@ final class WindowTests: XCTestCase {
 
         controller.window?.performClose(nil)
         _ = await review.value
+    }
+
+    /// Final F2, I-2: the live activator takes focus even when another app is
+    /// frontmost and orders the helper's windows front regardless — a hidden
+    /// window becomes visible through activate. Plain activate() measured
+    /// non-key popups in the final review; only the ignoring-other-apps form
+    /// took focus, and the window order regardless of focus.
+    @MainActor
+    func testTheSystemActivatorOrdersHiddenWindowsFront() throws {
+        try Self.requireWindowSession()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 80),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.orderOut(nil) }
+        window.orderOut(nil)
+        XCTAssertFalse(window.isVisible, "the window started hidden")
+
+        SystemActivator().activate()
+
+        XCTAssertTrue(window.isVisible, "activate did not order the hidden window front regardless")
+    }
+
+    /// Final F2, M-4 survivor W6: losing key disables an enabled Approve
+    /// through a real resign — the window's own didResignKey path, driven
+    /// with the real notification from the real notification centre — and a
+    /// timer left over from before the resign cannot bring Approve back,
+    /// because the fire closure re-checks the key state. (The test host's
+    /// app can never become active — measured: activate + makeKey leaves
+    /// isActive=false, isKeyWindow=false — so no window-server resign can be
+    /// driven here; the resign goes through the delegate with the real
+    /// notification, as every window test in this suite does.)
+    @MainActor
+    func testARealResignKeyDisablesAnEnabledApprove() async throws {
+        try Self.requireWindowSession()
+        let scheduler = WindowFakeScheduler()
+        let controller = ReviewWindowController(scheduler: scheduler)
+        let review = Task { await controller.review(windowSheet()) }
+        let window = try await waitUntilWindow(controller)
+        let approve = try XCTUnwrap(controller.approveButton)
+
+        controller.windowDidBecomeKey(
+            Notification(name: NSWindow.didBecomeKeyNotification, object: window)
+        )
+        await scheduler.fireAll()
+        XCTAssertTrue(approve.isEnabled, "Approve was not enabled before the resign")
+
+        let resignNotification = Notification(name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.post(resignNotification)
+        controller.windowDidResignKey(resignNotification)
+        XCTAssertFalse(approve.isEnabled, "a real resign while Approve was enabled left Approve enabled")
+        XCTAssertEqual(
+            scheduler.scheduledCount, 2,
+            "the resign restarted the delay (a third schedule) instead of only cancelling it"
+        )
+
+        // Regaining key restarts the delay — a pending timer of the current
+        // generation — and a resign while it is pending cancels it: only the
+        // key-state re-check in the fire closure can keep Approve disabled
+        // when that timer fires.
+        controller.windowDidBecomeKey(
+            Notification(name: NSWindow.didBecomeKeyNotification, object: window)
+        )
+        XCTAssertFalse(approve.isEnabled, "Approve enabled before the restarted delay ended")
+        controller.windowDidResignKey(resignNotification)
+        XCTAssertFalse(approve.isEnabled, "the second resign did not disable Approve")
+
+        await scheduler.fireStale()
+        XCTAssertFalse(
+            approve.isEnabled,
+            "a current-generation timer fired after a resign re-enabled Approve while the popup is not key"
+        )
+
+        window.performClose(nil)
+        _ = await review.value
+    }
+
+    /// Final F2, M-1: a hostile sheet with sixteen tags of sixty-eight
+    /// characters scrolls inside a bounded scroll view, and Approve and Deny
+    /// sit outside it, so they are reachable on any screen.
+    @MainActor
+    func testSixteenLongTagsScrollInsideABoundedPopup() async throws {
+        try Self.requireWindowSession()
+        let longTag = "tag:" + String(repeating: "a", count: 64)
+        let otherTag = "tag:" + String(repeating: "b", count: 64)
+        let scheduler = WindowFakeScheduler()
+        let controller = ReviewWindowController(scheduler: scheduler)
+        // The device's fetched tags are sixteen different long tags, so the
+        // now, after, added and removed rows are all sixteen-tag lines and
+        // the sheet is far taller than any bound — it really scrolls.
+        let review = Task {
+            await controller.review(
+                windowSheet(
+                    tags: Array(repeating: longTag, count: 16),
+                    preImage: Array(repeating: otherTag, count: 16),
+                    currentTags: Array(repeating: otherTag, count: 16)
+                )
+            )
+        }
+        let window = try await waitUntilWindow(controller)
+
+        let bound = ReviewWindowController.maximumContentHeight()
+        let scroll = try XCTUnwrap(
+            window.contentView?.subviews.compactMap { $0 as? NSScrollView }.first,
+            "the popup has no scroll view"
+        )
+        window.contentView?.layoutSubtreeIfNeeded()
+        scroll.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(
+            scroll.frame.height, bound + 1,
+            "the content scroll view exceeded two thirds of the screen's visible frame"
+        )
+        // The document view's frame lags until the clip view reflects a
+        // scroll, so the content's fitting height is what says whether the
+        // sixteen long tags really overflow.
+        let contentHeight = (scroll.documentView as? NSStackView)?.fittingSize.height ?? 0
+        XCTAssertGreaterThan(
+            contentHeight, scroll.contentSize.height,
+            "the sixteen long tags did not overflow, so nothing actually scrolls"
+        )
+        let approve = try XCTUnwrap(controller.approveButton)
+        let deny = try XCTUnwrap(controller.denyButton)
+        XCTAssertNil(approve.enclosingScrollView, "Approve must sit outside the scroll view")
+        XCTAssertNil(deny.enclosingScrollView, "Deny must sit outside the scroll view")
+        XCTAssertLessThanOrEqual(
+            window.frame.height, bound + 200,
+            "the popup itself grew past the scroll bound plus the button row"
+        )
+
+        window.performClose(nil)
+        _ = await review.value
+    }
+
+    /// Final F2, I-1: ⌘Q with the popup open is not a termination. The
+    /// routed close answers deny through the popup's normal close path, and
+    /// a real terminate request returns instead of ending the launch.
+    @MainActor
+    func testCommandQAnswersDenyAndTheLaunchWouldNotTerminate() async throws {
+        try Self.requireWindowSession()
+        let app = NSApplication.shared
+        let previousMenu = app.mainMenu
+        let previousDelegate = app.delegate
+        defer {
+            app.mainMenu = previousMenu
+            app.delegate = previousDelegate
+        }
+        Self.installQuitMenu()
+        let router = TerminationRouter()
+        app.delegate = router
+
+        let controller = ReviewWindowController(scheduler: WindowFakeScheduler())
+        router.route { [weak controller] in controller?.window?.performClose(nil) }
+        let review = Task { await controller.review(windowSheet()) }
+        let window = try await waitUntilWindow(controller)
+
+        Self.postCommandQ(to: app, window: window)
+        let answer = await review.value
+        XCTAssertEqual(answer, .deny, "⌘Q with the popup open did not answer deny")
+        XCTAssertFalse(window.isVisible, "the routed close did not close the popup")
+
+        app.terminate(nil)
+        XCTAssertTrue(window.windowNumber >= 0, "terminate ended the launch instead of being cancelled")
     }
 }
