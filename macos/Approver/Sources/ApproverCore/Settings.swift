@@ -40,13 +40,29 @@ public enum Settings {
     public static let enablePasswordAsPresenceReason = "turn on: the Mac password counts as presence on this Mac. " + Settings.passwordAsPresenceWarning
     public static let enableChangesReason = "turn changes back on"
     public static let removeReason = "remove tailkeeper changes from this Mac"
-    public static let tierFloorReason = "change the tier floor on this Mac"
+
+    /// tierFloorReason names the floor the owner is moving to and what it does,
+    /// so the system sheet for a raise and for a removal read differently.
+    public static func tierFloorReason(for floor: TierFloor?) -> String {
+        switch floor {
+        case nil:
+            return "remove the tier floor: changes no longer always need presence on this Mac"
+        case .escalation:
+            return "set the tier floor: escalation and irreversible changes always need presence on this Mac"
+        case .reversible:
+            return "set the tier floor: every change always needs presence on this Mac"
+        case .irreversible:
+            return "set the tier floor: irreversible changes always need presence on this Mac"
+        }
+    }
 }
 
 /// One settings change over the helper's saved state. It is an actor so two
 /// changes cannot interleave. A weakening change asks the owner first and only
 /// then applies one update; it never loads before the sheet, so a read cannot
-/// decide to skip it. A strengthening change applies one update without asking.
+/// decide to skip it. The tier floor is the exception that asks in both
+/// directions; every other strengthening change applies one update without
+/// asking.
 /// The update mutates only the field this change owns, so a concurrent approval
 /// session's ledger entry or epoch is never overwritten with a stale copy
 /// (review 1, I-1).
@@ -99,7 +115,7 @@ public actor SettingsSession {
     /// cannot tell a strengthening from a weakening, and a read must not be
     /// able to decide to skip the sheet. Then one update writes the one field.
     public func setTierFloor(_ floor: TierFloor?) async throws(SettingsError) {
-        try await authenticate(Settings.tierFloorReason)
+        try await authenticate(Settings.tierFloorReason(for: floor))
         try await change { helper in
             helper.tierFloor = floor
         }

@@ -263,7 +263,7 @@ final class SettingsModelTests: XCTestCase {
             await model.setTierFloor(choice)
 
             XCTAssertEqual(trail.trail(), ["owner", "save"], "\(choice.label): the owner is asked, then one save")
-            XCTAssertEqual(trail.reasons(), [Settings.tierFloorReason])
+            XCTAssertEqual(trail.reasons(), [Settings.tierFloorReason(for: choice.floor)])
             XCTAssertEqual(trail.lastSaved()?.tierFloor, choice.floor, "\(choice.label) stored the wrong floor")
             XCTAssertEqual(model.tierFloor, choice.floor, "the model re-read the state after the change")
             XCTAssertEqual(model.floorChoice, choice)

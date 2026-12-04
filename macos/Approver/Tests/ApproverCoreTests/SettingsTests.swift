@@ -516,11 +516,32 @@ final class SettingsTests: XCTestCase {
             let reasons = await owner.recordedReasons()
             XCTAssertEqual(
                 reasons,
-                [Settings.tierFloorReason],
+                [Settings.tierFloorReason(for: move.to)],
                 "\(String(describing: move.from)) to \(String(describing: move.to)) did not ask"
             )
             let saved = await state.snapshot()
             XCTAssertEqual(saved.tierFloor, move.to)
+        }
+    }
+
+    // The sheet names the floor the owner is moving to and what it does, so a
+    // removal never reads like a raise. The texts are typed here, not computed.
+    func testSetTierFloorNamesTheTargetFloorInTheSheetReason() async throws {
+        let expected: [(floor: TierFloor?, reason: String)] = [
+            (nil, "remove the tier floor: changes no longer always need presence on this Mac"),
+            (.escalation, "set the tier floor: escalation and irreversible changes always need presence on this Mac"),
+            (.reversible, "set the tier floor: every change always needs presence on this Mac"),
+            (.irreversible, "set the tier floor: irreversible changes always need presence on this Mac"),
+        ]
+        for row in expected {
+            XCTAssertEqual(Settings.tierFloorReason(for: row.floor), row.reason)
+            let owner = FakeOwner()
+            let settings = SettingsSession(owner: owner, state: FakeSettingsState(HelperState()), remover: FakeRemover())
+
+            try await settings.setTierFloor(row.floor)
+
+            let reasons = await owner.recordedReasons()
+            XCTAssertEqual(reasons, [row.reason], "the sheet for \(String(describing: row.floor)) did not name it")
         }
     }
 

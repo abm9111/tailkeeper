@@ -305,7 +305,11 @@ final class SettingsWindowTests: XCTestCase {
         controller.floorPopUp.sendAction(controller.floorPopUp.action, to: controller.floorPopUp.target)
         await settle { trail.lastSaved()?.tierFloor == .reversible }
 
-        XCTAssertEqual(trail.reasons(), [Settings.tierFloorReason], "a floor change always asks the owner")
+        XCTAssertEqual(
+            trail.reasons(),
+            [Settings.tierFloorReason(for: .reversible)],
+            "a floor change always asks the owner, naming the target"
+        )
         XCTAssertEqual(trail.lastSaved()?.tierFloor, .reversible)
         XCTAssertEqual(controller.floorPopUp.titleOfSelectedItem, "Every change")
     }
