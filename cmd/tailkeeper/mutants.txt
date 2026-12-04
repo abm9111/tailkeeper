@@ -105,8 +105,8 @@ kill: TestTheDoctorProbeCountsItsAuditLinesAndFailsWhenItWroteNone
 
 mutant: the audit lower bound leaves out the doctor probe's lines
 file: live_test.go
-old: return l.calls + l.probeLines
-new: return l.calls
+old: return l.calls - l.offlineCalls + l.probeLines
+new: return l.calls - l.offlineCalls
 kill: TestTheDoctorProbeCountsItsAuditLinesAndFailsWhenItWroteNone
 
 mutant: the doctor probe is not counted among the processes
