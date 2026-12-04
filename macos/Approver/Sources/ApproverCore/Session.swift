@@ -312,7 +312,7 @@ public actor ApprovalSession {
 
         let readToken: String
         do {
-            readToken = try await tailscale.token(
+            readToken = try await tailscale.scopedToken(
                 clientID: credentials.clientID,
                 secret: credentials.secret,
                 scope: TailscaleClient.readScope,
@@ -572,7 +572,7 @@ public actor ApprovalSession {
         if case let .result(result) = await recheckSettings(approved.prepared) { return result }
         let writeToken: String
         do {
-            writeToken = try await tailscale.token(
+            writeToken = try await tailscale.scopedToken(
                 clientID: approved.prepared.fetched.credentials.clientID,
                 secret: approved.prepared.fetched.credentials.secret,
                 scope: TailscaleClient.writeScope,

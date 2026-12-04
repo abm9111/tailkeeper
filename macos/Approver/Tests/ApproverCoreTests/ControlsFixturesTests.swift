@@ -108,13 +108,23 @@ enum CtlError: Error {
 
 // MARK: HTTP responses
 
-func ctlTokenResponse(_ access: String, scope: String? = nil) -> HTTPResponse {
+/// ctlTokenResponse answers one token request with exactly the scope the
+/// caller names; a nil scope leaves the scope member out of the answer.
+func ctlTokenResponse(_ access: String, scope: String?) -> HTTPResponse {
     var text = "{\"access_token\":\"" + access + "\",\"token_type\":\"bearer\""
     if let scope {
         text += ",\"scope\":\"" + scope + "\""
     }
     text += "}"
     return HTTPResponse(status: 200, headers: [:], body: Array(text.utf8))
+}
+
+/// ctlTokenResponse without a scope answers as the endpoint is assumed to:
+/// the scope member names the scope that was asked for, the read scope for the
+/// read token and the write scope for the write token (round 9: the session
+/// refuses any other scope).
+func ctlTokenResponse(_ access: String) -> HTTPResponse {
+    ctlTokenResponse(access, scope: access == ctlReadAccess ? TailscaleClient.readScope : TailscaleClient.writeScope)
 }
 
 func ctlDeviceResponse(tags: [String]) -> HTTPResponse {

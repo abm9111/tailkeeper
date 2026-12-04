@@ -470,9 +470,21 @@ private final class SteppingClock: ApproverCore.Clock, @unchecked Sendable {
     }
 }
 
-private func tokenResponse(_ access: String) -> HTTPResponse {
-    let body = "{\"access_token\":\"" + access + "\",\"expires_in\":3600,\"token_type\":\"bearer\"}"
+/// tokenResponse answers one token request exactly as the endpoint is
+/// assumed to: the scope member names the scope that was asked for, the read
+/// scope for the read token and the write scope for the write token (round 9:
+/// the session refuses any other scope). A nil scope leaves the member out.
+private func tokenResponse(_ access: String, scope: String?) -> HTTPResponse {
+    var body = "{\"access_token\":\"" + access + "\",\"expires_in\":3600,\"token_type\":\"bearer\""
+    if let scope {
+        body += ",\"scope\":\"" + scope + "\""
+    }
+    body += "}"
     return HTTPResponse(status: 200, headers: [:], body: Array(body.utf8))
+}
+
+private func tokenResponse(_ access: String) -> HTTPResponse {
+    tokenResponse(access, scope: access == fakeReadAccess ? TailscaleClient.readScope : TailscaleClient.writeScope)
 }
 
 private func deviceResponse(
@@ -1446,6 +1458,101 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(promptCount, 2, "the retry opens a fresh popup")
         let requests = await transport.recorded()
         XCTAssertEqual(tagWriteRequests(requests).count, 1)
+    }
+
+    // Round 9: the read token must come back with exactly devices:core:read.
+    // A grant that reports a wider scope, another one, or none is refused at
+    // the token, before any device read is made with it, so nothing reaches the
+    // popup, the signer or the ledger, and the plan stays usable. The answers
+    // behind the token are the ones a normal run would get: a run that used
+    // the grant anyway would read the device and finish.
+    func testReadTokenWithAnotherScopeIsRefusedBeforeAnyDeviceRead() async throws {
+        let scopes: [String?] = ["devices:core", "devices:core:read devices:routes", "all", "", nil]
+        for scope in scopes {
+            let label = scope.map { "scope \"\($0)\"" } ?? "no scope member"
+            let transport = SessionTransport(
+                [tokenResponse(fakeReadAccess, scope: scope)] + Array(happyResponses().dropFirst())
+            )
+            let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+            let signer = SessionSigner(signature: [0x30])
+            let stateStore = SessionStateStore()
+            let session = makeSession(
+                transport: transport,
+                authenticator: authenticator,
+                signer: signer,
+                stateStore: stateStore
+            )
+
+            let result = await session.run(
+                sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+                explainerModelled: true,
+                minAssurance: .session,
+                peerEpoch: 1
+            )
+
+            XCTAssertEqual(result.outcome, .failed(0), "\(label): the read token was used")
+            XCTAssertNil(result.keyClass, "\(label): a key class came back")
+            XCTAssertNil(result.signature, "\(label): a signature came back")
+            assertResultRoundTrips(result)
+            let requests = await transport.recorded()
+            XCTAssertEqual(requests.count, 1, "\(label): a request followed the refused read token")
+            XCTAssertTrue(requests.allSatisfy { $0.method == "POST" }, "\(label): a device was read with the refused token")
+            let prompts = await authenticator.promptCount()
+            XCTAssertEqual(prompts, 0, "\(label): the popup opened")
+            let messages = await signer.recordedMessages()
+            XCTAssertTrue(messages.isEmpty, "\(label): something was signed")
+            let state = await stateStore.snapshot()
+            XCTAssertTrue(state.ledger.isEmpty, "\(label): the ledger was written")
+            XCTAssertEqual(state.highestEpoch, 1, "\(label): the admission was not persisted")
+        }
+    }
+
+    // Round 9: the same check at the write token. The approval was given, so
+    // the run ends not_run and the ledger says so, but the write request is
+    // never built: no tag POST, no read-back, and no request of any kind after
+    // the refused token.
+    func testWriteTokenWithAnotherScopeIsNotRunAndSendsNoWrite() async throws {
+        let scopes: [String?] = ["devices:core devices:routes", "devices:core:read", "all", "", nil]
+        for scope in scopes {
+            let label = scope.map { "scope \"\($0)\"" } ?? "no scope member"
+            let transport = SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+                deviceResponse(tags: ["tag:ci"]),
+                tokenResponse(fakeWriteAccess, scope: scope),
+                writeResponse(200),
+                deviceResponse(tags: []),
+            ])
+            let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+            let signer = SessionSigner(signature: [0x30])
+            let stateStore = SessionStateStore()
+            let session = makeSession(
+                transport: transport,
+                authenticator: authenticator,
+                signer: signer,
+                stateStore: stateStore
+            )
+
+            let result = await session.run(
+                sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+                explainerModelled: true,
+                minAssurance: .session,
+                peerEpoch: 1
+            )
+
+            XCTAssertEqual(result.outcome, .notRun, "\(label): the write token was used")
+            assertResultRoundTrips(result)
+            let requests = await transport.recorded()
+            XCTAssertEqual(writeTokenRequests(requests).count, 1, "\(label): the write token was not requested exactly once")
+            XCTAssertTrue(tagWriteRequests(requests).isEmpty, "\(label): a tag write was sent")
+            XCTAssertEqual(requests.count, 4, "\(label): a request followed the refused write token")
+            let prompts = await authenticator.promptCount()
+            XCTAssertEqual(prompts, 1, "\(label): the popup did not open exactly once before the write token")
+            let messages = await signer.recordedMessages()
+            XCTAssertEqual(messages.count, 1, "\(label): something was signed after the refused token")
+            let ledger = await stateStore.snapshot().ledger
+            XCTAssertEqual(ledger.map(\.outcome), ["not_run"], "\(label): the ledger does not say not_run")
+        }
     }
 
     func testServerErrorOnPostIsOutcomeUnknown() async throws {

@@ -102,12 +102,16 @@ public protocol Transport: Sendable {
 }
 
 /// Why the write client refused an answer. A request it will not build is
-/// refusedRequest, and nothing reaches the transport.
+/// refusedRequest, and nothing reaches the transport. scopeMismatch is an
+/// answer that arrived whole but whose scope is missing or is not exactly the
+/// scope asked for (scopedToken): it is not a transport failure, and a token
+/// that came with it is never returned.
 public enum TailscaleError: Error, Equatable {
     case refusedRequest(String)
     case redirect
     case status(Int)
     case badBody
+    case scopeMismatch
 }
 
 /// One token the endpoint granted (B7): the bearer value and the scope the
@@ -142,9 +146,26 @@ public struct TailscaleClient: Sendable {
         self.transport = transport
     }
 
-    /// token asks for one OAuth token and returns its bearer value.
+    /// token asks for one OAuth token and returns its bearer value without
+    /// looking at the scope the answer reports. The approval session never
+    /// calls it (round 9): it uses scopedToken. Only the request-shape tests
+    /// still read the bare value.
     public func token(clientID: String, secret: String, scope: String, tags: [String]) async throws -> String {
         try await tokenGrant(clientID: clientID, secret: secret, scope: scope, tags: tags).token
+    }
+
+    /// scopedToken asks for one OAuth token and returns its bearer value only
+    /// when the answer reports exactly the scope that was asked for (round 9):
+    /// the read token and the write token an approval uses. Anything else, a
+    /// wider scope, a narrower one, an empty one or no scope member at all
+    /// (nil), throws scopeMismatch and the token is dropped, so a grant that
+    /// is not the one requested is never used. The shape of a live token
+    /// answer is unverified until slice 3's live item 6; until then a grant
+    /// that does not name its scope fails closed here.
+    public func scopedToken(clientID: String, secret: String, scope: String, tags: [String]) async throws -> String {
+        let grant = try await tokenGrant(clientID: clientID, secret: secret, scope: scope, tags: tags)
+        guard grant.scope == scope else { throw TailscaleError.scopeMismatch }
+        return grant.token
     }
 
     /// scopeProbe asks the endpoint what the client itself may do: an OAuth
