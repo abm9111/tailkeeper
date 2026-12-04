@@ -120,7 +120,7 @@ private struct PreparedApproval: Sendable {
 
     var plan: SealedPlan { admitted.plan }
     var basis: DecisionBasis {
-        DecisionBasis(plan: plan, passwordAsPresence: passwordAsPresence, callerMinimum: callerMinimum, minimum: minimum)
+        DecisionBasis(plan: plan, facts: fetched.facts, passwordAsPresence: passwordAsPresence, callerMinimum: callerMinimum, minimum: minimum)
     }
 }
 
@@ -343,7 +343,7 @@ public actor ApprovalSession {
         peerEpoch: Int
     ) async -> Stage<PreparedApproval> {
         let plan = admitted.plan
-        let minimum = Policy.effectiveMinimum(plan: plan, floor: admitted.helper.tierFloor, callerMinimum: minAssurance)
+        let minimum = Policy.effectiveMinimum(plan: plan, facts: fetched.facts, floor: admitted.helper.tierFloor, callerMinimum: minAssurance)
         let decision: Decision
         do {
             decision = try Policy.decide(

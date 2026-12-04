@@ -137,19 +137,37 @@ public enum Policy {
     }
 
     /// effectiveMinimum is the minimum assurance the decision runs under: the
-    /// helper-side floor wins over the caller's. When a floor is set and the
-    /// plan's stricter tier ranks at or above it, the minimum is presence, the
-    /// stricter assurance, whatever the caller sent; otherwise the caller's
-    /// minimum stands. A caller can only ever keep the minimum or have it
-    /// raised, never lowered below the floor. An unknown tier ranks 2, so it
-    /// fails closed and meets every floor.
+    /// helper-side floor wins over the caller's. A plan is ranked by its label
+    /// or by what the helper itself fetched, whichever is stricter: the labels
+    /// are the caller's words (the plan digest is an unkeyed hash), so they can
+    /// raise the rank but never lower it below what the facts show. A plan that
+    /// adds a tag the device does not carry now ranks at least escalation, so a
+    /// forged "reversible" label cannot hide it. When a floor is set and that
+    /// rank is at or above it, the minimum is presence, the stricter assurance,
+    /// whatever the caller sent; otherwise the caller's minimum stands. A
+    /// caller can only ever keep the minimum or have it raised. An unknown tier
+    /// ranks 2, so it fails closed and meets every floor.
+    ///
+    /// Irreversible cannot be derived from facts: no fetched fact says a change
+    /// is irreversible, so that rank comes from the label alone. On a Mac
+    /// without Touch ID only the reversible floor ("Every change") binds a
+    /// caller that mislabels an irreversible plan.
     public static func effectiveMinimum(
         plan: SealedPlan,
+        facts: Facts,
         floor: TierFloor?,
         callerMinimum: Assurance
     ) -> Assurance {
-        guard let floor, stricterTier(plan) >= tierRank(floor.rawValue) else { return callerMinimum }
+        guard let floor, rank(plan, facts: facts) >= tierRank(floor.rawValue) else { return callerMinimum }
         return .presence
+    }
+
+    /// The rank a plan holds under the floor: its stricter label, or the
+    /// escalation rank when it adds a tag the device does not have now.
+    private static func rank(_ plan: SealedPlan, facts: Facts) -> Int {
+        let adds = !Set(plan.step.tags).subtracting(Set(facts.currentTags)).isEmpty
+        let factRank = tierRank(adds ? "escalation" : "reversible")
+        return max(stricterTier(plan), factRank)
     }
 
     /// The plan's tier and the step's tier, whichever is stricter. The parser
@@ -181,9 +199,12 @@ public enum Policy {
 
 /// What one decision stood on: the plan, whether the opt-in let a Mac password
 /// count, the minimum the caller sent and the minimum the decision used after
-/// the helper-side floor. A fresh state is held against it before any write.
+/// the helper-side floor, and the facts the decision used. A fresh state is
+/// held against it before any write: the recheck applies the fresh floor to
+/// the same plan and the same facts.
 struct DecisionBasis: Sendable {
     let plan: SealedPlan
+    let facts: Facts
     let passwordAsPresence: Bool
     let callerMinimum: Assurance
     let minimum: Assurance
@@ -201,7 +222,7 @@ extension HelperState {
         guard !killSwitch else { throw .killSwitchOn }
         guard configured else { throw .notConfigured }
         if basis.passwordAsPresence, !passwordAsPresence { throw .presenceUnavailable }
-        let now = Policy.effectiveMinimum(plan: basis.plan, floor: tierFloor, callerMinimum: basis.callerMinimum)
+        let now = Policy.effectiveMinimum(plan: basis.plan, facts: basis.facts, floor: tierFloor, callerMinimum: basis.callerMinimum)
         guard now == basis.minimum else { throw .tierFloorRaised }
     }
 }

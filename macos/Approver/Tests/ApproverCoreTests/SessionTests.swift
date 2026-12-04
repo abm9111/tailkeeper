@@ -3133,6 +3133,149 @@ final class SessionFloorTests: XCTestCase {
         XCTAssertEqual(result.outcome, .applied)
     }
 
+    // Round 8: the floor ranks a plan by its label or by the helper's own
+    // fetch, whichever is stricter. The plan digest is an unkeyed hash, so a
+    // same-user caller writes the labels. This plan adds tag:new to a device
+    // that carries tag:ci, and the caller labels it reversible on both the plan
+    // and the step.
+    private func forgedAddPlan() -> [UInt8] {
+        sealedPlanBytes(before: ["tag:ci"], after: ["tag:ci", "tag:new"], tier: "reversible")
+    }
+
+    private func addResponses() -> [HTTPResponse] {
+        [
+            tokenResponse(fakeReadAccess),
+            deviceResponse(tags: ["tag:ci"]),
+            deviceResponse(tags: ["tag:ci"]),
+            tokenResponse(fakeWriteAccess),
+            writeResponse(200),
+            deviceResponse(tags: ["tag:ci", "tag:new"]),
+        ]
+    }
+
+    func testFloorEscalationRefusesAForgedReversibleLabelThatAddsATag() async throws {
+        let transport = SessionTransport(addResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(floorState(.escalation))
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: forgedAddPlan(),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        assertRefusedRoundTrips(result, .presenceUnavailable)
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0, "a refusal comes before the prompt")
+        let requests = await transport.recorded()
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "a write token was requested")
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty, "a forged label wrote a tag past the floor")
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "a refusal before the prompt records nothing")
+    }
+
+    // The same plan on a Mac with usable Touch ID: biometric only.
+    func testFloorEscalationForgedLabelThatAddsATagIsBiometricOnlyWithTouchID() async throws {
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .biometric)
+        let session = makeSession(
+            transport: SessionTransport(addResponses()),
+            authenticator: authenticator,
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: SessionStateStore(floorState(.escalation))
+        )
+
+        let result = await session.run(
+            sealed: forgedAddPlan(),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertEqual(result.keyClass, .biometric)
+        XCTAssertFalse(result.passwordAsPresence)
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.biometricOnly])
+    }
+
+    // A reversible-labelled plan that only removes tags adds nothing, so the
+    // facts raise no rank: under an escalation floor the caller's minimum
+    // stands and a Mac without Touch ID still approves it with the password.
+    func testFloorEscalationLeavesAReversiblePlanThatOnlyRemovesTagsToTheCaller() async throws {
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode)
+        let session = makeSession(
+            transport: SessionTransport(happyResponses()),
+            authenticator: authenticator,
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: SessionStateStore(floorState(.escalation))
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: [], tier: "reversible"),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertFalse(result.passwordAsPresence)
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.passcodeOnly])
+    }
+
+    // The recheck ranks the same plan by the same facts. With no floor the
+    // forged-label plan is decided under the session minimum; the owner raises
+    // the floor to escalation while the sheet is up. By its label alone the
+    // plan would still rank reversible and pass, but the facts show the added
+    // tag, so the fresh minimum is presence and the approval refuses.
+    func testFloorRaisedDuringTheSheetRefusesAForgedLabelPlanThatAddsATag() async throws {
+        let gate = PromptGate()
+        let transport = SessionTransport(addResponses())
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(floorState(nil))
+        let sealed = forgedAddPlan()
+        let session = makeSession(
+            transport: transport,
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .biometric, gate: gate),
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        async let running = session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        await gate.waitUntilPrompted()
+        _ = try await stateStore.update { fresh in
+            fresh.tierFloor = .escalation
+        }
+        await gate.release()
+        let result = await running
+
+        assertRefusedRoundTrips(result, .tierFloorRaised)
+        XCTAssertNil(result.signature, "a raised floor still signed")
+        let requests = await transport.recorded()
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "a raised floor requested a write token")
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty, "a raised floor wrote")
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty, "a raised floor signed a message")
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "the ledger changed")
+        XCTAssertEqual(snapshot.tierFloor, .escalation, "the approval wrote the old floor back")
+    }
+
     // The new refusal reaches Go under an existing wire name.
     func testTierFloorRaisedUsesAnExistingWireName() {
         XCTAssertEqual(Messages.refusalName(.tierFloorRaised), "presence_unavailable")
