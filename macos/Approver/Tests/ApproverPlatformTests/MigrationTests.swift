@@ -1309,4 +1309,90 @@ final class MigrationTests: XCTestCase {
             )
         }
     }
+
+    // Round 7: the floor is a strengthening, so merging two states takes the
+    // stricter of the two, nil being the least strict, whichever state holds
+    // it. The table is typed, never computed by the merge.
+    func testMergeKeepsTheStricterFloor() async throws {
+        let cases: [(current: TierFloor?, previous: TierFloor?, merged: TierFloor?)] = [
+            (nil, nil, nil),
+            (nil, .reversible, .reversible),
+            (.reversible, nil, .reversible),
+            (nil, .irreversible, .irreversible),
+            (.escalation, .reversible, .reversible),
+            (.reversible, .escalation, .reversible),
+            (.irreversible, .escalation, .escalation),
+            (.escalation, .irreversible, .escalation),
+            (.escalation, .escalation, .escalation),
+        ]
+        for row in cases {
+            let recorder = MigrationRecorder()
+            let keychain = FakeMigrationKeychain(recorder: recorder)
+            let keys = FakeMigrationKeys(recorder: recorder)
+            var old = legacyState()
+            old.tierFloor = row.previous
+            var current = HelperState()
+            current.tierFloor = row.current
+            keychain.seed(
+                service: KeychainNames.stateService,
+                account: "state",
+                group: previousGroup,
+                data: try JSONEncoder().encode(old)
+            )
+            keychain.seed(
+                service: KeychainNames.stateService,
+                account: "state",
+                group: currentGroup,
+                data: try JSONEncoder().encode(current)
+            )
+
+            _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+            guard let mergedData = keychain.data(
+                service: KeychainNames.stateService,
+                account: "state",
+                group: currentGroup
+            ) else {
+                XCTFail("the merged state vanished")
+                return
+            }
+            let merged = try JSONDecoder().decode(HelperState.self, from: mergedData)
+            XCTAssertEqual(
+                merged.tierFloor,
+                row.merged,
+                "current \(String(describing: row.current)), previous \(String(describing: row.previous))"
+            )
+        }
+    }
+
+    // The same move into a group that has no state yet carries the previous
+    // floor across: the move never drops a floor the owner set.
+    func testMoveKeepsThePreviousFloorInAnAddedState() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        var old = legacyState()
+        old.tierFloor = .escalation
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(old)
+        )
+
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        guard let movedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the state did not move to the current group")
+            return
+        }
+        let moved = try JSONDecoder().decode(HelperState.self, from: movedData)
+        XCTAssertEqual(moved.tierFloor, .escalation, "the move dropped the floor")
+        XCTAssertFalse(moved.configured)
+        XCTAssertFalse(moved.passwordAsPresence, "the opt-in still resets on the move")
+    }
 }

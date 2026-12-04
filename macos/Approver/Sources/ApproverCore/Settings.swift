@@ -1,7 +1,8 @@
 // The settings that weaken the helper (rulings R5, R7 and S5). Turning the
 // password-as-presence opt-in on, or turning changes back on after the kill
 // switch, needs device-owner authentication first; turning either one off never
-// asks. The opt-in lives in the helper's Keychain state, never in a file an
+// asks. Any change to the tier floor asks, in either direction (round 7). The
+// opt-in and the floor live in the helper's Keychain state, never in a file an
 // agent can write, and the window that calls this type is S2b.
 
 import Foundation
@@ -39,6 +40,7 @@ public enum Settings {
     public static let enablePasswordAsPresenceReason = "turn on: the Mac password counts as presence on this Mac. " + Settings.passwordAsPresenceWarning
     public static let enableChangesReason = "turn changes back on"
     public static let removeReason = "remove tailkeeper changes from this Mac"
+    public static let tierFloorReason = "change the tier floor on this Mac"
 }
 
 /// One settings change over the helper's saved state. It is an actor so two
@@ -92,6 +94,17 @@ public actor SettingsSession {
         }
     }
 
+    /// setTierFloor always asks the owner first, whichever way the floor
+    /// moves (round 7). The actor never loads the state before the sheet, so it
+    /// cannot tell a strengthening from a weakening, and a read must not be
+    /// able to decide to skip the sheet. Then one update writes the one field.
+    public func setTierFloor(_ floor: TierFloor?) async throws(SettingsError) {
+        try await authenticate(Settings.tierFloorReason)
+        try await change { helper in
+            helper.tierFloor = floor
+        }
+    }
+
     /// setChangesEnabled takes the positive flag: true turns changes back on
     /// (kill switch off) and is the weakening change; false turns them off.
     public func setChangesEnabled(_ on: Bool) async throws(SettingsError) {
@@ -103,9 +116,17 @@ public actor SettingsSession {
         }
     }
 
-    public func current() async throws(SettingsError) -> (passwordAsPresence: Bool, changesEnabled: Bool) {
+    public func current() async throws(SettingsError) -> (
+        passwordAsPresence: Bool,
+        changesEnabled: Bool,
+        tierFloor: TierFloor?
+    ) {
         let helper = try await load()
-        return (passwordAsPresence: helper.passwordAsPresence, changesEnabled: !helper.killSwitch)
+        return (
+            passwordAsPresence: helper.passwordAsPresence,
+            changesEnabled: !helper.killSwitch,
+            tierFloor: helper.tierFloor
+        )
     }
 
     private func authenticate(_ reason: String) async throws(SettingsError) {

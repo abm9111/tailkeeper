@@ -66,9 +66,39 @@ public struct LedgerEntry: Codable, Equatable, Sendable {
     }
 }
 
+/// The helper-side tier floor (R8, round 7): the lowest plan tier that always
+/// needs presence on this Mac, whatever minimum assurance the caller sends. A
+/// plan whose tier ranks at or above the floor is decided as a presence tier.
+/// An unknown string fails to decode, so a blob this build cannot read is
+/// refused, never read as "no floor".
+public enum TierFloor: String, Codable, Equatable, Sendable {
+    case reversible
+    case escalation
+    case irreversible
+
+    /// How many tiers the floor holds to presence: reversible means every
+    /// tier, irreversible only the last. No floor holds none.
+    private var strictness: Int {
+        switch self {
+        case .reversible: return 3
+        case .escalation: return 2
+        case .irreversible: return 1
+        }
+    }
+
+    /// stricter is the floor that holds more tiers to presence; nil is no
+    /// floor and the least strict. The epoch move merges two states with it,
+    /// so a move never weakens a floor either state had.
+    public static func stricter(_ first: TierFloor?, _ second: TierFloor?) -> TierFloor? {
+        guard let first else { return second }
+        guard let second else { return first }
+        return second.strictness > first.strictness ? second : first
+    }
+}
+
 /// Everything the helper remembers across launches. Remove (tombstone) keeps all
-/// of it except `configured`, so a re-enrolled helper still refuses a plan it
-/// already ran.
+/// of it except `configured`, the opt-in and the tier floor, so a re-enrolled
+/// helper still refuses a plan it already ran.
 public struct HelperState: Codable, Equatable, Sendable {
     public var ledger: [LedgerEntry]
     public var limits: Limits
@@ -78,6 +108,11 @@ public struct HelperState: Codable, Equatable, Sendable {
     /// The owner's opt-in (ruling R7): a Mac password may satisfy a presence
     /// tier on this Mac. Off unless turned on in the helper's settings window.
     public var passwordAsPresence: Bool
+    /// The helper-side tier floor (round 7): nil is no floor, today's
+    /// behaviour. It lives here, in the helper's own state, so a caller cannot
+    /// lower it; only the settings window changes it, and every change asks
+    /// the owner.
+    public var tierFloor: TierFloor?
 
     private enum CodingKeys: String, CodingKey {
         case ledger
@@ -86,6 +121,7 @@ public struct HelperState: Codable, Equatable, Sendable {
         case killSwitch
         case configured
         case passwordAsPresence
+        case tierFloor
     }
 
     public init() {
@@ -95,10 +131,13 @@ public struct HelperState: Codable, Equatable, Sendable {
         killSwitch = false
         configured = true
         passwordAsPresence = false
+        tierFloor = nil
     }
 
     /// A blob written before ruling S4 has no passwordAsPresence key: it loads
-    /// as false, so an old Keychain entry keeps working.
+    /// as false, so an old Keychain entry keeps working. A blob written before
+    /// the tier floor has no tierFloor key: it loads as nil. A tierFloor this
+    /// build does not know fails the decode (fail closed).
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ledger = try container.decode([LedgerEntry].self, forKey: .ledger)
@@ -107,10 +146,12 @@ public struct HelperState: Codable, Equatable, Sendable {
         killSwitch = try container.decode(Bool.self, forKey: .killSwitch)
         configured = try container.decode(Bool.self, forKey: .configured)
         passwordAsPresence = try container.decodeIfPresent(Bool.self, forKey: .passwordAsPresence) ?? false
+        tierFloor = try container.decodeIfPresent(TierFloor.self, forKey: .tierFloor)
     }
 
-    /// The flag is always written, even when false, so a reader never has to
-    /// guess whether an absent key means "before the flag existed".
+    /// The flag and the floor are always written, even when false or nil, so a
+    /// reader never has to guess whether an absent key means "before the field
+    /// existed".
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(ledger, forKey: .ledger)
@@ -119,6 +160,7 @@ public struct HelperState: Codable, Equatable, Sendable {
         try container.encode(killSwitch, forKey: .killSwitch)
         try container.encode(configured, forKey: .configured)
         try container.encode(passwordAsPresence, forKey: .passwordAsPresence)
+        try container.encode(tierFloor, forKey: .tierFloor)
     }
 
     /// used reports a plan that ran or may have run: it must never be approved
@@ -154,9 +196,12 @@ public struct HelperState: Codable, Equatable, Sendable {
     /// tombstone is Remove: the helper forgets its configuration but remembers
     /// what it ran, its epoch and its limits. The opt-in is a weakening the
     /// owner chose for the removed helper, so it resets too (review 1, M-7):
-    /// a new setup starts with the password-as-presence opt-in off.
+    /// a new setup starts with the password-as-presence opt-in off. The tier
+    /// floor is a setting of the removed helper in the same way, so it resets
+    /// to no floor.
     public mutating func tombstone() {
         configured = false
         passwordAsPresence = false
+        tierFloor = nil
     }
 }

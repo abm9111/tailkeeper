@@ -147,14 +147,19 @@ private func makeSettingsFixture(
     trail: SettingsTrail,
     state: HelperState,
     confirm: SettingsConfirmBox,
-    ownerRefuses: Bool = false
+    ownerRefuses: Bool = false,
+    touchIDUsable: Bool = true
 ) -> SettingsModel {
     let session = SettingsSession(
         owner: SettingsTrailOwner(trail: trail, shouldRefuse: ownerRefuses),
         state: SettingsTrailState(trail: trail, state: state),
         remover: SettingsTrailRemover(trail: trail)
     )
-    return SettingsModel(session: session, confirm: { warning in confirm.confirm(warning) })
+    return SettingsModel(
+        session: session,
+        probeTouchID: { touchIDUsable },
+        confirm: { warning in confirm.confirm(warning) }
+    )
 }
 
 final class SettingsModelTests: XCTestCase {
@@ -230,5 +235,111 @@ final class SettingsModelTests: XCTestCase {
             SettingsModel.removeAlert.contains("reset"),
             "the alert says the opt-in is reset"
         )
+    }
+
+    // Round 7: the three options, their labels and the floor each stores.
+    func testFloorChoicesCarryTheirLabelsAndFloors() {
+        XCTAssertEqual(
+            FloorChoice.allCases.map(\.label),
+            ["None (default)", "Escalation and irreversible", "Every change"]
+        )
+        XCTAssertEqual(FloorChoice.allCases.map(\.floor), [nil, .escalation, .reversible])
+        for choice in FloorChoice.allCases {
+            XCTAssertEqual(FloorChoice(floor: choice.floor), choice, "\(choice.label) does not map back")
+        }
+        XCTAssertNil(
+            FloorChoice(floor: .irreversible),
+            "a stored floor the window does not offer must not show as another one"
+        )
+    }
+
+    @MainActor
+    func testPickingAFloorAsksTheOwnerThenStoresIt() async {
+        for choice in FloorChoice.allCases {
+            let trail = SettingsTrail()
+            let confirm = SettingsConfirmBox(answer: true, trail: trail)
+            let model = makeSettingsFixture(trail: trail, state: HelperState(), confirm: confirm)
+
+            await model.setTierFloor(choice)
+
+            XCTAssertEqual(trail.trail(), ["owner", "save"], "\(choice.label): the owner is asked, then one save")
+            XCTAssertEqual(trail.reasons(), [Settings.tierFloorReason])
+            XCTAssertEqual(trail.lastSaved()?.tierFloor, choice.floor, "\(choice.label) stored the wrong floor")
+            XCTAssertEqual(model.tierFloor, choice.floor, "the model re-read the state after the change")
+            XCTAssertEqual(model.floorChoice, choice)
+            XCTAssertEqual(model.message, SettingsModel.floorMessage(choice))
+        }
+    }
+
+    @MainActor
+    func testRefusedFloorChangeStoresNothingAndKeepsTheFloor() async {
+        let trail = SettingsTrail()
+        let confirm = SettingsConfirmBox(answer: true, trail: trail)
+        var state = HelperState()
+        state.tierFloor = .escalation
+        let model = makeSettingsFixture(trail: trail, state: state, confirm: confirm, ownerRefuses: true)
+        await model.refresh()
+
+        await model.setTierFloor(.noFloor)
+
+        XCTAssertEqual(trail.trail(), [], "a refused sheet saved something")
+        XCTAssertEqual(model.tierFloor, .escalation, "the model shows a floor the state does not hold")
+        XCTAssertEqual(model.floorChoice, .escalationAndIrreversible)
+        XCTAssertEqual(model.message, SettingsMessage.text(for: .notAuthenticated))
+    }
+
+    // Round 7: the warning shows only when all three hold: a floor that
+    // requires presence for at least one tier, no usable Touch ID on this Mac,
+    // and the password opt-in off. Every other combination shows nothing.
+    @MainActor
+    func testFloorWarningShowsOnlyWhenAllThreeConditionsHold() async {
+        let floors: [TierFloor?] = [nil, .reversible, .escalation, .irreversible]
+        for floor in floors {
+            for touchID in [false, true] {
+                for optIn in [false, true] {
+                    let trail = SettingsTrail()
+                    var state = HelperState()
+                    state.tierFloor = floor
+                    state.passwordAsPresence = optIn
+                    let model = makeSettingsFixture(
+                        trail: trail,
+                        state: state,
+                        confirm: SettingsConfirmBox(answer: true, trail: trail),
+                        touchIDUsable: touchID
+                    )
+                    await model.refresh()
+
+                    let expected = floor != nil && !touchID && !optIn
+                        ? "Approvals will be refused until Touch ID is usable or the Mac password opt-in is on."
+                        : nil
+                    XCTAssertEqual(
+                        model.floorWarning,
+                        expected,
+                        "floor \(String(describing: floor)), Touch ID usable \(touchID), opt-in \(optIn)"
+                    )
+                }
+            }
+        }
+    }
+
+    // The warning follows the state the model re-reads: turning the opt-in on
+    // clears it without a window reopening.
+    @MainActor
+    func testFloorWarningClearsWhenTheOptInTurnsOn() async {
+        let trail = SettingsTrail()
+        var state = HelperState()
+        state.tierFloor = .reversible
+        let model = makeSettingsFixture(
+            trail: trail,
+            state: state,
+            confirm: SettingsConfirmBox(answer: true, trail: trail),
+            touchIDUsable: false
+        )
+        await model.refresh()
+        XCTAssertEqual(model.floorWarning, SettingsModel.floorWarning)
+
+        await model.setPasswordAsPresence(true)
+
+        XCTAssertNil(model.floorWarning)
     }
 }

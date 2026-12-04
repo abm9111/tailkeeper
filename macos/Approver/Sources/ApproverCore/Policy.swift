@@ -74,6 +74,11 @@ public enum Refusal: Error, Equatable {
     case wrongKeyClass
     case stateUnsaved
     case presenceUnavailable
+    /// tierFloorRaised is the owner raising the helper-side tier floor while
+    /// the approval sheet was up: the decision was made under a weaker minimum
+    /// than the helper now requires, so no write follows it. The wire carries
+    /// it as presence_unavailable; Go has no separate name for it.
+    case tierFloorRaised
 }
 
 /// The decision and its outright refusals.
@@ -131,6 +136,22 @@ public enum Policy {
         return Decision(requirement: .either, passwordAsPresence: false)
     }
 
+    /// effectiveMinimum is the minimum assurance the decision runs under: the
+    /// helper-side floor wins over the caller's. When a floor is set and the
+    /// plan's stricter tier ranks at or above it, the minimum is presence, the
+    /// stricter assurance, whatever the caller sent; otherwise the caller's
+    /// minimum stands. A caller can only ever keep the minimum or have it
+    /// raised, never lowered below the floor. An unknown tier ranks 2, so it
+    /// fails closed and meets every floor.
+    public static func effectiveMinimum(
+        plan: SealedPlan,
+        floor: TierFloor?,
+        callerMinimum: Assurance
+    ) -> Assurance {
+        guard let floor, stricterTier(plan) >= tierRank(floor.rawValue) else { return callerMinimum }
+        return .presence
+    }
+
     /// The plan's tier and the step's tier, whichever is stricter. The parser
     /// refuses an unknown tier, so an unknown rank here is a fail-closed 2.
     private static func stricterTier(_ plan: SealedPlan) -> Int {
@@ -155,5 +176,32 @@ public enum Policy {
         let seconds = date.timeIntervalSince1970
         let whole = Int64(seconds.rounded(.down))
         return whole * 1_000_000_000 + Int64(((seconds - Double(whole)) * 1_000_000_000).rounded())
+    }
+}
+
+/// What one decision stood on: the plan, whether the opt-in let a Mac password
+/// count, the minimum the caller sent and the minimum the decision used after
+/// the helper-side floor. A fresh state is held against it before any write.
+struct DecisionBasis: Sendable {
+    let plan: SealedPlan
+    let passwordAsPresence: Bool
+    let callerMinimum: Assurance
+    let minimum: Assurance
+}
+
+extension HelperState {
+    /// requireDecisionStands is the fresh-state check an approval makes after
+    /// the sheet and again immediately before the write: the kill switch is
+    /// off, the helper is configured, an opt-in the decision used is still on
+    /// (review 4, n-2), and the minimum the helper-side floor now gives is the
+    /// one the decision was made under. No write happens under a floor
+    /// different from the one the decision stood on (round 7): a floor raised
+    /// while the sheet was up refuses with tierFloorRaised.
+    func requireDecisionStands(_ basis: DecisionBasis) throws(Refusal) {
+        guard !killSwitch else { throw .killSwitchOn }
+        guard configured else { throw .notConfigured }
+        if basis.passwordAsPresence, !passwordAsPresence { throw .presenceUnavailable }
+        let now = Policy.effectiveMinimum(plan: basis.plan, floor: tierFloor, callerMinimum: basis.callerMinimum)
+        guard now == basis.minimum else { throw .tierFloorRaised }
     }
 }

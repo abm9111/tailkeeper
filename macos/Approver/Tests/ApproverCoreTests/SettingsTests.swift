@@ -51,6 +51,27 @@ private actor RacingOwner: OwnerAuthenticator {
     }
 }
 
+/// FloorProbeOwner records what the state held at the moment the owner was
+/// asked: the proof that the sheet comes before the update, never after it.
+private actor FloorProbeOwner: OwnerAuthenticator {
+    private let state: FakeSettingsState
+    private var observed: [(floor: TierFloor?, saves: Int)] = []
+
+    init(state: FakeSettingsState) {
+        self.state = state
+    }
+
+    func authenticateOwner(reason: String) async throws {
+        let floor = await state.snapshot().tierFloor
+        let saves = await state.saveCount()
+        observed.append((floor: floor, saves: saves))
+    }
+
+    func observations() -> [(floor: TierFloor?, saves: Int)] {
+        observed
+    }
+}
+
 private actor FakeSettingsState: StateStore {
     private var stored: HelperState
     private let loadFailure: Error?
@@ -452,5 +473,123 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(saves, 0, "a failed removal wrote the tombstone anyway")
         let saved = await state.snapshot()
         XCTAssertTrue(saved.configured, "a failed removal left the helper unconfigured")
+    }
+
+    // Round 7: every floor change asks the owner first, and the update comes
+    // only after the sheet. The probe owner saw no save and the old floor.
+    func testSetTierFloorAsksTheOwnerBeforeItUpdatesState() async throws {
+        let state = FakeSettingsState()
+        let owner = FloorProbeOwner(state: state)
+        let settings = SettingsSession(owner: owner, state: state, remover: FakeRemover())
+
+        try await settings.setTierFloor(.escalation)
+
+        let seen = await owner.observations()
+        XCTAssertEqual(seen.count, 1, "the owner was asked once")
+        XCTAssertNil(seen.first?.floor, "the floor was already stored when the owner was asked")
+        XCTAssertEqual(seen.first?.saves, 0, "the state was saved before the owner was asked")
+        let saved = await state.snapshot()
+        XCTAssertEqual(saved.tierFloor, .escalation, "a successful change writes the field")
+        let saves = await state.saveCount()
+        XCTAssertEqual(saves, 1, "one update")
+        let current = try await settings.current()
+        XCTAssertEqual(current.tierFloor, .escalation)
+    }
+
+    // The actor cannot tell a strengthening from a weakening before the sheet,
+    // so it asks for both: nil to a floor, a floor to nil, and one floor to
+    // another, with the one reason each time.
+    func testSetTierFloorAsksInEveryDirection() async throws {
+        let moves: [(from: TierFloor?, to: TierFloor?)] = [
+            (nil, .reversible), (.reversible, nil), (.escalation, .irreversible),
+            (.irreversible, .escalation), (nil, nil), (.escalation, .escalation),
+        ]
+        for move in moves {
+            var initial = HelperState()
+            initial.tierFloor = move.from
+            let owner = FakeOwner()
+            let state = FakeSettingsState(initial)
+            let settings = SettingsSession(owner: owner, state: state, remover: FakeRemover())
+
+            try await settings.setTierFloor(move.to)
+
+            let reasons = await owner.recordedReasons()
+            XCTAssertEqual(
+                reasons,
+                [Settings.tierFloorReason],
+                "\(String(describing: move.from)) to \(String(describing: move.to)) did not ask"
+            )
+            let saved = await state.snapshot()
+            XCTAssertEqual(saved.tierFloor, move.to)
+        }
+    }
+
+    // A fake owner that refuses leaves the state unchanged: the floor stays and
+    // nothing is saved, whichever way the change would have gone.
+    func testSetTierFloorRefusedWithoutAuthentication() async throws {
+        let moves: [(from: TierFloor?, to: TierFloor?)] = [(nil, .reversible), (.escalation, nil)]
+        for move in moves {
+            var initial = HelperState()
+            initial.tierFloor = move.from
+            let owner = FakeOwner(failure: SettingsTestError.authenticationFailed)
+            let state = FakeSettingsState(initial)
+            let settings = SettingsSession(owner: owner, state: state, remover: FakeRemover())
+
+            do {
+                try await settings.setTierFloor(move.to)
+                XCTFail("a failed authentication changed the floor")
+            } catch {
+                XCTAssertEqual(error, .notAuthenticated)
+            }
+
+            let saved = await state.snapshot()
+            XCTAssertEqual(saved.tierFloor, move.from, "a refused sheet changed the stored floor")
+            let saves = await state.saveCount()
+            XCTAssertEqual(saves, 0, "a refused authentication saves nothing")
+        }
+    }
+
+    func testSetTierFloorReportsAFailingStore() async throws {
+        let loadFails = SettingsSession(
+            owner: FakeOwner(),
+            state: FakeSettingsState(loadFailure: SettingsTestError.loadFailed),
+            remover: FakeRemover()
+        )
+        do {
+            try await loadFails.setTierFloor(.reversible)
+            XCTFail("a load that fails must not change the floor")
+        } catch {
+            XCTAssertEqual(error, .stateUnavailable)
+        }
+
+        let saveFails = SettingsSession(
+            owner: FakeOwner(),
+            state: FakeSettingsState(saveFailure: SettingsTestError.saveFailed),
+            remover: FakeRemover()
+        )
+        do {
+            try await saveFails.setTierFloor(.reversible)
+            XCTFail("a save that fails must be reported")
+        } catch {
+            XCTAssertEqual(error, .stateUnsaved)
+        }
+    }
+
+    // The update writes only the floor: a ledger entry and epoch that land
+    // while the owner's sheet is up survive the change.
+    func testSetTierFloorKeepsAConcurrentLedgerEntry() async throws {
+        let state = FakeSettingsState()
+        let settings = SettingsSession(
+            owner: RacingOwner(state: state),
+            state: state,
+            remover: FakeRemover()
+        )
+
+        try await settings.setTierFloor(.reversible)
+
+        let saved = await state.snapshot()
+        XCTAssertEqual(saved.tierFloor, .reversible)
+        XCTAssertEqual(saved.ledger.map(\.planID), ["fedcba987654"], "the floor change dropped the ledger entry")
+        XCTAssertEqual(saved.highestEpoch, 1)
     }
 }

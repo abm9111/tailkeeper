@@ -8,7 +8,9 @@
 // copied into it; otherwise the secrets move, then the current state is
 // written (added unconfigured with the opt-in reset when absent, or merged
 // with the previous state when present so neither ledger, kill switch, epoch
-// nor rate-limit state is lost). It then always deletes the previous group's
+// nor rate-limit state is lost). The tier floor is a strengthening, so the
+// move keeps it: an added state carries the previous floor, and a merge takes
+// the stricter of the two. It then always deletes the previous group's
 // secrets and keys, and deletes the previous state last, as the marker that
 // the move is done. A previous state that is absent while previous secrets or
 // keys remain is swept. The whole run holds the same exclusive file lock a
@@ -190,10 +192,11 @@ public enum EpochMigration {
     /// limits. The ledgers union by plan ID keeping the most final outcome,
     /// the kill switch turns on if either state had it, the recorded epoch
     /// takes the higher, the limits merge their popup windows and later deny
-    /// silence, and the configured flag and opt-in stay as the current state
-    /// has them. The merged state is written with one update; a failing write
-    /// throws before anything in the previous group is deleted, so the next
-    /// launch retries the whole move.
+    /// silence, the tier floor takes the stricter of the two (nil is the least
+    /// strict, so a move never weakens it), and the configured flag and opt-in
+    /// stay as the current state has them. The merged state is written with
+    /// one update; a failing write throws before anything in the previous
+    /// group is deleted, so the next launch retries the whole move.
     private static func merge(
         _ old: HelperState,
         into current: HelperState,
@@ -205,6 +208,7 @@ public enum EpochMigration {
         merged.killSwitch = current.killSwitch || old.killSwitch
         merged.highestEpoch = max(current.highestEpoch, old.highestEpoch)
         merged.limits = current.limits.merged(with: old.limits)
+        merged.tierFloor = TierFloor.stricter(current.tierFloor, old.tierFloor)
         let data: Data
         do {
             data = try JSONEncoder().encode(merged)

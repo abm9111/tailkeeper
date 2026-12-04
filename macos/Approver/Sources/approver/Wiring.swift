@@ -206,7 +206,11 @@ enum Wiring {
             state: state,
             remover: LiveRemover(secrets: KeychainSecretStore(teamID: teamID), signer: signer)
         )
-        let model = SettingsModel(session: session, confirm: Self.confirmWarning)
+        let model = SettingsModel(
+            session: session,
+            probeTouchID: { auth.touchIDAvailable },
+            confirm: Self.confirmWarning
+        )
         let controller = SettingsWindowController(model: model)
         await controller.show()
         app.activate()

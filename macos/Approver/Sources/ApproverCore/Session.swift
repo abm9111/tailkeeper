@@ -113,10 +113,15 @@ private struct PreparedApproval: Sendable {
     let fetched: FetchedFacts
     let requirement: Requirement
     let passwordAsPresence: Bool
+    let callerMinimum: Assurance
+    let minimum: Assurance
     let reason: String
     let sheet: ReviewSheet
 
     var plan: SealedPlan { admitted.plan }
+    var basis: DecisionBasis {
+        DecisionBasis(plan: plan, passwordAsPresence: passwordAsPresence, callerMinimum: callerMinimum, minimum: minimum)
+    }
 }
 
 /// The answered key class and the instant the answer stands at.
@@ -338,6 +343,7 @@ public actor ApprovalSession {
         peerEpoch: Int
     ) async -> Stage<PreparedApproval> {
         let plan = admitted.plan
+        let minimum = Policy.effectiveMinimum(plan: plan, floor: admitted.helper.tierFloor, callerMinimum: minAssurance)
         let decision: Decision
         do {
             decision = try Policy.decide(
@@ -345,7 +351,7 @@ public actor ApprovalSession {
                 facts: fetched.facts,
                 explainerModelled: explainerModelled,
                 touchIDAvailable: auth.touchIDAvailable,
-                minAssurance: minAssurance,
+                minAssurance: minimum,
                 passwordAsPresence: admitted.helper.passwordAsPresence,
                 now: admitted.now
             )
@@ -383,6 +389,8 @@ public actor ApprovalSession {
             fetched: fetched,
             requirement: decision.requirement,
             passwordAsPresence: decision.passwordAsPresence,
+            callerMinimum: minAssurance,
+            minimum: minimum,
             reason: reason,
             sheet: sheet
         ))
@@ -411,16 +419,12 @@ public actor ApprovalSession {
     /// recheckSettings reads the owner's settings fresh after the prompt, and
     /// again immediately before the write token is minted: the kill switch
     /// works while a popup is open (review 1, I-1) and stops the token itself
-    /// (final review F1, M3), and an opt-in the decision used that has since
-    /// been turned off refuses (review 4, n-2).
+    /// (final review F1, M3); an opt-in turned off since (review 4, n-2) or a
+    /// tier floor that changed the decision's minimum (round 7) refuses.
     private func recheckSettings(_ prepared: PreparedApproval) async -> Stage<Void> {
         do {
             try await state.update { fresh in
-                guard !fresh.killSwitch else { throw Refusal.killSwitchOn }
-                guard fresh.configured else { throw Refusal.notConfigured }
-                if prepared.passwordAsPresence, !fresh.passwordAsPresence {
-                    throw Refusal.presenceUnavailable
-                }
+                try fresh.requireDecisionStands(prepared.basis)
             }
         } catch let refusal as Refusal {
             return .result(Self.refusedResult(refusal))
@@ -588,19 +592,15 @@ public actor ApprovalSession {
 
     /// postWrite writes the in-flight entry, sends the one POST and settles on
     /// the read-back. The in-flight update re-checks the kill switch, the
-    /// configuration and the opt-in immediately before the write (review 4,
-    /// n-1, review 5, M-3); a save that fails there refuses with no key class
-    /// and no signature (review 4, N-2).
+    /// configuration, the opt-in and the tier floor immediately before the
+    /// write (review 4, n-1, review 5, M-3, round 7); a save that fails there
+    /// refuses with no key class and no signature (review 4, N-2).
     private func postWrite(_ signed: SignedApproval, writeToken: String) async -> ApprovalResult {
         let approved = signed.approved
         let plan = approved.plan
         do {
             try await state.update { fresh in
-                guard !fresh.killSwitch else { throw Refusal.killSwitchOn }
-                guard fresh.configured else { throw Refusal.notConfigured }
-                if approved.passwordAsPresence, !fresh.passwordAsPresence {
-                    throw Refusal.presenceUnavailable
-                }
+                try fresh.requireDecisionStands(approved.prepared.basis)
                 try fresh.record(Self.ledgerEntry(
                     plan: plan,
                     at: approved.at,

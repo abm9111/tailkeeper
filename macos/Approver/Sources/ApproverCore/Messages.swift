@@ -481,7 +481,7 @@ public enum Messages {
             return "wrong_key_class"
         case .stateUnsaved:
             return "state_unsaved"
-        case .presenceUnavailable:
+        case .presenceUnavailable, .tierFloorRaised:
             return "presence_unavailable"
         }
     }

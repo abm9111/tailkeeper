@@ -2875,3 +2875,267 @@ final class SessionTests: XCTestCase {
         )
     }
 }
+
+/// The helper-side tier floor in the approval session (round 7). Every test
+/// sends the caller's minimum as the caller would; the floor lives in the
+/// helper's own state and is the only thing that can raise it.
+final class SessionFloorTests: XCTestCase {
+    private func floorState(_ floor: TierFloor?, optIn: Bool = false) -> HelperState {
+        var state = HelperState()
+        state.tierFloor = floor
+        state.passwordAsPresence = optIn
+        return state
+    }
+
+    /// Control for (a): with no floor, the same session-tier reversible plan
+    /// on a Touch ID Mac is decided as "either", so the floor is what changes
+    /// the requirement below, not the plan.
+    func testWithoutAFloorASessionReversiblePlanAcceptsEither() async throws {
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let stateStore = SessionStateStore(floorState(nil))
+        let session = makeSession(
+            transport: SessionTransport(happyResponses()),
+            authenticator: authenticator,
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .applied)
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.either])
+    }
+
+    // (a) A caller that sends the session minimum for a reversible plan still
+    // gets biometric only when the floor covers every change.
+    func testFloorReversibleMakesASessionCallerBiometricOnly() async throws {
+        let authenticator = SessionAuthenticator(touchIDAvailable: true, result: .biometric)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(floorState(.reversible))
+        let session = makeSession(
+            transport: SessionTransport(happyResponses()),
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertEqual(result.keyClass, .biometric)
+        XCTAssertFalse(result.passwordAsPresence)
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.biometricOnly], "the floor did not override the caller's session minimum")
+        let snapshot = await stateStore.snapshot()
+        XCTAssertEqual(snapshot.tierFloor, .reversible, "the approval changed the floor")
+    }
+
+    // (b) The floor holds an escalation plan to presence; with no Touch ID and
+    // the opt-in off nothing can satisfy it, so it refuses before the prompt.
+    func testFloorEscalationRefusesAnEscalationPlanWithoutTouchID() async throws {
+        let transport = SessionTransport(happyResponses())
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(floorState(.escalation))
+        let session = makeSession(
+            transport: transport,
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: [], tier: "escalation"),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        assertRefusedRoundTrips(result, .presenceUnavailable)
+        let promptCount = await authenticator.promptCount()
+        XCTAssertEqual(promptCount, 0, "a refusal comes before the prompt")
+        let requests = await transport.recorded()
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty)
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty, "nothing is written")
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "a refusal before the prompt records nothing")
+    }
+
+    // (c) The same plan with the owner's opt-in on: the Mac password counts,
+    // and the decision carries the flag the signed message carries.
+    func testFloorEscalationWithOptInCarriesThePasswordFlag() async throws {
+        let sealed = sealedPlanBytes(before: ["tag:ci"], after: [], tier: "escalation")
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode)
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(floorState(.escalation, optIn: true))
+        let session = makeSession(
+            transport: SessionTransport(happyResponses()),
+            authenticator: authenticator,
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealed,
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertTrue(result.passwordAsPresence, "the decision does not carry passwordAsPresence")
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.passcodeOnly])
+        let messages = await signer.recordedMessages()
+        XCTAssertEqual(messages, [SignedMessage.bytes(
+            id: testPlanID,
+            sealedSHA256: Array(SHA256.hash(data: Data(sealed))),
+            passwordAsPresence: true
+        )])
+        let ledger = await stateStore.snapshot().ledger
+        XCTAssertEqual(ledger.map(\.passwordAsPresence), [true])
+    }
+
+    // A floor above the plan's tier changes nothing: a reversible plan under an
+    // irreversible floor keeps the caller's session minimum, so a Mac without
+    // Touch ID still approves it with the password and no flag.
+    func testFloorAboveThePlanTierChangesNothing() async throws {
+        let authenticator = SessionAuthenticator(touchIDAvailable: false, result: .passcode)
+        let session = makeSession(
+            transport: SessionTransport(happyResponses()),
+            authenticator: authenticator,
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: SessionStateStore(floorState(.irreversible))
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertFalse(result.passwordAsPresence)
+        let requirements = await authenticator.recordedRequirements()
+        XCTAssertEqual(requirements, [.passcodeOnly])
+    }
+
+    // (d) The owner raises the floor while the helper's sheet is up. The
+    // decision was made under the session minimum, so no write follows: no
+    // signature, no write token, no POST, no ledger entry, and the approval
+    // does not write the old floor back.
+    func testFloorRaisedDuringTheSheetRefusesBeforeAnyWrite() async throws {
+        let gate = PromptGate()
+        let transport = SessionTransport(happyResponses())
+        let signer = SessionSigner(signature: [0x30])
+        let stateStore = SessionStateStore(floorState(nil))
+        let session = makeSession(
+            transport: transport,
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: gate),
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        async let running = session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        await gate.waitUntilPrompted()
+        _ = try await stateStore.update { fresh in
+            fresh.tierFloor = .reversible
+        }
+        await gate.release()
+        let result = await running
+
+        assertRefusedRoundTrips(result, .tierFloorRaised)
+        XCTAssertNil(result.signature, "a raised floor still signed")
+        let requests = await transport.recorded()
+        XCTAssertTrue(writeTokenRequests(requests).isEmpty, "a raised floor requested a write token")
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty, "a raised floor wrote")
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty, "a raised floor signed a message")
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "the ledger changed")
+        XCTAssertEqual(snapshot.tierFloor, .reversible, "the approval wrote the old floor back")
+    }
+
+    // The window after the post-sheet check and before the in-flight update:
+    // the floor raised while the write token is requested stops the write too.
+    func testFloorRaisedWhileTheWriteTokenIsRequestedRefusesTheWrite() async throws {
+        let stateStore = SessionStateStore(floorState(nil))
+        let transport = SessionTransport(happyResponses(), onWriteToken: {
+            _ = try? await stateStore.update { fresh in fresh.tierFloor = .reversible }
+        })
+        let signer = SessionSigner(signature: [0x30])
+        let session = makeSession(
+            transport: transport,
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            signer: signer,
+            stateStore: stateStore
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        assertRefusedRoundTrips(result, .tierFloorRaised)
+        XCTAssertNil(result.signature, "a refused in-flight floor check carried a signature")
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty, "a floor raised before the in-flight update wrote")
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.ledger.isEmpty, "a refused in-flight floor check recorded an entry")
+    }
+
+    // A floor that does not reach the plan's tier, set during the sheet, does
+    // not change the minimum, so the approval still goes through.
+    func testFloorAboveThePlanTierSetDuringTheSheetStillApplies() async throws {
+        let gate = PromptGate()
+        let stateStore = SessionStateStore(floorState(nil))
+        let session = makeSession(
+            transport: SessionTransport(happyResponses()),
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: gate),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore
+        )
+
+        async let running = session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        await gate.waitUntilPrompted()
+        _ = try await stateStore.update { fresh in
+            fresh.tierFloor = .irreversible
+        }
+        await gate.release()
+        let result = await running
+
+        XCTAssertEqual(result.outcome, .applied)
+    }
+
+    // The new refusal reaches Go under an existing wire name.
+    func testTierFloorRaisedUsesAnExistingWireName() {
+        XCTAssertEqual(Messages.refusalName(.tierFloorRaised), "presence_unavailable")
+        XCTAssertTrue(Messages.refusals.contains(Messages.refusalName(.tierFloorRaised)))
+    }
+}

@@ -53,8 +53,12 @@ private enum SettingsWindowRefusal: Error {
 
 private struct SettingsWindowOwner: OwnerAuthenticator {
     let trail: SettingsWindowTrail
+    var shouldRefuse = false
 
     func authenticateOwner(reason: String) async throws {
+        if shouldRefuse {
+            throw SettingsWindowRefusal.refused
+        }
         trail.ownerAsked(reason)
     }
 }
@@ -127,14 +131,20 @@ private func makeSettingsController(
     trail: SettingsWindowTrail,
     state: HelperState,
     confirm: SettingsWindowConfirm,
-    removeAlert: SettingsWindowRemoveAlert
+    removeAlert: SettingsWindowRemoveAlert,
+    ownerRefuses: Bool = false,
+    touchIDUsable: Bool = true
 ) -> SettingsWindowController {
     let session = SettingsSession(
-        owner: SettingsWindowOwner(trail: trail),
+        owner: SettingsWindowOwner(trail: trail, shouldRefuse: ownerRefuses),
         state: SettingsWindowState(trail: trail, state: state),
         remover: SettingsWindowRemover(trail: trail)
     )
-    let model = SettingsModel(session: session, confirm: { warning in confirm.confirm(warning) })
+    let model = SettingsModel(
+        session: session,
+        probeTouchID: { touchIDUsable },
+        confirm: { warning in confirm.confirm(warning) }
+    )
     return SettingsWindowController(model: model, removeConfirm: removeAlert)
 }
 
@@ -266,5 +276,98 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertEqual(trail.removes(), 0, "a cancelled alert removes nothing")
         XCTAssertEqual(trail.reasons(), [], "a cancelled alert never asks the owner")
         XCTAssertEqual(controller.model.message, "", "a cancelled alert leaves no failure message")
+    }
+
+    /// Round 7: the popup lists the model's three labels in order, shows the
+    /// stored floor, and picking another asks the owner through the session
+    /// before the floor is stored.
+    @MainActor
+    func testPickingAFloorAsksTheOwnerAndStoresIt() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        var state = HelperState()
+        state.tierFloor = .escalation
+        let controller = makeSettingsController(
+            trail: trail,
+            state: state,
+            confirm: SettingsWindowConfirm(answer: true, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail)
+        )
+        await controller.show()
+
+        XCTAssertEqual(
+            controller.floorPopUp.itemTitles,
+            ["None (default)", "Escalation and irreversible", "Every change"]
+        )
+        XCTAssertEqual(controller.floorPopUp.titleOfSelectedItem, "Escalation and irreversible")
+
+        controller.floorPopUp.selectItem(withTitle: "Every change")
+        controller.floorPopUp.sendAction(controller.floorPopUp.action, to: controller.floorPopUp.target)
+        await settle { trail.lastSaved()?.tierFloor == .reversible }
+
+        XCTAssertEqual(trail.reasons(), [Settings.tierFloorReason], "a floor change always asks the owner")
+        XCTAssertEqual(trail.lastSaved()?.tierFloor, .reversible)
+        XCTAssertEqual(controller.floorPopUp.titleOfSelectedItem, "Every change")
+    }
+
+    /// A floor change the owner declines leaves the stored floor, and the
+    /// popup goes back to showing it.
+    @MainActor
+    func testDeclinedFloorChangePutsThePopupBack() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        let controller = makeSettingsController(
+            trail: trail,
+            state: HelperState(),
+            confirm: SettingsWindowConfirm(answer: true, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail),
+            ownerRefuses: true
+        )
+        await controller.show()
+        XCTAssertEqual(controller.floorPopUp.titleOfSelectedItem, "None (default)")
+
+        controller.floorPopUp.selectItem(withTitle: "Every change")
+        controller.floorPopUp.sendAction(controller.floorPopUp.action, to: controller.floorPopUp.target)
+        await settle { controller.model.message == SettingsMessage.text(for: .notAuthenticated) }
+        await settle { controller.floorPopUp.titleOfSelectedItem == "None (default)" }
+
+        XCTAssertNil(trail.lastSaved(), "a declined sheet saved a floor")
+        XCTAssertEqual(controller.floorPopUp.titleOfSelectedItem, "None (default)")
+    }
+
+    /// The warning line is on screen only when the model says so: a floor, no
+    /// usable Touch ID and the opt-in off. The view decides nothing itself.
+    @MainActor
+    func testFloorWarningLineShowsOnlyInTheStatedCondition() async throws {
+        try Self.requireWindowSession()
+        let cases: [(floor: TierFloor?, optIn: Bool, touchID: Bool, shown: Bool)] = [
+            (.escalation, false, false, true),
+            (.reversible, false, false, true),
+            (nil, false, false, false),
+            (.escalation, true, false, false),
+            (.escalation, false, true, false),
+        ]
+        for row in cases {
+            let trail = SettingsWindowTrail()
+            var state = HelperState()
+            state.tierFloor = row.floor
+            state.passwordAsPresence = row.optIn
+            let controller = makeSettingsController(
+                trail: trail,
+                state: state,
+                confirm: SettingsWindowConfirm(answer: true, trail: trail),
+                removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail),
+                touchIDUsable: row.touchID
+            )
+            await controller.show()
+
+            let context = "floor \(String(describing: row.floor)), opt-in \(row.optIn), Touch ID \(row.touchID)"
+            XCTAssertEqual(controller.floorWarningLabel.isHidden, !row.shown, context)
+            XCTAssertEqual(
+                controller.floorWarningLabel.stringValue,
+                row.shown ? SettingsModel.floorWarning : "",
+                context
+            )
+        }
     }
 }

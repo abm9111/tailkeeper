@@ -3,7 +3,9 @@
 // SettingsSession the model owns, and the model re-reads the state after every
 // change. The password-as-presence warning is shown through the model's
 // confirm hook, which the executable wires to the alert below before any
-// session call is made.
+// session call is made. The tier floor popup lists the model's three choices
+// and shows the model's warning line; what each choice means and when the
+// warning shows are the model's business, not the view's (round 7).
 
 import AppKit
 import ApproverCore
@@ -46,6 +48,9 @@ public final class SettingsWindowController: NSWindowController {
         target: nil,
         action: nil
     )
+    let floorPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let floorTitleLabel = NSTextField(labelWithString: SettingsModel.floorTitle)
+    let floorWarningLabel = NSTextField(wrappingLabelWithString: "")
     let removeButton = NSButton(title: SettingsModel.removeTitle, target: nil, action: nil)
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let removeConfirm: any RemoveConfirming
@@ -61,17 +66,28 @@ public final class SettingsWindowController: NSWindowController {
         optInCheckbox.action = #selector(optInChanged(_:))
         changesCheckbox.target = self
         changesCheckbox.action = #selector(changesChanged(_:))
+        floorPopUp.addItems(withTitles: FloorChoice.allCases.map(\.label))
+        floorPopUp.target = self
+        floorPopUp.action = #selector(floorChanged(_:))
+        floorWarningLabel.isEditable = false
+        floorWarningLabel.preferredMaxLayoutWidth = 380
+        floorWarningLabel.isHidden = true
         statusLabel.isEditable = false
         statusLabel.preferredMaxLayoutWidth = 380
 
-        let column = NSStackView(views: [optInCheckbox, changesCheckbox, removeButton, statusLabel])
+        let floorRow = NSStackView(views: [floorTitleLabel, floorPopUp])
+        floorRow.orientation = .horizontal
+        floorRow.spacing = 8
+        let column = NSStackView(views: [
+            optInCheckbox, changesCheckbox, floorRow, floorWarningLabel, removeButton, statusLabel,
+        ])
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 10
         column.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         column.translatesAutoresizingMaskIntoConstraints = false
 
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 220))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 300))
         container.addSubview(column)
         NSLayoutConstraint.activate([
             column.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
@@ -121,6 +137,19 @@ public final class SettingsWindowController: NSWindowController {
         }
     }
 
+    @objc private func floorChanged(_ sender: NSPopUpButton) {
+        // A floor change always asks the owner through the session, whichever
+        // way it moves; when the owner declines, the refresh below puts the
+        // popup back on the floor the state still holds.
+        let index = sender.indexOfSelectedItem
+        guard FloorChoice.allCases.indices.contains(index) else { return }
+        let choice = FloorChoice.allCases[index]
+        Task {
+            await model.setTierFloor(choice)
+            refreshControls()
+        }
+    }
+
     @objc private func removeClicked(_ sender: NSButton) {
         guard removeConfirm.confirmRemove() else { return }
         Task {
@@ -134,6 +163,15 @@ public final class SettingsWindowController: NSWindowController {
         // The box is "Turn off changes": ticked exactly when the kill switch
         // is on, that is, when the changes are NOT enabled (review 2, C2).
         changesCheckbox.state = model.changesEnabled ? .off : .on
+        // A stored floor the popup does not offer (irreversible only) selects
+        // nothing, rather than showing a different floor.
+        if let choice = model.floorChoice, let index = FloorChoice.allCases.firstIndex(of: choice) {
+            floorPopUp.selectItem(at: index)
+        } else {
+            floorPopUp.select(nil)
+        }
+        floorWarningLabel.stringValue = model.floorWarning ?? ""
+        floorWarningLabel.isHidden = model.floorWarning == nil
         statusLabel.stringValue = model.message
     }
 }

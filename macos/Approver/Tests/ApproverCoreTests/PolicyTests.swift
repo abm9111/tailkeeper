@@ -664,6 +664,138 @@ final class PolicyTests: XCTestCase {
         )
     }
 
+    // Round 7: the helper-side floor against the caller's minimum. The table is
+    // typed from the design, never computed by the code under test: a floor
+    // holds every tier at or above it to presence, whatever the caller sent;
+    // a caller's presence minimum is never lowered by any floor.
+    func testEffectiveMinimumOverTiersFloorsAndCallers() {
+        struct Row {
+            let tier: String
+            let floor: TierFloor?
+            let session: Assurance
+            let presence: Assurance
+        }
+        let rows = [
+            Row(tier: "reversible", floor: nil, session: .session, presence: .presence),
+            Row(tier: "reversible", floor: .reversible, session: .presence, presence: .presence),
+            Row(tier: "reversible", floor: .escalation, session: .session, presence: .presence),
+            Row(tier: "reversible", floor: .irreversible, session: .session, presence: .presence),
+            Row(tier: "escalation", floor: nil, session: .session, presence: .presence),
+            Row(tier: "escalation", floor: .reversible, session: .presence, presence: .presence),
+            Row(tier: "escalation", floor: .escalation, session: .presence, presence: .presence),
+            Row(tier: "escalation", floor: .irreversible, session: .session, presence: .presence),
+            Row(tier: "irreversible", floor: nil, session: .session, presence: .presence),
+            Row(tier: "irreversible", floor: .reversible, session: .presence, presence: .presence),
+            Row(tier: "irreversible", floor: .escalation, session: .presence, presence: .presence),
+            Row(tier: "irreversible", floor: .irreversible, session: .presence, presence: .presence),
+        ]
+        for row in rows {
+            let plan = policyPlan(tier: row.tier)
+            XCTAssertEqual(
+                Policy.effectiveMinimum(plan: plan, floor: row.floor, callerMinimum: .session),
+                row.session,
+                "tier \(row.tier), floor \(String(describing: row.floor)), caller session"
+            )
+            XCTAssertEqual(
+                Policy.effectiveMinimum(plan: plan, floor: row.floor, callerMinimum: .presence),
+                row.presence,
+                "tier \(row.tier), floor \(String(describing: row.floor)), caller presence"
+            )
+        }
+    }
+
+    // The step's tier counts as well as the plan's: whichever is stricter meets
+    // the floor, the same way the key-class decision reads it.
+    func testEffectiveMinimumReadsTheStricterOfPlanAndStepTier() {
+        let stepStricter = policyPlan(tier: "reversible", stepTier: "irreversible")
+        XCTAssertEqual(
+            Policy.effectiveMinimum(plan: stepStricter, floor: .irreversible, callerMinimum: .session),
+            .presence
+        )
+        let planStricter = policyPlan(tier: "irreversible", stepTier: "reversible")
+        XCTAssertEqual(
+            Policy.effectiveMinimum(plan: planStricter, floor: .irreversible, callerMinimum: .session),
+            .presence
+        )
+        XCTAssertEqual(
+            Policy.effectiveMinimum(plan: stepStricter, floor: nil, callerMinimum: .session),
+            .session
+        )
+    }
+
+    // An unknown tier ranks as the strictest (fail closed), so it meets every
+    // floor.
+    func testEffectiveMinimumFailsClosedOnAnUnknownTier() {
+        let plan = policyPlan(tier: "unheard-of")
+        for floor in [TierFloor.reversible, .escalation, .irreversible] {
+            XCTAssertEqual(
+                Policy.effectiveMinimum(plan: plan, floor: floor, callerMinimum: .session),
+                .presence,
+                "an unknown tier slipped under the \(floor.rawValue) floor"
+            )
+        }
+        XCTAssertEqual(Policy.effectiveMinimum(plan: plan, floor: nil, callerMinimum: .session), .session)
+    }
+
+    // The effective minimum feeds decide: a floor turns a session-minimum
+    // caller into a presence tier, which refuses without Touch ID unless the
+    // opt-in lets the password count.
+    func testFloorDecidesAsAPresenceTier() throws {
+        let plan = policyPlan(tier: "escalation")
+        let minimum = Policy.effectiveMinimum(plan: plan, floor: .escalation, callerMinimum: .session)
+        func decide(optIn: Bool) throws -> Decision {
+            try Policy.decide(
+                plan: plan,
+                facts: policyFacts(),
+                explainerModelled: true,
+                touchIDAvailable: false,
+                minAssurance: minimum,
+                passwordAsPresence: optIn,
+                now: policyBase.addingTimeInterval(60)
+            )
+        }
+        XCTAssertThrowsError(try decide(optIn: false)) { error in
+            XCTAssertEqual(error as? Refusal, .presenceUnavailable)
+        }
+        XCTAssertEqual(
+            try decide(optIn: true),
+            Decision(requirement: .passcodeOnly, passwordAsPresence: true)
+        )
+    }
+
+    // The fresh-state check the session makes before a write.
+    func testDecisionStandsRefusesAFloorThatMovedTheMinimum() {
+        let plan = policyPlan(tier: "reversible")
+        func basis(minimum: Assurance, optIn: Bool = false) -> DecisionBasis {
+            DecisionBasis(plan: plan, passwordAsPresence: optIn, callerMinimum: .session, minimum: minimum)
+        }
+        var state = HelperState()
+        XCTAssertNoThrow(try state.requireDecisionStands(basis(minimum: .session)))
+        state.tierFloor = .reversible
+        XCTAssertThrowsError(try state.requireDecisionStands(basis(minimum: .session))) { error in
+            XCTAssertEqual(error as? Refusal, .tierFloorRaised)
+        }
+        XCTAssertNoThrow(try state.requireDecisionStands(basis(minimum: .presence)))
+        state.tierFloor = .escalation
+        XCTAssertNoThrow(
+            try state.requireDecisionStands(basis(minimum: .session)),
+            "a floor above the plan's tier leaves the minimum alone"
+        )
+        state.killSwitch = true
+        XCTAssertThrowsError(try state.requireDecisionStands(basis(minimum: .session))) { error in
+            XCTAssertEqual(error as? Refusal, .killSwitchOn)
+        }
+        state.killSwitch = false
+        state.configured = false
+        XCTAssertThrowsError(try state.requireDecisionStands(basis(minimum: .session))) { error in
+            XCTAssertEqual(error as? Refusal, .notConfigured)
+        }
+        state.configured = true
+        XCTAssertThrowsError(try state.requireDecisionStands(basis(minimum: .presence, optIn: true))) { error in
+            XCTAssertEqual(error as? Refusal, .presenceUnavailable)
+        }
+    }
+
     private func assertDecisionTable(
         plan: SealedPlan,
         facts: Facts,
