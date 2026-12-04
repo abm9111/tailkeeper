@@ -5,7 +5,9 @@
 // confirm hook, which the executable wires to the alert below before any
 // session call is made. The tier floor popup lists the model's three choices
 // and shows the model's warning line; what each choice means and when the
-// warning shows are the model's business, not the view's (round 7).
+// warning shows are the model's business, not the view's (round 7). When the
+// state could not be read the popup is off and selects nothing, and the model's
+// error line shows (round 9).
 
 import AppKit
 import ApproverCore
@@ -51,6 +53,7 @@ public final class SettingsWindowController: NSWindowController {
     let floorPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let floorTitleLabel = NSTextField(labelWithString: SettingsModel.floorTitle)
     let floorWarningLabel = NSTextField(wrappingLabelWithString: "")
+    let stateErrorLabel = NSTextField(wrappingLabelWithString: "")
     let removeButton = NSButton(title: SettingsModel.removeTitle, target: nil, action: nil)
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let removeConfirm: any RemoveConfirming
@@ -72,6 +75,9 @@ public final class SettingsWindowController: NSWindowController {
         floorWarningLabel.isEditable = false
         floorWarningLabel.preferredMaxLayoutWidth = 380
         floorWarningLabel.isHidden = true
+        stateErrorLabel.isEditable = false
+        stateErrorLabel.preferredMaxLayoutWidth = 380
+        stateErrorLabel.isHidden = true
         statusLabel.isEditable = false
         statusLabel.preferredMaxLayoutWidth = 380
 
@@ -79,7 +85,8 @@ public final class SettingsWindowController: NSWindowController {
         floorRow.orientation = .horizontal
         floorRow.spacing = 8
         let column = NSStackView(views: [
-            optInCheckbox, changesCheckbox, floorRow, floorWarningLabel, removeButton, statusLabel,
+            stateErrorLabel, optInCheckbox, changesCheckbox, floorRow, floorWarningLabel, removeButton,
+            statusLabel,
         ])
         column.orientation = .vertical
         column.alignment = .leading
@@ -140,7 +147,9 @@ public final class SettingsWindowController: NSWindowController {
     @objc private func floorChanged(_ sender: NSPopUpButton) {
         // A floor change always asks the owner through the session, whichever
         // way it moves; when the owner declines, the refresh below puts the
-        // popup back on the floor the state still holds.
+        // popup back on the floor the state still holds. A popup that is off
+        // because the state could not be read changes nothing.
+        guard model.floorControlEnabled else { return }
         let index = sender.indexOfSelectedItem
         guard FloorChoice.allCases.indices.contains(index) else { return }
         let choice = FloorChoice.allCases[index]
@@ -164,7 +173,9 @@ public final class SettingsWindowController: NSWindowController {
         // is on, that is, when the changes are NOT enabled (review 2, C2).
         changesCheckbox.state = model.changesEnabled ? .off : .on
         // A stored floor the popup does not offer (irreversible only) selects
-        // nothing, rather than showing a different floor.
+        // nothing, rather than showing a different floor; so does a state that
+        // could not be read, and then the popup is off.
+        floorPopUp.isEnabled = model.floorControlEnabled
         if let choice = model.floorChoice, let index = FloorChoice.allCases.firstIndex(of: choice) {
             floorPopUp.selectItem(at: index)
         } else {
@@ -172,6 +183,8 @@ public final class SettingsWindowController: NSWindowController {
         }
         floorWarningLabel.stringValue = model.floorWarning ?? ""
         floorWarningLabel.isHidden = model.floorWarning == nil
+        stateErrorLabel.stringValue = model.stateErrorLine ?? ""
+        stateErrorLabel.isHidden = model.stateErrorLine == nil
         statusLabel.stringValue = model.message
     }
 }

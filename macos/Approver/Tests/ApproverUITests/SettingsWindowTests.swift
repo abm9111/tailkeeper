@@ -63,22 +63,39 @@ private struct SettingsWindowOwner: OwnerAuthenticator {
     }
 }
 
+private enum SettingsWindowLoadFailure: Error {
+    case unreadable
+}
+
+/// The fake state store. loadsFail makes every read fail from the start;
+/// loadsFailAfterSave lets the first write land and fails every read after it:
+/// a change that was stored and a refresh that then cannot read.
 private actor SettingsWindowState: StateStore {
     let trail: SettingsWindowTrail
     private var stored: HelperState
+    private var loadsFail: Bool
+    private let loadsFailAfterSave: Bool
 
-    init(trail: SettingsWindowTrail, state: HelperState) {
+    init(trail: SettingsWindowTrail, state: HelperState, loadsFail: Bool = false, loadsFailAfterSave: Bool = false) {
         self.trail = trail
         stored = state
+        self.loadsFail = loadsFail
+        self.loadsFailAfterSave = loadsFailAfterSave
     }
 
     func load() async throws -> HelperState {
-        stored
+        if loadsFail {
+            throw SettingsWindowLoadFailure.unreadable
+        }
+        return stored
     }
 
     func save(_ state: HelperState) async throws {
         trail.saved(state)
         stored = state
+        if loadsFailAfterSave {
+            loadsFail = true
+        }
     }
 }
 
@@ -133,11 +150,18 @@ private func makeSettingsController(
     confirm: SettingsWindowConfirm,
     removeAlert: SettingsWindowRemoveAlert,
     ownerRefuses: Bool = false,
-    touchIDUsable: Bool = true
+    touchIDUsable: Bool = true,
+    loadsFail: Bool = false,
+    loadsFailAfterSave: Bool = false
 ) -> SettingsWindowController {
     let session = SettingsSession(
         owner: SettingsWindowOwner(trail: trail, shouldRefuse: ownerRefuses),
-        state: SettingsWindowState(trail: trail, state: state),
+        state: SettingsWindowState(
+            trail: trail,
+            state: state,
+            loadsFail: loadsFail,
+            loadsFailAfterSave: loadsFailAfterSave
+        ),
         remover: SettingsWindowRemover(trail: trail)
     )
     let model = SettingsModel(
@@ -339,21 +363,25 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertEqual(controller.floorPopUp.titleOfSelectedItem, "None (default)")
     }
 
-    /// The warning line is on screen only when the model says so: a floor, no
-    /// usable Touch ID and the opt-in off. The view decides nothing itself.
+    /// The warning line is on screen only when the model says so: a configured
+    /// helper, a floor, no usable Touch ID and the opt-in off. The view decides
+    /// nothing itself.
     @MainActor
     func testFloorWarningLineShowsOnlyInTheStatedCondition() async throws {
         try Self.requireWindowSession()
-        let cases: [(floor: TierFloor?, optIn: Bool, touchID: Bool, shown: Bool)] = [
-            (.escalation, false, false, true),
-            (.reversible, false, false, true),
-            (nil, false, false, false),
-            (.escalation, true, false, false),
-            (.escalation, false, true, false),
+        let cases: [(configured: Bool, floor: TierFloor?, optIn: Bool, touchID: Bool, shown: Bool)] = [
+            (true, .escalation, false, false, true),
+            (true, .reversible, false, false, true),
+            (false, .escalation, false, false, false),
+            (false, .reversible, false, false, false),
+            (true, nil, false, false, false),
+            (true, .escalation, true, false, false),
+            (true, .escalation, false, true, false),
         ]
         for row in cases {
             let trail = SettingsWindowTrail()
             var state = HelperState()
+            state.configured = row.configured
             state.tierFloor = row.floor
             state.passwordAsPresence = row.optIn
             let controller = makeSettingsController(
@@ -365,7 +393,8 @@ final class SettingsWindowTests: XCTestCase {
             )
             await controller.show()
 
-            let context = "floor \(String(describing: row.floor)), opt-in \(row.optIn), Touch ID \(row.touchID)"
+            let context = "configured \(row.configured), floor \(String(describing: row.floor)), "
+                + "opt-in \(row.optIn), Touch ID \(row.touchID)"
             XCTAssertEqual(controller.floorWarningLabel.isHidden, !row.shown, context)
             XCTAssertEqual(
                 controller.floorWarningLabel.stringValue,
@@ -373,5 +402,81 @@ final class SettingsWindowTests: XCTestCase {
                 context
             )
         }
+    }
+
+    /// Round 9: a state that cannot be read on the first show is not drawn as
+    /// the defaults. The popup selects nothing and is off, the error line is
+    /// on screen, no warning shows, and a click that reaches the popup anyway
+    /// asks nothing and stores nothing.
+    @MainActor
+    func testUnreadableStateDisablesTheFloorPopUpAndSelectsNothing() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        var state = HelperState()
+        state.tierFloor = .reversible
+        let controller = makeSettingsController(
+            trail: trail,
+            state: state,
+            confirm: SettingsWindowConfirm(answer: true, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail),
+            touchIDUsable: false,
+            loadsFail: true
+        )
+
+        await controller.show()
+
+        XCTAssertFalse(controller.floorPopUp.isEnabled, "the floor popup is on over an unread state")
+        XCTAssertEqual(controller.floorPopUp.indexOfSelectedItem, -1, "the popup shows a floor nothing read")
+        XCTAssertNil(controller.floorPopUp.titleOfSelectedItem)
+        XCTAssertFalse(controller.stateErrorLabel.isHidden)
+        XCTAssertEqual(
+            controller.stateErrorLabel.stringValue,
+            "The settings could not be read. Close and reopen this window."
+        )
+        XCTAssertTrue(controller.floorWarningLabel.isHidden, "a warning was drawn from values nothing read")
+
+        controller.floorPopUp.selectItem(withTitle: "None (default)")
+        controller.floorPopUp.sendAction(controller.floorPopUp.action, to: controller.floorPopUp.target)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(trail.trail(), [], "a disabled popup asked the owner or saved a floor")
+    }
+
+    /// Round 9: the floor write is stored and the refresh after it cannot
+    /// read. The popup must not go back to the old floor as if it were
+    /// current: it shows nothing, is off, and the error line is up.
+    @MainActor
+    func testFloorWriteThenFailedRefreshDoesNotPutTheOldFloorBack() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        var state = HelperState()
+        state.tierFloor = .escalation
+        let controller = makeSettingsController(
+            trail: trail,
+            state: state,
+            confirm: SettingsWindowConfirm(answer: true, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail),
+            loadsFailAfterSave: true
+        )
+        await controller.show()
+        XCTAssertEqual(controller.floorPopUp.titleOfSelectedItem, "Escalation and irreversible")
+        XCTAssertTrue(controller.floorPopUp.isEnabled)
+        XCTAssertTrue(controller.stateErrorLabel.isHidden)
+
+        controller.floorPopUp.selectItem(withTitle: "Every change")
+        controller.floorPopUp.sendAction(controller.floorPopUp.action, to: controller.floorPopUp.target)
+        await settle { trail.lastSaved()?.tierFloor == .reversible && !controller.floorPopUp.isEnabled }
+
+        XCTAssertEqual(trail.lastSaved()?.tierFloor, .reversible, "the write did not land")
+        XCTAssertEqual(controller.floorPopUp.indexOfSelectedItem, -1, "the popup shows a floor nothing read")
+        XCTAssertNotEqual(
+            controller.floorPopUp.titleOfSelectedItem,
+            "Escalation and irreversible",
+            "the popup went back to the old floor as if it were current"
+        )
+        XCTAssertFalse(controller.floorPopUp.isEnabled)
+        XCTAssertFalse(controller.stateErrorLabel.isHidden)
+        XCTAssertEqual(controller.stateErrorLabel.stringValue, SettingsModel.unreadableLine)
+        XCTAssertEqual(controller.model.message, SettingsModel.floorMessage(.everyChange))
     }
 }

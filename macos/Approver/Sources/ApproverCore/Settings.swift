@@ -132,16 +132,21 @@ public actor SettingsSession {
         }
     }
 
+    /// current is what the settings window shows. configured is part of it
+    /// because the floor warning means something only for a configured helper:
+    /// before setup there are no approvals to refuse.
     public func current() async throws(SettingsError) -> (
         passwordAsPresence: Bool,
         changesEnabled: Bool,
-        tierFloor: TierFloor?
+        tierFloor: TierFloor?,
+        configured: Bool
     ) {
         let helper = try await load()
         return (
             passwordAsPresence: helper.passwordAsPresence,
             changesEnabled: !helper.killSwitch,
-            tierFloor: helper.tierFloor
+            tierFloor: helper.tierFloor,
+            configured: helper.configured
         )
     }
 
