@@ -138,6 +138,62 @@ private actor FakeRemover: Remover {
     }
 }
 
+/// One log shared by the ordered fakes below: what the owner's sheet and the
+/// state store did, in the order they did it.
+private final class OrderedEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+
+    func note(_ event: String) {
+        lock.withLock {
+            events.append(event)
+        }
+    }
+
+    func all() -> [String] {
+        lock.withLock {
+            events
+        }
+    }
+}
+
+private struct OrderedOwner: OwnerAuthenticator {
+    let log: OrderedEvents
+    var failure: Error?
+
+    func authenticateOwner(reason: String) async throws {
+        log.note("owner")
+        if let failure { throw failure }
+    }
+}
+
+/// OrderedState records every load and save through the shared log. The
+/// default update the protocol supplies is one load then one save, so an
+/// update shows in the log as "load", "save".
+private actor OrderedState: StateStore {
+    private let log: OrderedEvents
+    private var stored: HelperState
+
+    init(log: OrderedEvents, state: HelperState) {
+        self.log = log
+        stored = state
+    }
+
+    func load() async throws -> HelperState {
+        log.note("load")
+        return stored
+    }
+
+    func save(_ state: HelperState) async throws {
+        log.note("save")
+        stored = state
+    }
+
+    func snapshot() -> HelperState {
+        stored
+    }
+}
+
 final class SettingsTests: XCTestCase {
     func testEnablingOptInAsksWithWarning() async throws {
         let owner = FakeOwner()
@@ -401,6 +457,27 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(saved.limits, initial.limits, "the limits were lost")
     }
 
+    // Remove resets the tier floor to none, through SettingsSession.remove()
+    // itself: a remove() that stopped leaving the tombstone, or a tombstone
+    // that stopped clearing the floor, leaves a floor in the stored state. The
+    // Remove alert says the floor is reset, and this is the test behind it.
+    func testRemoveLeavesNoTierFloorInTheStoredState() async throws {
+        for floor in [TierFloor.reversible, .escalation, .irreversible] {
+            var initial = HelperState()
+            initial.tierFloor = floor
+            let state = FakeSettingsState(initial)
+            let settings = SettingsSession(owner: FakeOwner(), state: state, remover: FakeRemover())
+
+            try await settings.remove()
+
+            let saved = await state.snapshot()
+            XCTAssertNil(saved.tierFloor, "the \(floor.rawValue) floor survived Remove")
+            XCTAssertFalse(saved.configured, "Remove did not leave the tombstone")
+            let current = try await settings.current()
+            XCTAssertNil(current.tierFloor, "the settings read still shows the \(floor.rawValue) floor after Remove")
+        }
+    }
+
     // A remover that fails leaves the state as it was, and the settings window
     // gets its own error. Edited for review 1, M-5: the error case is renamed
     // to removeIncomplete, because a remover that stopped part way has already
@@ -494,6 +571,53 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(saves, 1, "one update")
         let current = try await settings.current()
         XCTAssertEqual(current.tierFloor, .escalation)
+    }
+
+    // The sheet comes first and nothing is loaded before it: an actor that read
+    // the floor first could decide a move was a strengthening and skip the
+    // sheet. The log has the sheet, then the one update (a load and a save);
+    // a refused sheet leaves nothing after it, not even a load.
+    func testSetTierFloorLoadsNothingBeforeTheOwnerSheet() async throws {
+        let moves: [(from: TierFloor?, to: TierFloor?)] = [
+            (nil, .reversible), (.reversible, nil), (.escalation, .irreversible), (.irreversible, .escalation),
+        ]
+        for move in moves {
+            let label = "\(String(describing: move.from)) to \(String(describing: move.to))"
+            var initial = HelperState()
+            initial.tierFloor = move.from
+            let log = OrderedEvents()
+            let state = OrderedState(log: log, state: initial)
+            let settings = SettingsSession(owner: OrderedOwner(log: log), state: state, remover: FakeRemover())
+
+            try await settings.setTierFloor(move.to)
+
+            let events = log.all()
+            XCTAssertEqual(events.first, "owner", "\(label): something ran before the owner's sheet: \(events)")
+            XCTAssertEqual(events.filter { $0 == "owner" }.count, 1, "\(label): the sheet did not run exactly once")
+            XCTAssertEqual(
+                events,
+                ["owner", "load", "save"],
+                "\(label): the sheet, then one update, and no load before the sheet"
+            )
+            let saved = await state.snapshot()
+            XCTAssertEqual(saved.tierFloor, move.to, "\(label): the update did not store the floor")
+        }
+
+        var initial = HelperState()
+        initial.tierFloor = .escalation
+        let log = OrderedEvents()
+        let state = OrderedState(log: log, state: initial)
+        let refused = OrderedOwner(log: log, failure: SettingsTestError.authenticationFailed)
+        let settings = SettingsSession(owner: refused, state: state, remover: FakeRemover())
+        do {
+            try await settings.setTierFloor(nil)
+            XCTFail("a refused sheet changed the floor")
+        } catch {
+            XCTAssertEqual(error, .notAuthenticated)
+        }
+        XCTAssertEqual(log.all(), ["owner"], "a refused sheet is followed by a load or a save")
+        let saved = await state.snapshot()
+        XCTAssertEqual(saved.tierFloor, .escalation)
     }
 
     // The actor cannot tell a strengthening from a weakening before the sheet,

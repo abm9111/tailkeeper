@@ -863,6 +863,49 @@ final class PolicyTests: XCTestCase {
         }
     }
 
+    // The recheck refuses a floor that moved the minimum in either direction.
+    // The decision here was made under a floor that held the plan to presence;
+    // the owner then lowered the floor (to a weaker one the plan no longer
+    // meets, or to none) while the sheet was up, so the minimum the floor now
+    // gives is the caller's, not the one the decision stood on. A lowered
+    // floor that still holds the plan to presence changes nothing.
+    func testDecisionStandsRefusesAFloorLoweredSinceTheDecision() {
+        let plan = policyPlan(tier: "escalation")
+        let facts = policyFacts(tags: ["tag:a", "tag:b"])
+        let decidedUnderAFloor = DecisionBasis(
+            plan: plan,
+            facts: facts,
+            passwordAsPresence: false,
+            callerMinimum: .session,
+            minimum: .presence
+        )
+        var state = HelperState()
+        state.tierFloor = .reversible
+        XCTAssertNoThrow(
+            try state.requireDecisionStands(decidedUnderAFloor),
+            "the floor the decision stood on still holds"
+        )
+        state.tierFloor = .escalation
+        XCTAssertNoThrow(
+            try state.requireDecisionStands(decidedUnderAFloor),
+            "a lowered floor that still covers the plan leaves the minimum as it was"
+        )
+        state.tierFloor = .irreversible
+        XCTAssertThrowsError(
+            try state.requireDecisionStands(decidedUnderAFloor),
+            "a floor lowered past the plan's tier stood the decision"
+        ) { error in
+            XCTAssertEqual(error as? Refusal, .tierFloorRaised)
+        }
+        state.tierFloor = nil
+        XCTAssertThrowsError(
+            try state.requireDecisionStands(decidedUnderAFloor),
+            "a floor removed while the sheet was up stood the decision"
+        ) { error in
+            XCTAssertEqual(error as? Refusal, .tierFloorRaised)
+        }
+    }
+
     // The recheck applies the fresh floor to the same plan and the same facts:
     // a reversible-labelled plan that adds a tag meets an escalation floor
     // raised since the decision, so the approval refuses, where ranking by the

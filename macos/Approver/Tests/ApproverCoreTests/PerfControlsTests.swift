@@ -109,8 +109,9 @@ final class PerfControlsTests: XCTestCase {
     // Tailscale), it adds exactly one entry to a ledger that already holds
     // twenty-five, leaves those twenty-five as they were, and the saved state
     // grows by about one entry's encoding. The measurement is printed so the
-    // report can quote it; the bound only catches an entry that starts to
-    // carry more than it does today.
+    // report can quote it. Measured: 203 to 231 bytes per outcome (round 9);
+    // the bound of 256 leaves a margin of about 25 bytes, so an entry that
+    // starts to carry a new field of any real size fails it.
     func testP4EveryOutcomeAddsExactlyOneLedgerEntry() async throws {
         let scenarios: [(label: String, responses: [HTTPResponse], answer: ReviewAnswer, outcome: Outcome, ledger: String)] = [
             ("applied", ctlApplyResponses(), .approve, .applied, "applied"),
@@ -173,7 +174,7 @@ final class PerfControlsTests: XCTestCase {
 
             let grew = try JSONEncoder().encode(after).count - seededBytes
             print("P4 measured: the \(scenario.label) approval grew the saved state by \(grew) bytes")
-            XCTAssertLessThan(grew, 400, "the \(scenario.label) approval grew the saved state by \(grew) bytes")
+            XCTAssertLessThanOrEqual(grew, 256, "the \(scenario.label) approval grew the saved state by \(grew) bytes")
         }
     }
 }
