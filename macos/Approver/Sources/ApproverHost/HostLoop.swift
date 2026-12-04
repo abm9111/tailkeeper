@@ -287,8 +287,8 @@ public struct HostLoop: Sendable {
             return .epochTooOld
         case .storeFailed, .stateUnsaved, .undoIncomplete:
             return .stateUnsaved
-        case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .keysFailed, .testDenied,
-             .proofFailed, .alreadyConfigured, .inProgress, .cancelled:
+        case .badPaste, .notAuthenticated, .overScoped, .scopeMissing, .wrongScope, .tokenFailed,
+             .keysFailed, .testDenied, .proofFailed, .alreadyConfigured, .inProgress, .cancelled:
             return .notConfigured
         }
     }

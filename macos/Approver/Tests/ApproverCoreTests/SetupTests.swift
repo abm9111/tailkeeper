@@ -591,20 +591,51 @@ final class SetupTests: XCTestCase {
         XCTAssertEqual(log.recorded(), ["owner"])
     }
 
-    func testOverScopedRefusesAndStoresNothing() async throws {
-        for scope in ["devices:core devices:routes", nil, "devices:core:read"] {
-            let secrets = SetupSecrets()
-            let keys = SetupKeyMaker(proof: SetupProofKeys())
-            let session = makeSetupSession(
-                transport: SetupTransport([setupTokenResponse(scope: scope)]),
-                keys: keys,
-                secrets: secrets
-            )
-            let refusal = await runSetup(session)
-            XCTAssertEqual(refusal, .overScoped, "scope \(String(describing: scope)) was accepted")
-            let stored = await secrets.storedCredentials()
-            XCTAssertTrue(stored.isEmpty, "the secret was stored before the scope was checked")
-            XCTAssertEqual(keys.recordedBiometricFlags().count, 0, "a key was created before the scope was checked")
+    /// API-001: a scope answer that is not exactly devices:core is refused by
+    /// what it was. A scope that holds devices:core beside another item is
+    /// overScoped; an answer that names no scope (absent, empty, only
+    /// whitespace) is scopeMissing; every other mismatch, a narrower scope, an
+    /// unrelated one, or devices:core with stray whitespace and nothing more,
+    /// is wrongScope. Each is refused at the probe and at the narrowed grant,
+    /// and nothing is stored or created either way.
+    func testScopeRefusalsNameWhatHappenedAndStoreNothing() async throws {
+        let rows: [(scope: String?, expected: SetupRefusal)] = [
+            ("devices:core devices:routes", .overScoped),
+            ("devices:routes devices:core", .overScoped),
+            // A JSON escape: the answer carries a real tab between the two items.
+            ("devices:core\\tdevices:routes", .overScoped),
+            ("devices:core devices:core:read", .overScoped),
+            (nil, .scopeMissing),
+            ("", .scopeMissing),
+            ("  ", .scopeMissing),
+            ("devices:core:read", .wrongScope),
+            ("devices:routes", .wrongScope),
+            ("all", .wrongScope),
+            (" devices:core", .wrongScope),
+            ("devices:core ", .wrongScope),
+            ("devices:core devices:core", .wrongScope),
+            ("devices:corex devices:routes", .wrongScope),
+            ("Devices:Core", .wrongScope),
+        ]
+        for row in rows {
+            let label = row.scope.map { "scope \"\($0)\"" } ?? "no scope member"
+            for atProbe in [true, false] {
+                let secrets = SetupSecrets()
+                let keys = SetupKeyMaker(proof: SetupProofKeys())
+                let responses = atProbe
+                    ? [setupTokenResponse(scope: row.scope)]
+                    : [setupTokenResponse(scope: TailscaleClient.writeScope), setupTokenResponse(scope: row.scope)]
+                let transport = SetupTransport(responses)
+                let session = makeSetupSession(transport: transport, keys: keys, secrets: secrets)
+                let refusal = await runSetup(session)
+                let place = atProbe ? "at the probe" : "at the narrowed grant"
+                XCTAssertEqual(refusal, row.expected, "\(label) \(place) was refused as the wrong kind")
+                let sent = await transport.recorded()
+                XCTAssertEqual(sent.count, atProbe ? 1 : 2, "\(label) \(place): setup sent the wrong number of requests")
+                let stored = await secrets.storedCredentials()
+                XCTAssertTrue(stored.isEmpty, "\(label) \(place): the secret was stored before the scope was checked")
+                XCTAssertEqual(keys.recordedBiometricFlags().count, 0, "\(label) \(place): a key was created")
+            }
         }
     }
 
@@ -631,11 +662,15 @@ final class SetupTests: XCTestCase {
 
         // A probe whose own grant is missing or wider refuses before the
         // narrowed request is built.
-        for probeScope in [nil, "devices:core devices:routes"] {
+        let probeRows: [(scope: String?, expected: SetupRefusal)] = [
+            (nil, .scopeMissing),
+            ("devices:core devices:routes", .overScoped),
+        ]
+        for (probeScope, expected) in probeRows {
             let refused = SetupTransport([setupTokenResponse(scope: probeScope)])
             let refusedSession = makeSetupSession(transport: refused, secrets: SetupSecrets())
             let refusedRefusal = await runSetup(refusedSession)
-            XCTAssertEqual(refusedRefusal, .overScoped)
+            XCTAssertEqual(refusedRefusal, expected)
             let refusedRequests = await refused.recorded()
             XCTAssertEqual(refusedRequests.count, 1, "a refused probe still sent the narrowed request")
         }

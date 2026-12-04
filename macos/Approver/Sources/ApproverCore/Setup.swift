@@ -32,7 +32,14 @@ public protocol SecretWriter: Sendable {
 public enum SetupRefusal: Error, Equatable {
     case badPaste
     case notAuthenticated
+    /// The reported scope is not devices:core but contains it as an item and
+    /// names more: the client can do more than tailkeeper allows (API-001).
     case overScoped
+    /// The answer names no scope: the member is absent or empty (API-001).
+    case scopeMissing
+    /// Any other scope that is not exactly devices:core, such as a narrower
+    /// one or one that does not contain it (API-001).
+    case wrongScope
     case tokenFailed
     case storeFailed
     case keysFailed
@@ -139,10 +146,10 @@ public actor SetupSession {
         // live endpoint until slice 3's live item 6, so a missing scope member
         // refuses here and fails closed.
         let probe = try await requestScopeProbe(paste)
-        guard probe.scope == TailscaleClient.writeScope else { throw .overScoped }
+        try Self.checkScope(probe.scope)
         try Self.checkCancelled()
         let grant = try await requestGrant(body: body, paste: paste)
-        guard grant.scope == TailscaleClient.writeScope else { throw .overScoped }
+        try Self.checkScope(grant.scope)
 
         try Self.checkCancelled()
         // From the moment the store is called every failure — a thrown refusal
@@ -163,6 +170,22 @@ public actor SetupSession {
             }
             throw error
         }
+    }
+
+    /// checkScope accepts exactly devices:core and names every other answer
+    /// by what it was (API-001): no scope at all (absent, empty or only
+    /// whitespace) is scopeMissing; a scope that holds devices:core as one
+    /// whitespace-separated item beside at least one other item is
+    /// overScoped; anything else, including devices:core with stray
+    /// whitespace around it, is wrongScope.
+    private static func checkScope(_ reported: String?) throws(SetupRefusal) {
+        if reported == TailscaleClient.writeScope { return }
+        let items = (reported ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
+        if items.isEmpty { throw .scopeMissing }
+        if items.contains(TailscaleClient.writeScope), items.contains(where: { $0 != TailscaleClient.writeScope }) {
+            throw .overScoped
+        }
+        throw .wrongScope
     }
 
     /// checkCancelled turns a cancelled task into the cancelled refusal at

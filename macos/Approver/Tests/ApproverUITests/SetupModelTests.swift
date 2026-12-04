@@ -31,6 +31,8 @@ private enum SetupUIFault {
     case probeFails
     case grantFails
     case probeOverScoped
+    case probeScopeMissing
+    case probeWrongScope
     case storeFails
     case keysFail
     case testDenied
@@ -237,7 +239,13 @@ private actor SetupUIHTTP: Transport {
                 throw SetupUIFailure.refused
             }
             if case .probeOverScoped = fault {
-                return Self.tokenResponse(scope: "all")
+                return Self.tokenResponse(scope: "devices:core devices:routes")
+            }
+            if case .probeScopeMissing = fault {
+                return Self.tokenResponse(scope: nil)
+            }
+            if case .probeWrongScope = fault {
+                return Self.tokenResponse(scope: "devices:core:read")
             }
             return Self.tokenResponse(scope: TailscaleClient.writeScope)
         }
@@ -253,8 +261,12 @@ private actor SetupUIHTTP: Transport {
         calls >= 1
     }
 
-    private static func tokenResponse(scope: String) -> HTTPResponse {
-        let text = "{\"access_token\":\"fake-session-token\",\"scope\":\"" + scope + "\"}"
+    private static func tokenResponse(scope: String?) -> HTTPResponse {
+        var text = "{\"access_token\":\"fake-session-token\""
+        if let scope {
+            text += ",\"scope\":\"" + scope + "\""
+        }
+        text += "}"
         return HTTPResponse(status: 200, headers: [:], body: Array(text.utf8))
     }
 }
@@ -364,6 +376,55 @@ final class SetupModelTests: XCTestCase {
         XCTAssertEqual(seen.count, SetupMessage.allRefusals.count, "two setup refusals share one message")
     }
 
+    /// API-001: each scope refusal says what happened, in its own sentence,
+    /// and all three stay recoverable so the person can paste another client.
+    @MainActor
+    func testScopeRefusalsHaveTheirOwnMessagesAndStayRecoverable() {
+        XCTAssertEqual(
+            SetupMessage.text(for: .overScoped),
+            "This OAuth client can do more than tailkeeper allows. Create a client with only Devices: Core write."
+        )
+        XCTAssertEqual(
+            SetupMessage.text(for: .scopeMissing),
+            "Tailscale's answer did not say what this OAuth client may do. Nothing was stored."
+        )
+        XCTAssertEqual(
+            SetupMessage.text(for: .wrongScope),
+            "This OAuth client's scope is not exactly Devices: Core write. Create a client with only that scope."
+        )
+        for refusal in [SetupRefusal.overScoped, .scopeMissing, .wrongScope] {
+            XCTAssertTrue(SetupModel.isRecoverable(refusal), "\(refusal) ends the run instead of keeping the window up")
+            XCTAssertTrue(SetupMessage.allRefusals.contains(refusal), "\(refusal) is not in the message table")
+        }
+    }
+
+    /// The message the window shows is the refusal's own: a probe that names
+    /// no scope never reads "can do more than tailkeeper allows".
+    @MainActor
+    func testScopeRefusalsReachTheWindowMessage() async {
+        let pasteboard = RecordingPasteboard()
+        let rows: [(fault: SetupUIFault, refusal: SetupRefusal)] = [
+            (.probeOverScoped, .overScoped),
+            (.probeScopeMissing, .scopeMissing),
+            (.probeWrongScope, .wrongScope),
+        ]
+        for row in rows {
+            let model = makeSetupModel(
+                fault: row.fault,
+                body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
+                pasteboard: pasteboard
+            )
+            model.clientID = setupUIClientID
+            model.secret = setupUIPasteSecret
+
+            await model.setUp()
+
+            XCTAssertEqual(model.refusal, row.refusal)
+            XCTAssertEqual(model.message, SetupMessage.text(for: row.refusal), "\(row.refusal): the window showed another message")
+            XCTAssertFalse(model.finished, "\(row.refusal): the window closed instead of staying up for a retry")
+        }
+    }
+
     /// One row per refusal: the model records the refusal and the finished
     /// state the window runner waits on. A recoverable refusal keeps the
     /// window up (finished stays false) so the person can fix the paste, the
@@ -377,6 +438,8 @@ final class SetupModelTests: XCTestCase {
             (fault: .ownerRefuses, refusal: .notAuthenticated, finished: false, configured: false),
             (fault: .probeFails, refusal: .tokenFailed, finished: false, configured: false),
             (fault: .probeOverScoped, refusal: .overScoped, finished: false, configured: false),
+            (fault: .probeScopeMissing, refusal: .scopeMissing, finished: false, configured: false),
+            (fault: .probeWrongScope, refusal: .wrongScope, finished: false, configured: false),
             (fault: .storeFails, refusal: .storeFailed, finished: true, configured: false),
             (fault: .keysFail, refusal: .keysFailed, finished: true, configured: false),
             (fault: .testDenied, refusal: .testDenied, finished: false, configured: false),

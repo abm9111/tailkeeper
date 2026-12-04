@@ -366,6 +366,26 @@ final class HostLoopTests: XCTestCase {
         }
     }
 
+    /// API-001: the two scope refusals that split off overScoped travel under
+    /// the name overScoped already uses, so Go and the conformance corpus see
+    /// no new wire name.
+    func testScopeRefusalsMapToTheNameOverScopedUses() async throws {
+        for refusal in [SetupRefusal.overScoped, .scopeMissing, .wrongScope] {
+            let (host, peer) = try hostPair()
+            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
+
+            try handshake(peer)
+            try peer.write(Messages.setup(setupBody()), timeout: 1)
+            let reply = try peer.read(timeout: 1)
+            let decoded = try Messages.decodeResult(reply)
+            XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
+            XCTAssertEqual(decoded.refusal, "not_configured", "\(refusal) did not map to not_configured")
+            let exitCode = await code
+            XCTAssertEqual(exitCode, 0)
+        }
+    }
+
     /// The wire names of the state failures (review 2, I4 host side): both a
     /// store failure and an unsaved state travel as state_unsaved.
     func testStoreFailedAndStateUnsavedMapToStateUnsaved() async throws {

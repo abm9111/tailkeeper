@@ -88,8 +88,13 @@ final class ApiControlsTests: XCTestCase {
     // read-only scope or a wider one then refuses before anything is stored,
     // created or configured.
     func testA4NarrowedGrantWithoutTheExactScopeRefusesAndStoresNothing() async throws {
-        let narrowed: [String?] = [nil, "", "devices:core:read", "devices:core devices:routes"]
-        for scope in narrowed {
+        let narrowed: [(scope: String?, expected: SetupRefusal)] = [
+            (nil, .scopeMissing),
+            ("", .scopeMissing),
+            ("devices:core:read", .wrongScope),
+            ("devices:core devices:routes", .overScoped),
+        ]
+        for (scope, expected) in narrowed {
             let state = CtlSpyStateStore(ctlUnconfiguredState())
             let rig = CtlSetupRig(
                 responses: [
@@ -100,7 +105,7 @@ final class ApiControlsTests: XCTestCase {
             )
             let refusal = await rig.run()
             let label = scope.map { "scope \"\($0)\"" } ?? "no scope member"
-            XCTAssertEqual(refusal, .overScoped, "a narrowed grant with \(label) was accepted")
+            XCTAssertEqual(refusal, expected, "a narrowed grant with \(label) was accepted or misnamed")
             let requests = await rig.transport.recorded()
             XCTAssertEqual(requests.count, 2, "\(label): setup did not reach the narrowed request")
             let asks = await rig.owner.askCount()

@@ -27,7 +27,7 @@ public struct SystemPasteboard: PasteboardClearing {
 /// invents a sentence from an error's text.
 public enum SetupMessage {
     public static let allRefusals: [SetupRefusal] = [
-        .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .storeFailed,
+        .badPaste, .notAuthenticated, .overScoped, .scopeMissing, .wrongScope, .tokenFailed, .storeFailed,
         .keysFailed, .testDenied, .stateUnsaved, .epochTooOld,
         .alreadyConfigured, .proofFailed, .inProgress, .cancelled, .undoIncomplete,
     ]
@@ -40,6 +40,10 @@ public enum SetupMessage {
             return "This Mac's owner did not confirm setup. Nothing was stored."
         case .overScoped:
             return "This OAuth client can do more than tailkeeper allows. Create a client with only Devices: Core write."
+        case .scopeMissing:
+            return "Tailscale's answer did not say what this OAuth client may do. Nothing was stored."
+        case .wrongScope:
+            return "This OAuth client's scope is not exactly Devices: Core write. Create a client with only that scope."
         case .tokenFailed:
             return "Tailscale did not give a token for these tags. Check the client's tags."
         case .storeFailed:
@@ -160,7 +164,8 @@ public final class SetupModel {
     /// the test approval — from one that ends the run.
     public static func isRecoverable(_ refusal: SetupRefusal) -> Bool {
         switch refusal {
-        case .badPaste, .notAuthenticated, .overScoped, .tokenFailed, .testDenied, .proofFailed:
+        case .badPaste, .notAuthenticated, .overScoped, .scopeMissing, .wrongScope, .tokenFailed,
+             .testDenied, .proofFailed:
             return true
         case .storeFailed, .keysFailed, .stateUnsaved, .epochTooOld, .alreadyConfigured,
              .inProgress, .cancelled, .undoIncomplete:
