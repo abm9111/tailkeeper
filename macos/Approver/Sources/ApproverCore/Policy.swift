@@ -74,10 +74,12 @@ public enum Refusal: Error, Equatable {
     case wrongKeyClass
     case stateUnsaved
     case presenceUnavailable
-    /// tierFloorRaised is the owner raising the helper-side tier floor while
-    /// the approval sheet was up: the decision was made under a weaker minimum
-    /// than the helper now requires, so no write follows it. The wire carries
-    /// it as presence_unavailable; Go has no separate name for it.
+    /// tierFloorRaised is the owner changing the helper-side tier floor, in
+    /// either direction, between the decision and the write, so that the
+    /// minimum the floor now gives is not the one the decision was made under:
+    /// no write follows it. The case name is older than the rule and says
+    /// "raised"; a lowered floor refuses under it too. The wire carries it as
+    /// presence_unavailable; Go has no separate name for it.
     case tierFloorRaised
 }
 
@@ -216,8 +218,9 @@ extension HelperState {
     /// off, the helper is configured, an opt-in the decision used is still on
     /// (review 4, n-2), and the minimum the helper-side floor now gives is the
     /// one the decision was made under. No write happens under a floor
-    /// different from the one the decision stood on (round 7): a floor raised
-    /// while the sheet was up refuses with tierFloorRaised.
+    /// different from the one the decision stood on (round 7): a floor that
+    /// changed the minimum while the sheet was up, whether it was raised or
+    /// lowered, refuses with tierFloorRaised.
     func requireDecisionStands(_ basis: DecisionBasis) throws(Refusal) {
         guard !killSwitch else { throw .killSwitchOn }
         guard configured else { throw .notConfigured }
