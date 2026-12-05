@@ -96,9 +96,49 @@ public enum TierFloor: String, Codable, Equatable, Sendable {
     }
 }
 
+/// One approval public key the helper kept from setup (decision D1): the key
+/// class and the 65-byte X9.63 point, stored as {"class":"biometric|passcode",
+/// "x963":"<base64>"}. Approve hands these to Go before the plan, so Go can
+/// compare their hash with the one it pinned at setup. A class this build does
+/// not know, and bytes that are not base64, fail the decode (fail closed).
+public struct StoredPublicKey: Codable, Equatable, Sendable {
+    public let keyClass: KeyClass
+    public let x963: [UInt8]
+
+    private enum CodingKeys: String, CodingKey {
+        case keyClass = "class"
+        case x963
+    }
+
+    public init(keyClass: KeyClass, x963: [UInt8]) {
+        self.keyClass = keyClass
+        self.x963 = x963
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        keyClass = try container.decode(KeyClass.self, forKey: .keyClass)
+        let text = try container.decode(String.self, forKey: .x963)
+        guard let bytes = Data(base64Encoded: text) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .x963,
+                in: container,
+                debugDescription: "the public key is not base64"
+            )
+        }
+        x963 = Array(bytes)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(keyClass, forKey: .keyClass)
+        try container.encode(Data(x963).base64EncodedString(), forKey: .x963)
+    }
+}
+
 /// Everything the helper remembers across launches. Remove (tombstone) keeps all
-/// of it except `configured`, the opt-in and the tier floor, so a re-enrolled
-/// helper still refuses a plan it already ran.
+/// of it except `configured`, the opt-in, the tier floor and the public keys, so
+/// a re-enrolled helper still refuses a plan it already ran.
 public struct HelperState: Codable, Equatable, Sendable {
     public var ledger: [LedgerEntry]
     public var limits: Limits
@@ -113,6 +153,11 @@ public struct HelperState: Codable, Equatable, Sendable {
     /// lower it; only the settings window changes it, and every change asks
     /// the owner.
     public var tierFloor: TierFloor?
+    /// The approval public keys setup created (decision D1), in the order it
+    /// created them. Setup stores them in the same update that sets
+    /// `configured`; Remove and an epoch move clear them, because the Secure
+    /// Enclave keys they name are gone or do not move.
+    public var publicKeys: [StoredPublicKey]
 
     private enum CodingKeys: String, CodingKey {
         case ledger
@@ -122,6 +167,7 @@ public struct HelperState: Codable, Equatable, Sendable {
         case configured
         case passwordAsPresence
         case tierFloor
+        case publicKeys
     }
 
     public init() {
@@ -132,12 +178,15 @@ public struct HelperState: Codable, Equatable, Sendable {
         configured = true
         passwordAsPresence = false
         tierFloor = nil
+        publicKeys = []
     }
 
     /// A blob written before ruling S4 has no passwordAsPresence key: it loads
     /// as false, so an old Keychain entry keeps working. A blob written before
     /// the tier floor has no tierFloor key: it loads as nil. A tierFloor this
-    /// build does not know fails the decode (fail closed).
+    /// build does not know fails the decode (fail closed). A blob written
+    /// before the helper kept its public keys has no publicKeys key: it loads
+    /// as no keys.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ledger = try container.decode([LedgerEntry].self, forKey: .ledger)
@@ -147,11 +196,12 @@ public struct HelperState: Codable, Equatable, Sendable {
         configured = try container.decode(Bool.self, forKey: .configured)
         passwordAsPresence = try container.decodeIfPresent(Bool.self, forKey: .passwordAsPresence) ?? false
         tierFloor = try container.decodeIfPresent(TierFloor.self, forKey: .tierFloor)
+        publicKeys = try container.decodeIfPresent([StoredPublicKey].self, forKey: .publicKeys) ?? []
     }
 
-    /// The flag and the floor are always written, even when false or nil, so a
-    /// reader never has to guess whether an absent key means "before the field
-    /// existed".
+    /// The flag, the floor and the keys are always written, even when false, nil
+    /// or empty, so a reader never has to guess whether an absent key means
+    /// "before the field existed".
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(ledger, forKey: .ledger)
@@ -161,6 +211,7 @@ public struct HelperState: Codable, Equatable, Sendable {
         try container.encode(configured, forKey: .configured)
         try container.encode(passwordAsPresence, forKey: .passwordAsPresence)
         try container.encode(tierFloor, forKey: .tierFloor)
+        try container.encode(publicKeys, forKey: .publicKeys)
     }
 
     /// used reports a plan that ran or may have run: it must never be approved
@@ -198,10 +249,12 @@ public struct HelperState: Codable, Equatable, Sendable {
     /// owner chose for the removed helper, so it resets too (review 1, M-7):
     /// a new setup starts with the password-as-presence opt-in off. The tier
     /// floor is a setting of the removed helper in the same way, so it resets
-    /// to no floor.
+    /// to no floor. The public keys name Secure Enclave keys Remove deleted, so
+    /// they go too (decision D1): a removed helper hands Go no keys.
     public mutating func tombstone() {
         configured = false
         passwordAsPresence = false
         tierFloor = nil
+        publicKeys = []
     }
 }

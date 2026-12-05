@@ -204,7 +204,7 @@ public actor SetupSession {
     private func keyedSteps(epoch: Int, tailnetID: String) async throws(SetupRefusal) -> [(KeyClass, [UInt8])] {
         let created = try createKeys()
         try await proveKeys(tailnetID: tailnetID, created: created)
-        try await markConfigured(epoch: epoch, tailnetID: tailnetID)
+        try await markConfigured(epoch: epoch, tailnetID: tailnetID, created: created)
         return created
     }
 
@@ -332,13 +332,22 @@ public actor SetupSession {
     /// secret and the keys rather than leaving a configured-looking failure.
     /// The cancelled task is checked before the save, so a close that arrived
     /// during the proofs cannot configure a helper whose undo is next; once the
-    /// save succeeded the run is complete and reports its keys.
-    private func markConfigured(epoch: Int, tailnetID: String) async throws(SetupRefusal) {
+    /// save succeeded the run is complete and reports its keys. The created
+    /// public keys go into the same update (decision D1), so the state never
+    /// holds keys before every proof passed and never says configured without
+    /// them.
+    private func markConfigured(
+        epoch: Int,
+        tailnetID: String,
+        created: [(KeyClass, [UInt8])]
+    ) async throws(SetupRefusal) {
         try Self.checkCancelled()
+        let stored = created.map { StoredPublicKey(keyClass: $0.0, x963: $0.1) }
         do {
             try await state.update { helper in
                 helper.configured = true
                 helper.highestEpoch = max(helper.highestEpoch, min(epoch, securityEpoch))
+                helper.publicKeys = stored
             }
         } catch {
             throw .stateUnsaved
