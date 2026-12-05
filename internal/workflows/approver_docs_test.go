@@ -462,3 +462,81 @@ func TestTheThreatModelNamesThePinAndTheOrphanWindow(t *testing.T) {
 		}
 	}
 }
+
+// TestTheDocsRecordWhatTheFixRoundDecided holds what the plan review's fix round decided and
+// the docs must say (reviews R1-4, R2-5, R3-02 and R3-05, and the outcome rules of tasks 21
+// and 23): the table of what each end of a Touch ID approval does to the plan, the rule
+// that only the opening call or the closing server cancels a window, the descriptors a
+// parent can leak to the helper, the opt-in row's read of the audit log, re-planning after
+// a deny, the four test-only setters, the older helper and the corpus edition. The design
+// no longer promises that an identical request returns the denied plan.
+func TestTheDocsRecordWhatTheFixRoundDecided(t *testing.T) {
+	read := func(path string) string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	design := read("../../docs/design.md")
+	for _, want := range []string{
+		"**What the Touch ID route does with each end of an approval (S3a).**",
+		"A plan whose claim is *kept* is used",
+		"a kill switch turned on or an expiry reached while the person was answering cannot turn a write that landed into `outcome_unknown`",
+		"a cancel the helper did not answer within ten seconds",
+		"A call that joined an open window (a second `plan_apply`, or a second `setup_writes`) never cancels",
+		"After the opening call has answered `approval_pending`, no call can cancel the window",
+		"A plan's ID holds the second it was created",
+		"The `approver opt-in` row reads the newest 200 lines of the audit log",
+		"`audit.Tail` scans the whole log from its start",
+		"**Older helpers and the corpus.**",
+		"The conformance corpus that Go and the helper's parser both check is at edition 9",
+	} {
+		if !strings.Contains(design, want) {
+			t.Errorf("design.md does not say %q", want)
+		}
+	}
+	for _, row := range []string{
+		"| `applied` or `precondition_failed`, with the signature verified",
+		"| `failed` with a signature or a key class, verified, with a 4xx status |",
+		"| a write outcome whose signature does not verify",
+		"| `failed` with no signature and no key class |",
+		"| `denied` after the plan was sent |",
+		"| `denied` before the plan was sent |",
+		"| `refused` |",
+		"| `not_run` with a signature or a key class |",
+		"| `not_run` after Go's cancel |",
+		"| `not_run` with none of those |",
+		"| an error before the approve frame was written whole |",
+		"| an error, a closed channel or an expired wait after the plan was sent, including",
+	} {
+		if !strings.Contains(design, row) {
+			t.Errorf("design.md's outcome table has no row that starts %q", row)
+		}
+	}
+	if strings.Contains(design, "an identical request returns the denied plan for the rest of its TTL instead of prompting again") {
+		t.Error("design.md still promises that an identical request returns the denied plan")
+	}
+	threat := read("../../docs/threat-model.md")
+	for _, want := range []string{
+		"A parent descriptor without close-on-exec can reach the helper",
+		"closes every descriptor above 3",
+		"reads the last 200 lines of the audit log",
+		"the whole log is still read",
+		"After a deny, the same change can be planned again as a new plan",
+		"Four test-only setters sit in internal packages of the release binary",
+		"`app.SetTouchIDSupported`, `app.SetTeamIDReader`, `doctor.SetTouchIDSupported` and `doctor.SetBundleCheck`",
+		"What releases a plan and what keeps it",
+		"A helper built before S3a sends no public keys at all",
+		"The setup policy check is exact, transitive and fail-closed",
+		"The write tools and `plan_apply` count the Touch ID route only when `gate.approver` is pinned",
+	} {
+		if !strings.Contains(threat, want) {
+			t.Errorf("threat-model.md does not say %q", want)
+		}
+	}
+	if !strings.Contains(read("../../CHANGELOG.md"), "- Touch ID approver, slice 3a, after the plan review:") {
+		t.Error("CHANGELOG.md has no unreleased bullet for the slice 3a fix round")
+	}
+}
