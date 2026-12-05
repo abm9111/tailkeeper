@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -24,6 +25,21 @@ var clientBounded = approver.Timing{Hello: 2 * time.Second, ResultBound: 2 * tim
 
 // clientSetupTailnet is the made-up tailnet ID the setup tests send.
 const clientSetupTailnet = "T1234CNTRL"
+
+// oldHelperText is what a person reads when the helper is older than this tailkeeper or
+// was set up before it: what is wrong, then the way out. The error carries the first
+// part as its message and the second as its hint.
+const oldHelperText = "the Touch ID helper is older than this tailkeeper or was set up before it; " +
+	"update the helper app, then run Remove in its settings and setup_writes again"
+
+// clientCtx is a context that ends after ten seconds, or with the test, so a run that
+// waits on a helper gone quiet cannot outlast ten seconds.
+func clientCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(stop)
+	return ctx
+}
 
 // clientPair returns the two ends of one TCP loopback connection; both close when
 // the test ends.
@@ -483,7 +499,66 @@ func TestReadKeysRefusesAHelperThatClosesOrIsSilent(t *testing.T) {
 	silentGo, silentHelper := clientPair(t)
 	newClientPeer(t, silentHelper, (*clientPeer).drain)
 	_, _, err = approver.ReadKeys(silentGo, approver.Timing{Hello: 50 * time.Millisecond})
-	wantContains(t, err, tkerr.ApprovalDenied, "did not send its public keys in time")
+	wantContains(t, err, tkerr.ConfigInvalid, "older than this tailkeeper")
+}
+
+// An S2b helper, or one set up before S3a, answers hello and then waits for the plan:
+// it never sends its public keys. The run ends within the key wait, names the helper
+// as older, and has sent no byte of the plan.
+func TestHelperThatSendsNoKeysIsNamedAsOld(t *testing.T) {
+	goEnd, helperEnd := clientPair(t)
+	peer := newClientPeer(t, helperEnd, func(p *clientPeer) {
+		if p.greet() {
+			p.drain()
+		}
+	})
+	timing := approver.Timing{Hello: 300 * time.Millisecond, ResultBound: 2 * time.Second, CancelWait: 2 * time.Second}
+	started := time.Now()
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(nil), nil, timing)
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Errorf("the run took %v, want it to end within the key wait of %v", elapsed, timing.Hello)
+	}
+	e := wantCode(t, err, tkerr.ConfigInvalid)
+	if got := e.Message + "; " + e.Hint; got != oldHelperText {
+		t.Errorf("the error says %q, want %q", got, oldHelperText)
+	}
+	if report.ApproveSent || report.HasResult || report.Keys != nil {
+		t.Errorf("report = %+v, want nothing sent and no result", report)
+	}
+	_ = goEnd.Close()
+	peer.wait()
+	if got := peer.kinds(); !slices.Equal(got, []approver.Kind{approver.KindHello}) {
+		t.Fatalf("the helper received %v, want only Go's hello", got)
+	}
+}
+
+// An older helper answers a setup it could not finish with not_configured, so the
+// refusal that comes back from setup carries the same way out as a helper that sent
+// no keys: update, Remove, and setup_writes again, not setup_writes alone.
+func TestOldHelperNotConfiguredHint(t *testing.T) {
+	goEnd, helperEnd := clientPair(t)
+	refusal := clientResult(t, approver.ResultBody{Outcome: "refused", Refusal: "not_configured"})
+	newClientPeer(t, helperEnd, func(p *clientPeer) {
+		if !p.greet() {
+			return
+		}
+		if _, ok := p.read(); ok {
+			p.write(refusal)
+		}
+	})
+	body := approver.SetupBody{Tags: []string{"tag:ci"}, TailnetID: clientSetupTailnet}
+	report, err := approver.RunSetup(clientCtx(t), goEnd, body, nil, clientBounded)
+	if err != nil || !report.HasResult || report.Result.Refusal != "not_configured" {
+		t.Fatalf("RunSetup = %+v, %v, want the not_configured refusal", report, err)
+	}
+	e := wantCode(t, approver.RefusalError(report.Result), tkerr.ConfigInvalid)
+	_, wantHint, _ := strings.Cut(oldHelperText, "; ")
+	if e.Hint != wantHint {
+		t.Errorf("the hint is %q, want %q", e.Hint, wantHint)
+	}
+	if !strings.Contains(e.Message, "older build") {
+		t.Errorf("the message %q does not say an older build may be the cause", e.Message)
+	}
 }
 
 // R8: the approve frame follows the keys, and it carries this binary's epoch, the
@@ -505,7 +580,7 @@ func TestRunApproveSendsTheApproveBodyAfterTheKeys(t *testing.T) {
 			p.write(resultFrame)
 		}
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(keys), nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(keys), nil, clientBounded)
 	if err != nil {
 		t.Fatalf("RunApprove = %v, want the helper's result", err)
 	}
@@ -544,7 +619,7 @@ func TestRunApproveRefusesKeysThatAreNotPinned(t *testing.T) {
 			p.drain()
 		}
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, req, nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, req, nil, clientBounded)
 	_ = wantCode(t, err, tkerr.ApprovalDenied)
 	if report.ApproveSent || report.HasResult {
 		t.Fatalf("report = %+v, want nothing sent after the keys were refused", report)
@@ -569,7 +644,7 @@ func TestRunApproveRefusesAnEmptyPin(t *testing.T) {
 			p.drain()
 		}
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, req, nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, req, nil, clientBounded)
 	_ = wantCode(t, err, tkerr.ConfigInvalid)
 	if report.ApproveSent {
 		t.Fatal("the approve frame was sent with no pinned key hash")
@@ -594,7 +669,7 @@ func TestRunApproveRefusesAnApproveItCannotBuild(t *testing.T) {
 			p.drain()
 		}
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, req, nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, req, nil, clientBounded)
 	wantContains(t, err, tkerr.Internal, "min_assurance")
 	if report.ApproveSent {
 		t.Fatal("an approve frame the codec refused was sent")
@@ -611,7 +686,7 @@ func TestRunApproveReturnsAnEarlyBusyResult(t *testing.T) {
 	goEnd, helperEnd := clientPair(t)
 	busy := clientResult(t, approver.ResultBody{Outcome: "refused", Refusal: "busy"})
 	newClientPeer(t, helperEnd, func(p *clientPeer) { p.write(busy) })
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(nil), nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(nil), nil, clientBounded)
 	if err != nil {
 		t.Fatalf("RunApprove = %v, want the busy result", err)
 	}
@@ -629,7 +704,7 @@ func TestRunApproveReturnsARefusalInPlaceOfTheKeys(t *testing.T) {
 			p.write(refusal)
 		}
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(nil), nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(nil), nil, clientBounded)
 	if err != nil {
 		t.Fatalf("RunApprove = %v, want the refusal", err)
 	}
@@ -667,7 +742,7 @@ func TestRunApproveCancelSendsOneCancelAndWaitsForTheResult(t *testing.T) {
 	})
 	cancel := make(chan struct{})
 	clientCancelOnSignal(t, gotApprove, cancel)
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(keys), cancel, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(keys), cancel, clientBounded)
 	if err != nil {
 		t.Fatalf("RunApprove = %v, want the not_run result", err)
 	}
@@ -701,7 +776,7 @@ func TestRunApproveCancelWithNoAnswerTimesOut(t *testing.T) {
 	})
 	cancel := make(chan struct{})
 	clientCancelOnSignal(t, gotApprove, cancel)
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(keys), cancel, approver.Timing{CancelWait: 80 * time.Millisecond})
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(keys), cancel, approver.Timing{CancelWait: 80 * time.Millisecond})
 	if err != nil {
 		t.Fatalf("RunApprove = %v, want a timed-out report", err)
 	}
@@ -722,7 +797,7 @@ func TestRunApproveResultBoundTimesOut(t *testing.T) {
 		p.write(keysFrame)
 		p.drain()
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(keys), nil, approver.Timing{ResultBound: 80 * time.Millisecond})
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(keys), nil, approver.Timing{ResultBound: 80 * time.Millisecond})
 	if err != nil {
 		t.Fatalf("RunApprove = %v, want a timed-out report", err)
 	}
@@ -745,7 +820,7 @@ func TestRunApproveEOFAfterTheApproveFrameKeepsApproveSent(t *testing.T) {
 		p.read()
 		_ = p.conn.Close()
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(keys), nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(keys), nil, clientBounded)
 	wantContains(t, err, tkerr.Internal, "closed the connection before it sent a result")
 	if !report.ApproveSent || report.HasResult || report.TimedOut {
 		t.Fatalf("report = %+v, want the approve sent and no result", report)
@@ -766,7 +841,7 @@ func TestRunApproveRefusesAFrameThatIsNotAResult(t *testing.T) {
 			p.write(stray)
 		}
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(keys), nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(keys), nil, clientBounded)
 	wantContains(t, err, tkerr.Internal, "a result body was expected")
 	if !report.ApproveSent || report.HasResult {
 		t.Fatalf("report = %+v, want the approve sent and no result", report)
@@ -787,7 +862,7 @@ func TestRunApproveCancelBeforeTheApproveSendsNothing(t *testing.T) {
 	})
 	cancel := make(chan struct{})
 	close(cancel)
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(keys), cancel, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(keys), cancel, clientBounded)
 	if !errors.Is(err, approver.ErrCancelled) {
 		t.Fatalf("RunApprove error = %v, want ErrCancelled", err)
 	}
@@ -865,7 +940,7 @@ func TestRunApproveLeavesNoDeadlineOnTheConnection(t *testing.T) {
 		case <-time.After(5 * time.Second):
 		}
 	})
-	report, err := approver.RunApprove(context.Background(), goEnd, clientRequest(keys), nil, clientBounded)
+	report, err := approver.RunApprove(clientCtx(t), goEnd, clientRequest(keys), nil, clientBounded)
 	if err != nil || report.Result.Outcome != "denied" {
 		t.Fatalf("RunApprove = %+v, %v, want the denied result", report, err)
 	}
@@ -890,7 +965,7 @@ func TestRunSetupReturnsKeys(t *testing.T) {
 		}
 	})
 	body := approver.SetupBody{Tags: []string{"tag:ci", "tag:web"}, TailnetID: clientSetupTailnet}
-	report, err := approver.RunSetup(context.Background(), goEnd, body, nil, clientBounded)
+	report, err := approver.RunSetup(clientCtx(t), goEnd, body, nil, clientBounded)
 	if err != nil {
 		t.Fatalf("RunSetup = %v, want the keys", err)
 	}
@@ -921,7 +996,7 @@ func TestRunSetupReturnsARefusedResult(t *testing.T) {
 		}
 	})
 	body := approver.SetupBody{Tags: []string{"tag:ci"}, TailnetID: clientSetupTailnet}
-	report, err := approver.RunSetup(context.Background(), goEnd, body, nil, clientBounded)
+	report, err := approver.RunSetup(clientCtx(t), goEnd, body, nil, clientBounded)
 	if err != nil {
 		t.Fatalf("RunSetup = %v, want the refusal", err)
 	}
@@ -957,7 +1032,7 @@ func TestRunSetupCancel(t *testing.T) {
 	cancel := make(chan struct{})
 	clientCancelOnSignal(t, gotBody, cancel)
 	body := approver.SetupBody{Tags: []string{"tag:ci"}, TailnetID: clientSetupTailnet}
-	report, err := approver.RunSetup(context.Background(), goEnd, body, cancel, clientBounded)
+	report, err := approver.RunSetup(clientCtx(t), goEnd, body, cancel, clientBounded)
 	if err != nil {
 		t.Fatalf("RunSetup = %v, want the refusal", err)
 	}
@@ -977,7 +1052,7 @@ func TestRunSetupSendsNothingItShouldNot(t *testing.T) {
 	goEnd, helperEnd := clientPair(t)
 	peer := newClientPeer(t, helperEnd, (*clientPeer).drain)
 	bad := approver.SetupBody{Tags: []string{"ci"}, TailnetID: clientSetupTailnet}
-	report, err := approver.RunSetup(context.Background(), goEnd, bad, nil, clientBounded)
+	report, err := approver.RunSetup(clientCtx(t), goEnd, bad, nil, clientBounded)
 	wantContains(t, err, tkerr.Internal, "tag")
 	if report.BodySent {
 		t.Fatal("a setup body the codec refused was sent")
@@ -992,7 +1067,7 @@ func TestRunSetupSendsNothingItShouldNot(t *testing.T) {
 	busy := clientResult(t, approver.ResultBody{Outcome: "refused", Refusal: "busy"})
 	newClientPeer(t, busyHelper, func(p *clientPeer) { p.write(busy) })
 	good := approver.SetupBody{Tags: []string{"tag:ci"}, TailnetID: clientSetupTailnet}
-	report, err = approver.RunSetup(context.Background(), busyGo, good, nil, clientBounded)
+	report, err = approver.RunSetup(clientCtx(t), busyGo, good, nil, clientBounded)
 	if err != nil || !report.HasResult || report.Result.Refusal != "busy" || report.BodySent {
 		t.Fatalf("RunSetup = %+v, %v, want the busy result and no body", report, err)
 	}
@@ -1009,7 +1084,7 @@ func TestRunSetupCancelBeforeTheBodySendsNothing(t *testing.T) {
 	cancel := make(chan struct{})
 	close(cancel)
 	body := approver.SetupBody{Tags: []string{"tag:ci"}, TailnetID: clientSetupTailnet}
-	report, err := approver.RunSetup(context.Background(), goEnd, body, cancel, clientBounded)
+	report, err := approver.RunSetup(clientCtx(t), goEnd, body, cancel, clientBounded)
 	if !errors.Is(err, approver.ErrCancelled) || report.BodySent || report.CancelSent {
 		t.Fatalf("RunSetup = %+v, %v, want ErrCancelled and nothing sent", report, err)
 	}
@@ -1033,7 +1108,7 @@ func TestRunSetupRefusesAFrameThatIsNeitherKeysNorAResult(t *testing.T) {
 		}
 	})
 	body := approver.SetupBody{Tags: []string{"tag:ci"}, TailnetID: clientSetupTailnet}
-	report, err := approver.RunSetup(context.Background(), goEnd, body, nil, clientBounded)
+	report, err := approver.RunSetup(clientCtx(t), goEnd, body, nil, clientBounded)
 	wantContains(t, err, tkerr.Internal, "where its public keys or a result were expected")
 	if !report.BodySent {
 		t.Fatalf("report = %+v, want BodySent kept", report)

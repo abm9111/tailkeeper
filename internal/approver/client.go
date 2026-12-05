@@ -156,19 +156,32 @@ func Handshake(conn net.Conn, t Timing) (Hello, error) {
 	return Hello{}, wireError("the helper sent a " + string(frame.Kind) + " frame where hello was expected")
 }
 
+// oldHelperMessage and oldHelperHint are what a person reads when the helper sends no
+// public keys, or says not_configured for a setup, because it is older than this
+// tailkeeper or was set up before it: an S2b helper waits for the plan and never sends
+// keys, and a helper set up before S3a holds none. The way out is the same in both
+// cases, and it is not setup_writes alone, which an older helper refuses as already
+// configured.
+const (
+	oldHelperMessage = "the Touch ID helper is older than this tailkeeper or was set up before it"
+	oldHelperHint    = "update the helper app, then run Remove in its settings and setup_writes again"
+)
+
 // ReadKeys reads the frame the helper sends after its hello: its public keys, or a
 // result (a helper that is not configured says so instead). The keys are checked
-// by DecodePublicKeys; whether they are the pinned ones is CheckKeys' to say. No
-// deadline stays on the connection.
+// by DecodePublicKeys; whether they are the pinned ones is CheckKeys' to say. A
+// helper that stays silent for Timing.Hello is an older one (oldHelperMessage), a
+// config_invalid error. No deadline stays on the connection.
 func ReadKeys(conn net.Conn, t Timing) (keys []PinnedKey, early *ResultBody, err error) {
 	t = t.Resolved()
 	defer clearDeadlines(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(t.Hello))
 	frame, err := ReadFrame(conn)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return nil, nil, tkerr.Wrap(tkerr.ConfigInvalid, err, oldHelperMessage, oldHelperHint)
+	}
 	if err != nil {
-		return nil, nil, readFailure(err,
-			"the helper closed the connection before it sent its public keys",
-			"the helper did not send its public keys in time")
+		return nil, nil, readFailure(err, "the helper closed the connection before it sent its public keys", "")
 	}
 	switch frame.Kind {
 	case KindPublicKeys:

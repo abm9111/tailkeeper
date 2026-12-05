@@ -25,6 +25,10 @@ const stderrCap = 1024
 // exited, so a process it left holding the pipe cannot hold a session.
 const reapDelay = 2 * time.Second
 
+// defaultReapBound is how long Start waits for a helper it killed to be reaped. A
+// killed process ends at once, so reaching the bound means the kill did not work.
+const defaultReapBound = 5 * time.Second
+
 // setupHint is what a caller can do about a helper that is not set up for use.
 const setupHint = "run setup_writes to set up the Touch ID approver"
 
@@ -34,6 +38,7 @@ type execLauncher struct {
 	helperPath string
 	teamID     string
 	run        Runner
+	reapBound  time.Duration // the wait for a killed helper to be reaped; zero is defaultReapBound
 }
 
 // NewExecLauncher returns the macOS launcher for the helper at helperPath, signed
@@ -70,7 +75,9 @@ func (c *cappedBuffer) String() string {
 // symlink; the Team ID must make a requirement; the child gets the socket as
 // descriptor 3, an empty environment, "/" as its directory, no standard input or
 // output and a process group of its own; then codesign is asked about the child's
-// pid, and a failed check kills and reaps the child before it is refused.
+// pid, and a failed check kills and reaps the child before it is refused. The wait
+// for the kill is bounded: a child that outlives it is said so in the refusal, and
+// Start returns instead of waiting on it for good.
 func (l *execLauncher) Start(ctx context.Context, mode Mode) (*Process, error) {
 	if mode != ModeApprove && mode != ModeSetup {
 		return nil, tkerr.New(tkerr.Internal, "approver: the helper has no mode "+strconv.Quote(string(mode)), helperProtocolHint)
@@ -88,12 +95,48 @@ func (l *execLauncher) Start(ctx context.Context, mode Mode) (*Process, error) {
 		return nil, err
 	}
 	if err := CheckHelper(ctx, proc.PID, Expect{Requirement: requirement}, l.run); err != nil {
-		proc.Kill()
-		_, _ = proc.Wait()
-		_ = proc.Conn.Close()
-		return nil, err
+		return nil, refuseAfterKill(proc, err, l.reapLimit())
 	}
 	return proc, nil
+}
+
+// refuseAfterKill kills a helper that failed its check, waits at most bound for it to
+// be reaped, closes the connection and returns cause. When the helper outlived the
+// wait, the refusal says so, with cause's code and hint.
+func refuseAfterKill(proc *Process, cause error, bound time.Duration) error {
+	proc.Kill()
+	stopped := reaped(proc, bound)
+	_ = proc.Conn.Close()
+	if stopped {
+		return cause
+	}
+	refusal := tkerr.From(cause)
+	return tkerr.Wrap(refusal.Code, cause, refusal.Message+", and it did not stop when it was killed", refusal.Hint)
+}
+
+// reapLimit is the bound on the wait for a killed helper.
+func (l *execLauncher) reapLimit() time.Duration {
+	if l.reapBound > 0 {
+		return l.reapBound
+	}
+	return defaultReapBound
+}
+
+// reaped waits at most bound for proc to be reaped and reports whether it was.
+func reaped(proc *Process, bound time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		_, _ = proc.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // executable returns the helper's executable if the configured path can be run: it

@@ -4,6 +4,7 @@ package approver
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -21,6 +22,43 @@ import (
 
 // launchTeamID is the made-up Team ID the launcher tests use.
 const launchTeamID = "ABCDE12345"
+
+// launchBound is the longest any launcher test waits on a child: a helper that does
+// not do what the test expects fails the test in ten seconds, it never hangs it.
+const launchBound = 10 * time.Second
+
+// launchCtx is the context a test gives Start: it ends after launchBound, or with the
+// test.
+func launchCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, stop := context.WithTimeout(context.Background(), launchBound)
+	t.Cleanup(stop)
+	return ctx
+}
+
+// waitWithin reaps proc and returns its exit code, and ends the test when the child
+// has not ended within launchBound. It kills the child first, so the goroutine that
+// waits ends too.
+func waitWithin(t *testing.T, proc *Process) (exitCode int, err error) {
+	t.Helper()
+	type ended struct {
+		code int
+		err  error
+	}
+	done := make(chan ended, 1)
+	go func() {
+		code, waitErr := proc.Wait()
+		done <- ended{code, waitErr}
+	}()
+	select {
+	case e := <-done:
+		return e.code, e.err
+	case <-time.After(launchBound):
+		proc.Kill()
+		t.Fatalf("the helper, pid %d, did not end within %v", proc.PID, launchBound)
+		return 0, nil
+	}
+}
 
 // echoBuild holds the helperecho binary, built once for the whole test run.
 var echoBuild struct {
@@ -89,14 +127,26 @@ func echoLauncher(t *testing.T, run Runner) *execLauncher {
 // startEcho starts helperecho and registers its cleanup.
 func startEcho(t *testing.T, l *execLauncher, mode Mode) *Process {
 	t.Helper()
-	proc, err := l.Start(context.Background(), mode)
+	proc, err := l.Start(launchCtx(t), mode)
 	if err != nil {
 		t.Fatalf("Start(%s) = %v, want a started helper", mode, err)
 	}
 	t.Cleanup(func() {
 		proc.Kill()
-		_, _ = proc.Wait()
+		done := make(chan struct{})
+		go func() {
+			_, _ = proc.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(launchBound):
+			t.Errorf("the helper, pid %d, did not end within %v of being killed", proc.PID, launchBound)
+		}
 		_ = proc.Conn.Close()
+		if !pidGone(proc.PID) {
+			t.Errorf("the helper, pid %d, is still there after the test", proc.PID)
+		}
 	})
 	return proc
 }
@@ -185,7 +235,7 @@ func TestDarwinLauncherArgvIsExactlyTheMode(t *testing.T) {
 		}
 	}
 	run := &fakeRunner{}
-	if _, err := echoLauncher(t, run.run).Start(context.Background(), Mode("settings")); err == nil {
+	if _, err := echoLauncher(t, run.run).Start(launchCtx(t), Mode("settings")); err == nil {
 		t.Fatal("Start accepted a mode that is neither approve nor setup")
 	}
 	if len(run.calls) != 0 {
@@ -234,13 +284,21 @@ func TestDarwinLauncherChecksThePidBeforeWritingAnything(t *testing.T) {
 }
 
 // A helper that fails the check is killed and reaped before the refusal comes
-// back, and the flags are never read for it.
-func TestDarwinLauncherKillsAndRefusesAFailedCheck(t *testing.T) {
+// back, and the flags are never read for it. The launcher waits for the kill for
+// three seconds only: a launcher that no longer kills the child comes back after
+// that wait and says the helper did not stop, so this test fails in a few seconds
+// where it used to hang until the test binary's timeout.
+func TestLauncherKillsTheChildWhenTheCheckFails(t *testing.T) {
 	run := &fakeRunner{results: []runResult{{stderr: []byte("not satisfied\n"), exitCode: 3}}}
-	proc, err := echoLauncher(t, run.run).Start(context.Background(), ModeApprove)
+	l := echoLauncher(t, run.run)
+	l.reapBound = 3 * time.Second
+	proc, err := l.Start(launchCtx(t), ModeApprove)
 	e := requireCode(t, err, tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "not the signed tailkeeper helper") {
 		t.Fatalf("message %q does not name the unsigned helper", e.Message)
+	}
+	if strings.Contains(e.Message, "did not stop") {
+		t.Fatalf("message %q says the child outlived the kill", e.Message)
 	}
 	if proc != nil {
 		t.Fatal("Start returned a process for a helper that failed the check")
@@ -250,6 +308,47 @@ func TestDarwinLauncherKillsAndRefusesAFailedCheck(t *testing.T) {
 	}
 	if pid := firstPid(t, run.calls); !pidGone(pid) {
 		t.Fatalf("the refused helper, pid %d, is still there", pid)
+	}
+}
+
+// A helper that fails the check and stops when it is killed leaves the cause as it
+// was. One that outlives the bounded wait is refused with the same code and hint, and
+// the refusal says it did not stop. The connection is closed either way, and the
+// helper was killed once.
+func TestRefuseAfterKillSaysWhenTheHelperDidNotStop(t *testing.T) {
+	cause := tkerr.New(tkerr.ApprovalDenied, "that is not the signed tailkeeper helper", helperCheckHint)
+	for _, stops := range []bool{true, false} {
+		goEnd, helperEnd := net.Pipe()
+		defer func() { _ = helperEnd.Close() }()
+		release := make(chan struct{})
+		var kills int
+		proc := NewProcess(goEnd, 4242, func() {
+			kills++
+			if stops {
+				close(release)
+			}
+		}, func() (int, error) {
+			<-release
+			return -1, nil
+		})
+		err := refuseAfterKill(proc, cause, 100*time.Millisecond)
+		if kills != 1 {
+			t.Errorf("stops=%v: the helper was killed %d times, want once", stops, kills)
+		}
+		e := requireCode(t, err, tkerr.ApprovalDenied)
+		if e.Hint != cause.Hint {
+			t.Errorf("stops=%v: hint %q, want the cause's %q", stops, e.Hint, cause.Hint)
+		}
+		if said := strings.Contains(e.Message, "did not stop when it was killed"); said == stops {
+			t.Errorf("stops=%v: message %q, want it to say the helper did not stop exactly when it did not", stops, e.Message)
+		}
+		if !stops {
+			close(release)
+		}
+		_ = helperEnd.SetReadDeadline(time.Now().Add(launchBound))
+		if _, readErr := helperEnd.Read(make([]byte, 1)); !errors.Is(readErr, io.EOF) {
+			t.Errorf("stops=%v: the helper's end read %v, want the connection closed", stops, readErr)
+		}
 	}
 }
 
@@ -270,7 +369,7 @@ func TestDarwinLauncherRefusesAnAdHocHelperWithTheRealRunner(t *testing.T) {
 		calls = append(calls, recordedCall{path: path, args: append([]string(nil), args...)})
 		return ExecRunner(ctx, path, args)
 	}
-	proc, err := l.Start(context.Background(), ModeApprove)
+	proc, err := l.Start(launchCtx(t), ModeApprove)
 	e := requireCode(t, err, tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "not the signed tailkeeper helper") {
 		t.Fatalf("message %q does not name the unsigned helper", e.Message)
@@ -312,7 +411,7 @@ func TestDarwinLauncherRefusesARelativePathAMissingExecutableAndASymlink(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			run := &fakeRunner{}
 			l := &execLauncher{helperPath: tc.path, teamID: launchTeamID, run: run.run}
-			proc, err := l.Start(context.Background(), ModeApprove)
+			proc, err := l.Start(launchCtx(t), ModeApprove)
 			e := requireCode(t, err, tc.code)
 			if !strings.Contains(e.Message, tc.said) {
 				t.Fatalf("message %q does not say %q", e.Message, tc.said)
@@ -333,7 +432,7 @@ func TestDarwinLauncherRefusesABadTeamID(t *testing.T) {
 	for _, teamID := range []string{"", "abcde12345", `ABCDE1234"`} {
 		run := &fakeRunner{}
 		l := &execLauncher{helperPath: bundle, teamID: teamID, run: run.run}
-		proc, err := l.Start(context.Background(), ModeApprove)
+		proc, err := l.Start(launchCtx(t), ModeApprove)
 		e := requireCode(t, err, tkerr.ConfigInvalid)
 		if !strings.Contains(e.Hint, "setup_writes") {
 			t.Fatalf("hint %q for Team ID %q does not point at setup_writes", e.Hint, teamID)
@@ -377,7 +476,7 @@ func TestDarwinLauncherCapturesTheHelpersStandardError(t *testing.T) {
 	proc := startEcho(t, echoLauncher(t, run.run), ModeApprove)
 	readReport(t, proc.Conn)
 	_ = proc.Conn.Close()
-	if code, err := proc.Wait(); code != 0 || err != nil {
+	if code, err := waitWithin(t, proc); code != 0 || err != nil {
 		t.Fatalf("Wait = %d, %v, want a clean exit when the channel closes", code, err)
 	}
 	got := proc.Stderr()
@@ -395,7 +494,7 @@ func TestDarwinLauncherCapsTheHelpersStandardError(t *testing.T) {
 	proc := startEcho(t, echoLauncher(t, run.run), ModeSetup)
 	readReport(t, proc.Conn)
 	_ = proc.Conn.Close()
-	if _, err := proc.Wait(); err != nil {
+	if _, err := waitWithin(t, proc); err != nil {
 		t.Fatalf("Wait = %v", err)
 	}
 	if got := proc.Stderr(); len(got) == 0 || len(got) > stderrCap {
@@ -410,7 +509,7 @@ func TestDarwinWaitReturnsTheHelpersExitCode(t *testing.T) {
 	run := &fakeRunner{results: passingResults(runtimeFlags)}
 	l := &execLauncher{helperPath: bundle, teamID: launchTeamID, run: run.run}
 	proc := startEcho(t, l, ModeApprove)
-	code, err := proc.Wait()
+	code, err := waitWithin(t, proc)
 	if code != 64 || err != nil {
 		t.Fatalf("Wait = %d, %v, want 64 and no error", code, err)
 	}
@@ -427,7 +526,7 @@ func TestDarwinLauncherRefusesAnExecutableThatCannotStart(t *testing.T) {
 	}
 	run := &fakeRunner{}
 	l := &execLauncher{helperPath: bundle, teamID: launchTeamID, run: run.run}
-	proc, err := l.Start(context.Background(), ModeApprove)
+	proc, err := l.Start(launchCtx(t), ModeApprove)
 	e := requireCode(t, err, tkerr.ApprovalDenied)
 	if !strings.Contains(e.Message, "could not be started") || proc != nil || len(run.calls) != 0 {
 		t.Fatalf("Start = %v, %v with %d codesign calls, want a refusal that says it could not be started", proc, e, len(run.calls))
@@ -438,7 +537,7 @@ func TestDarwinLauncherRefusesAnExecutableThatCannotStart(t *testing.T) {
 // second Kill is harmless.
 func TestDarwinKillReapsTheChild(t *testing.T) {
 	run := &fakeRunner{results: passingResults(runtimeFlags)}
-	proc, err := echoLauncher(t, run.run).Start(context.Background(), ModeApprove)
+	proc, err := echoLauncher(t, run.run).Start(launchCtx(t), ModeApprove)
 	if err != nil {
 		t.Fatalf("Start = %v", err)
 	}
@@ -446,7 +545,7 @@ func TestDarwinKillReapsTheChild(t *testing.T) {
 	readReport(t, proc.Conn)
 	proc.Kill()
 	proc.Kill()
-	code, err := proc.Wait()
+	code, err := waitWithin(t, proc)
 	if code != -1 || err != nil {
 		t.Fatalf("Wait after Kill = %d, %v, want -1 (a signal) and no error", code, err)
 	}

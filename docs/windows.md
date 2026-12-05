@@ -537,7 +537,7 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestDarwinLauncherPassesTheSocketAsDescriptorThree` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinLauncherArgvIsExactlyTheMode` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinLauncherChecksThePidBeforeWritingAnything` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
-- `TestDarwinLauncherKillsAndRefusesAFailedCheck` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestLauncherKillsTheChildWhenTheCheckFails` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinLauncherRefusesAnAdHocHelperWithTheRealRunner` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinLauncherRefusesARelativePathAMissingExecutableAndASymlink` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinLauncherRefusesABadTeamID` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
@@ -548,6 +548,7 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestDarwinWaitReturnsTheHelpersExitCode` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinLauncherRefusesAnExecutableThatCannotStart` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinKillReapsTheChild` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestRefuseAfterKillSaysWhenTheHelperDidNotStop` (`internal/approver`): the test runs the macOS helper launcher's kill-and-refuse step, which Windows does not have.
 - `TestDarwinCheckBundleAcceptsAHardenedFileByCdhash` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
 - `TestDarwinCheckBundleRefusesAFileChangedAfterSigning` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
 - `TestDarwinCheckBundleRefusesAnUnhardenedFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
