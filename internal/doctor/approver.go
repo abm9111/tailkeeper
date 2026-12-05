@@ -19,6 +19,23 @@ import (
 // touchIDSupported is whether this system can run the Touch ID helper. Tests replace it.
 var touchIDSupported = platform.TouchID
 
+// approverMacOnly is the approver row's reason on a system that cannot run the helper, and
+// the write credential row repeats it.
+const approverMacOnly = "the Touch ID approver works on macOS only"
+
+// approverBlock says why the Touch ID approver cannot be used on this system, in the words of
+// the approver row: it is the macOS helper, and a block that setup has not pinned has no keys
+// to check an approval against. It is empty when the approver can be used.
+func approverBlock(ap config.Approver) string {
+	switch {
+	case !touchIDSupported:
+		return approverMacOnly
+	case !ap.Pinned():
+		return "setup has not pinned the helper's Team ID and keys"
+	}
+	return ""
+}
+
 // bundleCheck verifies the helper app on disk without running it. Tests replace it, so
 // that none of them runs codesign.
 var bundleCheck = approver.CheckBundle
@@ -40,7 +57,7 @@ func approverCheck(ctx context.Context, r *Report, cfg config.Gate) {
 			"run setup_writes in Claude on a Mac to set up the Touch ID approver")
 		return
 	case !touchIDSupported:
-		r.add(name, NA, "the Touch ID approver works on macOS only", "approve plans with the SSH-signature approver (gate.allowedSigners)")
+		r.add(name, NA, approverMacOnly, "approve plans with the SSH-signature approver (gate.allowedSigners)")
 		return
 	}
 	path := ap.Path()

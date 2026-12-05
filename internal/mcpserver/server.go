@@ -101,8 +101,8 @@ var resources = []resourceDef{
 // New builds the server. It fails if any advertised tool's metadata cannot be
 // expressed exactly, for example an untrusted path missing from its schema.
 func New(a *app.App, o Options) (*mcp.Server, error) {
-	writeEnabled := writeCredentialConfigured(a)
-	list, err := a.Registry.ProfileWith(o.Profile, o.EnableAlpha, writeEnabled)
+	route := writeRouteOf(a)
+	list, err := a.Registry.ProfileWith(o.Profile, o.EnableAlpha, route.ok)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +119,7 @@ func New(a *app.App, o Options) (*mcp.Server, error) {
 		}
 	}
 	instructions := Instructions
-	if line := hiddenLine(hidden, o, writeEnabled); line != "" {
+	if line := hiddenLine(hidden, o, route); line != "" {
 		instructions += " " + line
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "tailkeeper", Version: version.Version},
@@ -154,7 +154,7 @@ func New(a *app.App, o Options) (*mcp.Server, error) {
 			}
 			if r, ok := req.(*mcp.CallToolRequest); ok && method == "tools/call" && r.Params != nil {
 				if t, ok := hiddenByName[r.Params.Name]; ok {
-					err := tkerr.New(tkerr.ToolHidden, t.Meta.Name+" is not advertised by this server: "+hiddenReason(t.Meta, o, writeEnabled),
+					err := tkerr.New(tkerr.ToolHidden, t.Meta.Name+" is not advertised by this server: "+hiddenReason(t.Meta, o, route),
 						"ask the owner to change that setting, or use an advertised tool")
 					h.record(t, requester("mcp", r.Session), time.Now(), nil, err, "")
 					return ErrorResult(err), nil
@@ -198,25 +198,39 @@ func closeApprovalWhenDone(ctx context.Context, a *app.App) {
 	context.AfterFunc(ctx, a.Approval.Close)
 }
 
-// writeCredentialConfigured reports whether the selected context can reach a write: it has
-// a write credential, or the gate names the Touch ID helper (ruling C2). Without either, the
-// MCP server hides write tools (design §7.1).
-func writeCredentialConfigured(a *app.App) bool {
+// writeRoute is whether the selected context can reach a write, and, when it cannot because
+// of a Touch ID approver the gate names, what is missing: setup has not pinned it, or this
+// system cannot run the helper (R3-03).
+type writeRoute struct {
+	ok  bool
+	gap string
+}
+
+// writeRouteOf reports whether the selected context can reach a write: it has a write
+// credential, or the gate names a Touch ID approver that setup has pinned on a system that
+// runs the helper (ruling C2, R3-03). Without either, the MCP server hides write tools
+// (design §7.1).
+func writeRouteOf(a *app.App) writeRoute {
 	if a == nil || a.Loaded == nil {
-		return false
+		return writeRoute{}
 	}
-	return a.Loaded.Config.WriteRoute(a.Context)
+	helperRuns := a.Env != nil && a.Env.TouchID
+	cfg := a.Loaded.Config
+	return writeRoute{ok: cfg.WriteRoute(a.Context, helperRuns), gap: cfg.Gate.ApproverGap(helperRuns)}
 }
 
 // hiddenReason says why a registered tool is not advertised, and what shows it.
-func hiddenReason(m registry.Meta, o Options, writeEnabled bool) string {
+func hiddenReason(m registry.Meta, o Options, route writeRoute) string {
 	if m.Setup && !platform.TouchID {
 		return "the Touch ID helper works on macOS only"
 	}
 	if !platform.Plans && (registry.IsWriteTier(m.Tier) || m.CoreOnly) {
 		return platform.PlansReason
 	}
-	if registry.IsWriteTier(m.Tier) && !writeEnabled {
+	if registry.IsWriteTier(m.Tier) && !route.ok && route.gap != "" {
+		return "the Touch ID approver cannot approve a change here: " + route.gap
+	}
+	if registry.IsWriteTier(m.Tier) && !route.ok {
 		return "no write route is configured for this context; add a write credential under credentials.write in the configuration, or on a Mac set up the Touch ID approver with setup_writes"
 	}
 	if m.Stage == registry.StageAlpha && !o.EnableAlpha {
@@ -230,13 +244,13 @@ func hiddenReason(m registry.Meta, o Options, writeEnabled bool) string {
 }
 
 // hiddenLine names the hidden tools for the instructions, grouped by reason.
-func hiddenLine(hidden []registry.Tool, o Options, writeEnabled bool) string {
+func hiddenLine(hidden []registry.Tool, o Options, route writeRoute) string {
 	if len(hidden) == 0 {
 		return ""
 	}
 	groups, order := map[string][]string{}, []string{}
 	for _, t := range hidden {
-		r := hiddenReason(t.Meta, o, writeEnabled)
+		r := hiddenReason(t.Meta, o, route)
 		if groups[r] == nil {
 			order = append(order, r)
 		}

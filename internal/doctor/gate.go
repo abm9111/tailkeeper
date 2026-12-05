@@ -78,7 +78,7 @@ func gateChecks(ctx context.Context, r *Report, a *app.App) {
 		keygenCheck(ctx, r, cfg.SSHKeygen)
 		allowedSignersCheck(r, cfg.AllowedSigners, write, cfg)
 	}
-	writeClassCheck(r, provider, write, touchID)
+	writeClassCheck(r, provider, write, cfg)
 	writeScopesCheck(ctx, r, a, provider, write, touchID)
 	killSwitchCheck(r, a.Loaded.Dirs.State)
 	plansDirCheck(r, a, cfg)
@@ -178,9 +178,15 @@ func sessionMinimum(cfg config.Gate) []string {
 
 // writeClassCheck reports the selected context's write credential. The provider
 // was validated at load; a value never leaves it, because this process resolves
-// none. With no provider and a Touch ID approver, the helper holds the credential.
-func writeClassCheck(r *Report, p config.Provider, ok, touchID bool) {
-	if !ok && touchID {
+// none. With no provider and a Touch ID approver, the helper holds the credential, but only
+// where it can run and setup has pinned it: otherwise the row is n/a with the approver
+// row's reason, never OK (R2-3).
+func writeClassCheck(r *Report, p config.Provider, ok bool, cfg config.Gate) {
+	if ap, touchID := cfg.TouchID(); !ok && touchID {
+		if why := approverBlock(ap); why != "" {
+			r.add("write credential", NA, why+", so the helper holds no write credential here", "run setup_writes in Claude on a Mac")
+			return
+		}
 		r.add("write credential", OK, "held by the Touch ID helper; it never reaches tailkeeper", "")
 		return
 	}

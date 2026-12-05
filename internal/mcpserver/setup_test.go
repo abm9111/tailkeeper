@@ -70,7 +70,7 @@ func TestHiddenReasonNamesMacForTheSetupTool(t *testing.T) {
 	if !ok {
 		t.Fatal("setup_writes is not registered")
 	}
-	reason := hiddenReason(setup.Meta, Options{Profile: "core"}, false)
+	reason := hiddenReason(setup.Meta, Options{Profile: "core"}, writeRoute{})
 	if !platform.TouchID {
 		if reason != "the Touch ID helper works on macOS only" {
 			t.Errorf("reason = %q, want it to say the helper works on macOS only", reason)

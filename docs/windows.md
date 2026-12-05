@@ -663,4 +663,7 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestTouchIDWriteThatFailsVerificationIsOutcomeUnknown` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
 - `TestPlannerRefusalNamesTheTouchIDRouteToo` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestHiddenReasonForAWriteToolNamesBothWriteRoutes` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlannerRefusesAnApproverThatCannotRunHere` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestUnpinnedApproverHidesTheWriteToolsButNotSetup` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestHiddenReasonNamesAnApproverThatCannotRun` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
 <!-- windows-excluded:end -->

@@ -531,10 +531,13 @@ func TestTouchIDSetupRefusalIsNamed(t *testing.T) {
 	}
 }
 
-// Where the helper cannot run, setup says so and starts nothing, and an App that has no
-// approval service refuses to apply a plan that needs one.
+// Where the helper cannot run, setup says so and starts nothing, the planner makes no plan
+// (R3-03: the approver is no write route there), and an App that has no approval service
+// refuses to apply a plan that needs one, such as a plan that was made where the helper runs
+// and is read again from a copied state directory.
 func TestTouchIDOffMacRefusesWithUnsupportedTarget(t *testing.T) {
 	rig := newTouchIDRig(t, helpertest.Approves, true)
+	planID := e2ePlan(t, rig.build()).PlanID
 	t.Cleanup(app.SetTouchIDSupported(false))
 	a := rig.build()
 	if a.Approval != nil {
@@ -547,7 +550,13 @@ func TestTouchIDOffMacRefusesWithUnsupportedTarget(t *testing.T) {
 	if got := e2eFailureOf(t, out, errOut); got.Error.Code != "unsupported_target" || !strings.Contains(got.Error.Message, "macOS") {
 		t.Errorf("setup error = %+v, want unsupported_target naming macOS", got.Error)
 	}
-	planID := e2ePlan(t, a).PlanID
+	code, out, errOut = e2eRun(a, "--json", "devices", "set-tags", e2eDevice, "--tags", e2eTags)
+	if code == 0 {
+		t.Fatal("a plan was made where the Touch ID approver cannot run")
+	}
+	if got := e2eFailureOf(t, out, errOut); got.Error.Code != "credential_class_disabled" || !strings.Contains(got.Error.Message, "macOS") {
+		t.Errorf("set-tags error = %+v, want credential_class_disabled naming macOS", got.Error)
+	}
 	code, out, errOut = e2eRun(a, "--json", "plan", "apply", planID)
 	if code == 0 {
 		t.Fatal("plan apply succeeded with no approval service")

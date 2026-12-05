@@ -169,6 +169,10 @@ type Env struct {
 	// ever read from a tool's input.
 	Context string
 	Tailnet string
+	// TouchID says whether this process can run the Touch ID helper. Build sets it where it
+	// makes the approval service, so a configuration that names the approver is a write route
+	// only where the helper can be started (R3-03).
+	TouchID bool
 	// Privacy names masked values and keys audit-log digests (spec §7.6); nil
 	// when no key was provided, and PrivacyErr then says why if one was malformed.
 	Privacy    *privacy.Key

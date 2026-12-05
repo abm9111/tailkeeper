@@ -26,12 +26,14 @@ const approverTeam = "ABCDE12345"
 var approverHash = "sha256:" + strings.Repeat("0", 64)
 
 // onlyTheApprover makes the context of env reach a write through the Touch ID approver and
-// nothing else: it drops the write provider and names no signer list.
+// nothing else: it drops the write provider, names no signer list, pins the approver and says
+// that the process can run the helper.
 func onlyTheApprover(env *registry.Env) {
 	cctx := env.Config.Config.Contexts["prod"]
 	cctx.Credentials.Write = nil
 	env.Config.Config.Contexts["prod"] = cctx
 	env.Config.Config.Gate.Approver = &config.Approver{Kind: config.KindTouchID, TeamID: approverTeam, KeySetHash: approverHash}
+	env.TouchID = true
 }
 
 // statusView is the part of plan_status's answer these tests read.

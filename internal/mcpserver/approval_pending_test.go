@@ -20,6 +20,8 @@ import (
 	"github.com/abm9111/tailkeeper/internal/approver/helpertest"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/platform"
+	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
 // pendingPlanID is the plan touchIDApp saves, and pendingTeam the made-up Team ID of its
@@ -108,7 +110,7 @@ func touchIDApp(t *testing.T, f *helpertest.Fake, clock *thirtySeconds) (*app.Ap
 	a.Approval = approval.New(o)
 	t.Cleanup(a.Approval.Close)
 	a.Env.Config, a.Env.Context, a.Env.Tailnet = a.Loaded, "test", apitest.Tailnet
-	a.Env.ApplyPlan, a.Env.ApprovalStatus = a.ApplyPlan, a.ApprovalStatusOf
+	a.Env.ApplyPlan, a.Env.ApprovalStatus, a.Env.TouchID = a.ApplyPlan, a.ApprovalStatusOf, true
 
 	st := plan.Store{Dir: plansDir}
 	now := time.Now().UTC()
@@ -253,14 +255,20 @@ func listed(t *testing.T, a *app.App, profile string) map[string]*mcp.Tool {
 	return out
 }
 
-// A configured Touch ID approver is a write route: the server advertises the write tool and
-// plan_apply with no write provider, in core and full and never in reads. Without the
-// approver, and without a provider, neither is advertised. plan_apply is annotated as the
-// write it is although it now waits on a person.
+// pinnedApprover is an approver block that setup has finished, with made-up pins.
+func pinnedApprover() *config.Approver {
+	return &config.Approver{Kind: config.KindTouchID, TeamID: pendingTeam, KeySetHash: "sha256:" + strings.Repeat("0", 64)}
+}
+
+// A configured Touch ID approver that setup pinned is a write route on a system that runs the
+// helper: the server advertises the write tool and plan_apply with no write provider, in core
+// and full and never in reads. Without the approver, and without a provider, neither is
+// advertised. plan_apply is annotated as the write it is although it now waits on a person.
 func TestWriteToolsAreAdvertisedWithOnlyAnApprover(t *testing.T) {
 	routes := func(block *config.Approver) *app.App {
 		a := newApp(t, nil)
 		a.Context = "test"
+		a.Env.TouchID = true
 		a.Loaded = &config.Loaded{Config: config.Config{
 			Contexts: map[string]config.Context{"test": {TailnetID: apitest.Tailnet,
 				Credentials: config.Credentials{Read: config.Provider{Provider: "env"}}}},
@@ -268,7 +276,7 @@ func TestWriteToolsAreAdvertisedWithOnlyAnApprover(t *testing.T) {
 		}}
 		return a
 	}
-	withApprover := routes(&config.Approver{Kind: config.KindTouchID})
+	withApprover := routes(pinnedApprover())
 	for _, profile := range []string{"core", "full"} {
 		tools := listed(t, withApprover, profile)
 		for _, name := range []string{"device_set_tags", "plan_apply", "plan_status"} {
@@ -293,5 +301,52 @@ func TestWriteToolsAreAdvertisedWithOnlyAnApprover(t *testing.T) {
 		if none[name] != nil {
 			t.Errorf("%s is advertised with neither an approver nor a write provider", name)
 		}
+	}
+}
+
+// An approver that cannot be a write route here leaves the write tools unadvertised, each with
+// the reason (R3-03): setup has not pinned it, or this system cannot run the helper. A call
+// to one is tool_hidden with that reason. setup_writes stays where it is advertised, on a Mac,
+// because it is how the pin is made.
+func TestUnpinnedApproverHidesTheWriteToolsButNotSetup(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		block  *config.Approver
+		runs   bool
+		reason string
+	}{
+		{"not pinned", &config.Approver{Kind: config.KindTouchID}, true, "run setup_writes on a Mac first"},
+		{"off macOS", pinnedApprover(), false, "the Touch ID helper runs on macOS only"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := newApp(t, nil)
+			a.Context = "test"
+			a.Env.TouchID = c.runs
+			a.Loaded = &config.Loaded{Config: config.Config{
+				Contexts: map[string]config.Context{"test": {TailnetID: apitest.Tailnet,
+					Credentials: config.Credentials{Read: config.Provider{Provider: "env"}}}},
+				Gate: config.Gate{Approver: c.block},
+			}}
+			tools := listed(t, a, "core")
+			for _, name := range []string{"device_set_tags", "plan_apply"} {
+				if tools[name] != nil {
+					t.Errorf("%s is advertised although the approver cannot be used here", name)
+				}
+			}
+			if tools["plan_status"] == nil {
+				t.Error("plan_status is not advertised: plan control stays in the core profile")
+			}
+			if want := platform.TouchID; (tools["setup_writes"] != nil) != want {
+				t.Errorf("setup_writes advertised = %v, want %v on this system", tools["setup_writes"] != nil, want)
+			}
+			cs := connect(t, a, Options{Profile: "core"})
+			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "plan_apply", Arguments: map[string]any{"planId": pendingPlanID}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.IsError || errorCode(t, res) != string(tkerr.ToolHidden) || !strings.Contains(text(res, 0), c.reason) {
+				t.Errorf("plan_apply = %s, want tool_hidden saying %q", text(res, 0), c.reason)
+			}
+		})
 	}
 }

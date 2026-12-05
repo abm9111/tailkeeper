@@ -69,10 +69,13 @@ func (g Gate) TouchID() (Approver, bool) {
 	return *g.Approver, true
 }
 
-// WriteRoute reports whether the context can reach a write: it has a write provider, or
-// the gate names the Touch ID helper. It is only a route. A block that setup has not
-// pinned is a route too, and the executor and doctor are the ones that refuse it.
-func (c Config) WriteRoute(contextName string) bool {
+// WriteRoute reports whether the context can reach a write from a process on a system that
+// runs the Touch ID helper (helperRuns) or does not: it has a write provider, or the gate
+// names a Touch ID approver that setup has pinned and this system can run. An approver that is
+// not pinned holds no keys to check an approval against, and one on a system with no helper
+// could never be asked, so a plan built for either could never be approved; ApproverGap says
+// which it is.
+func (c Config) WriteRoute(contextName string, helperRuns bool) bool {
 	ctx, ok := c.Contexts[contextName]
 	if !ok {
 		return false
@@ -80,8 +83,25 @@ func (c Config) WriteRoute(contextName string) bool {
 	if ctx.Credentials.Write != nil {
 		return true
 	}
-	_, touchID := c.Gate.TouchID()
-	return touchID
+	ap, touchID := c.Gate.TouchID()
+	return touchID && helperRuns && ap.Pinned()
+}
+
+// ApproverGap says why the gate's Touch ID approver is no write route here: the helper is a
+// macOS app, and an approver that setup has not pinned has no keys to check an approval
+// against. It is empty when the gate names no Touch ID approver and when the approver can be
+// used. The platform is named first, because setup cannot be run on a system with no helper.
+func (g Gate) ApproverGap(helperRuns bool) string {
+	ap, ok := g.TouchID()
+	switch {
+	case !ok:
+		return ""
+	case !helperRuns:
+		return "the Touch ID helper runs on macOS only"
+	case !ap.Pinned():
+		return "run setup_writes on a Mac first"
+	}
+	return ""
 }
 
 // beforeApproverRename is nil outside tests. A test that changes the file between the

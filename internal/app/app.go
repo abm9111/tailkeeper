@@ -195,7 +195,7 @@ func Build(ctx context.Context, o Options) (*App, error) {
 	a := &App{Registry: registry.New(), AuditReads: "metadata"}
 	tools.Register(a.Registry)
 	a.Env = &registry.Env{Now: o.Now, RecordObservation: a.RecordObservation, RecordPack: a.RecordPack, ApplyPlan: a.ApplyPlan,
-		ApprovalStatus: a.ApprovalStatusOf, SetupWrites: a.SetupWrites}
+		ApprovalStatus: a.ApprovalStatusOf, SetupWrites: a.SetupWrites, TouchID: touchIDSupported}
 	if touchIDSupported {
 		a.Approval = approval.New(approval.Options{NewLauncher: o.NewLauncher})
 	}

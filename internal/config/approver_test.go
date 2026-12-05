@@ -167,7 +167,8 @@ func TestApproverPinnedNeedsBothPins(t *testing.T) {
 	}
 }
 
-// A block with no pin is a route, not a ready approver: the executor and doctor check the pin.
+// A pinned block is a route on a system that runs the helper; a block with no pin is not
+// (R3-03), and a write provider is one either way.
 func TestWriteRouteAcceptsTheApprover(t *testing.T) {
 	writeProvider := `"credentials":{"read":{"provider":"env"},"write":{"provider":"oidc","clientId":"test-client-id"}}`
 	read := `"credentials":{"read":{"provider":"env"}}`
@@ -177,7 +178,7 @@ func TestWriteRouteAcceptsTheApprover(t *testing.T) {
 	}{
 		{"read only", `{"contexts":{"p":{"tailnetId":"T1234CNTRL",` + read + `}}}`, false},
 		{"write provider", `{"contexts":{"p":{"tailnetId":"T1234CNTRL",` + writeProvider + `}}}`, true},
-		{"approver with no pin", approverConfig(`{"approver":{"kind":"touchid"}}`), true},
+		{"approver with no pin", approverConfig(`{"approver":{"kind":"touchid"}}`), false},
 		{"pinned approver", approverConfig(`{"approver":{"kind":"touchid","teamId":"ABCDE12345","keySetHash":"` + testPin + `"}}`), true},
 		{"gate without approver", approverConfig(`{"minAssurance":{"escalation":"session"}}`), false},
 	} {
@@ -185,28 +186,92 @@ func TestWriteRouteAcceptsTheApprover(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if got := cfg.WriteRoute("p"); got != c.want {
+		if got := cfg.WriteRoute("p", true); got != c.want {
 			t.Errorf("%s: WriteRoute = %v, want %v", c.name, got, c.want)
 		}
 	}
 	forged := Config{Contexts: map[string]Context{"p": {}}, Gate: Gate{Approver: &Approver{Kind: "ssh"}}}
-	if forged.WriteRoute("p") {
+	if forged.WriteRoute("p", true) {
 		t.Error("an approver of another kind counted as a write route")
 	}
 }
 
 func TestWriteRouteNeedsTheContext(t *testing.T) {
-	cfg, err := Parse([]byte(approverConfig(`{"approver":{"kind":"touchid"}}`)))
+	cfg, err := Parse([]byte(approverConfig(`{"approver":{"kind":"touchid","teamId":"ABCDE12345","keySetHash":"` + testPin + `"}}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"", "q", "P"} {
-		if cfg.WriteRoute(name) {
+		if cfg.WriteRoute(name, true) {
 			t.Errorf("WriteRoute(%q) = true for a context that is not configured", name)
 		}
 	}
-	if !cfg.WriteRoute("p") {
+	if !cfg.WriteRoute("p", true) {
 		t.Error("WriteRoute(p) = false for the configured context")
+	}
+}
+
+// An approver counts as a write route only once setup has pinned it (R3-03): a block with no
+// pin holds no keys to check an approval against, so a plan could never be approved. The gap
+// says what is missing.
+func TestUnpinnedApproverIsNotAWriteRoute(t *testing.T) {
+	for _, c := range []struct {
+		name, block, gap string
+		want             bool
+	}{
+		{"no pin", `{"approver":{"kind":"touchid"}}`, "run setup_writes on a Mac first", false},
+		{"pinned", `{"approver":{"kind":"touchid","teamId":"ABCDE12345","keySetHash":"` + testPin + `"}}`, "", true},
+	} {
+		cfg, err := Parse([]byte(approverConfig(c.block)))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := cfg.WriteRoute("p", true); got != c.want {
+			t.Errorf("%s: WriteRoute = %v, want %v", c.name, got, c.want)
+		}
+		if got := cfg.Gate.ApproverGap(true); got != c.gap {
+			t.Errorf("%s: ApproverGap = %q, want %q", c.name, got, c.gap)
+		}
+	}
+}
+
+// A pinned approver is no write route on a system that cannot run the helper (R3-03): a
+// configuration kept in a shared dotfile loads on Linux and Windows, and plans built there
+// could never be approved. A write provider is still a route there, and a gate with no
+// approver has no gap to name.
+func TestApproverOffMacIsNotAWriteRoute(t *testing.T) {
+	pinned := `{"approver":{"kind":"touchid","teamId":"ABCDE12345","keySetHash":"` + testPin + `"}}`
+	cfg, err := Parse([]byte(approverConfig(pinned)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WriteRoute("p", false) {
+		t.Error("a pinned approver counted as a write route on a system that cannot run the helper")
+	}
+	if got, want := cfg.Gate.ApproverGap(false), "the Touch ID helper runs on macOS only"; got != want {
+		t.Errorf("ApproverGap = %q, want %q", got, want)
+	}
+	unpinned, err := Parse([]byte(approverConfig(`{"approver":{"kind":"touchid"}}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := unpinned.Gate.ApproverGap(false), "the Touch ID helper runs on macOS only"; got != want {
+		t.Errorf("ApproverGap of an unpinned block off macOS = %q, want %q: the platform comes first", got, want)
+	}
+	withWriter := `{"contexts":{"p":{"tailnetId":"T1234CNTRL","credentials":{"read":{"provider":"env"},"write":{"provider":"oidc","clientId":"test-client-id"}}}},"gate":` + pinned + `}`
+	both, err := Parse([]byte(withWriter))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !both.WriteRoute("p", false) {
+		t.Error("a write provider stopped being a write route because the approver cannot run here")
+	}
+	none, err := Parse([]byte(approverConfig(`{"minAssurance":{"escalation":"session"}}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := none.Gate.ApproverGap(false); got != "" {
+		t.Errorf("ApproverGap with no approver = %q, want none", got)
 	}
 }
 

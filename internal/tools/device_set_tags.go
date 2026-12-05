@@ -118,13 +118,26 @@ func userOwned(d deviceForPlan) bool {
 const statusApprovalPending = "approval_pending"
 
 // writeConfigured reports whether the named context can reach a write: it has a write
-// credential, or the gate names the Touch ID helper (ruling C2). A plan whose context has
-// neither could never run, so the planner refuses to make one.
+// credential, or the gate names a Touch ID approver that setup has pinned on a system that
+// runs the helper (ruling C2, R3-03). A plan whose context has neither could never run, so
+// the planner refuses to make one.
 func writeConfigured(env *registry.Env, contextName string) bool {
 	if env == nil || env.Config == nil {
 		return false
 	}
-	return env.Config.Config.WriteRoute(contextName)
+	return env.Config.Config.WriteRoute(contextName, env.TouchID)
+}
+
+// noWriteRouteMessage is why a context has no write route: it has no write credential and no
+// Touch ID approver, or its approver cannot approve a plan here and the gap says what is
+// missing.
+func noWriteRouteMessage(env *registry.Env) string {
+	if env != nil && env.Config != nil {
+		if gap := env.Config.Config.Gate.ApproverGap(env.TouchID); gap != "" {
+			return "the Touch ID approver cannot approve a plan here (" + gap + ") and the selected context has no write credential, so it cannot build a plan that will run"
+		}
+	}
+	return "the selected context has no write credential and no Touch ID approver, so it cannot build a plan that will run"
 }
 
 // planStore is the plans directory of the loaded configuration.
@@ -171,7 +184,7 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 	}
 	if !writeConfigured(env, ctxName) {
 		return registry.PlanReceipt{}, tkerr.New(tkerr.CredentialClassDisabled,
-			"the selected context has no write credential and no Touch ID approver, so it cannot build a plan that will run",
+			noWriteRouteMessage(env),
 			"configure the context's write provider as exec or oidc, or on a Mac set up the Touch ID approver with setup_writes")
 	}
 	desired, err := normalizeTags(in.Tags)

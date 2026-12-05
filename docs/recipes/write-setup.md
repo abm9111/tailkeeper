@@ -77,7 +77,7 @@ A file with no `sk-` key still works: every approval then carries `session` assu
 
 - `ssh-keygen`: the OpenSSH version it found, or a failure naming the path it looked for.
 - `allowed_signers`: whether the file loads, every line's namespaces, and a warning when no key is hardware-backed.
-- `write credential`: the configured provider, or that writes are off.
+- `write credential`: the configured provider, that the pinned Touch ID helper holds it, or that writes are off; with a Touch ID approver that cannot run here (off macOS, or not pinned yet) the row is n/a and gives the approver row's reason.
 - `write scopes`: for an `oidc` client, the scopes and tags its key record holds; anything beyond `devices:core` and `tag:tailkeeper` is a warning. An `exec` provider keeps the client ID out of the parent process, so the row says what the client should hold instead.
 - `kill switch`: whether `DISABLED` is present.
 - `plans directory`: that the directory and its files are private (mode 0700 and 0600).

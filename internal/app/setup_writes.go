@@ -174,27 +174,33 @@ func (a *App) checkLivePolicy(ctx context.Context, tags []string) error {
 const maxNamed = 5
 
 // checkSetupPolicy refuses a policy that does not give tag:tailkeeper exactly the chosen
-// tags (ruling C8, decision D7): every chosen tag must have a tagOwners entry that lists
-// tag:tailkeeper, tag:tailkeeper must have an entry of its own, and no tag that was not
-// chosen may list it. The error names each problem and gives the tagOwners entries that would
+// tags (ruling C8, decision D7, R3-04). Tag names are compared exactly as Tailscale stores
+// them, and anything the check cannot model is refused: a spelling of tag:tailkeeper or of a
+// chosen tag that differs only in letter case. Ownership is followed through tags: a tag
+// whose owners list a tag that tag:tailkeeper owns is owned too, and the tags
+// tag:tailkeeper owns must be the chosen ones and no others. tag:tailkeeper must have an
+// entry of its own. The error names each problem and gives the tagOwners entries that would
 // put it right. A group that lists tag:tailkeeper is not followed: the check is of the
 // policy as it is now.
 func checkSetupPolicy(owners map[string][]string, tags []string) error {
 	var problems, lines []string
+	if variants := caseVariants(owners, tags); len(variants) > 0 {
+		problems = append(problems, "the policy has "+named(variants)+", which differs from a tag tailkeeper checks only in letter case; tailkeeper cannot tell whether Tailscale reads them as one tag")
+	}
+	owned := ownedTags(owners)
 	for _, tag := range tags {
-		listed, ok := owners[tag]
-		if ok && slices.Contains(listed, tailkeeperTag) {
+		if _, ok := owned[tag]; ok {
 			continue
 		}
 		problems = append(problems, "the policy does not let "+tailkeeperTag+" own "+tag)
-		lines = append(lines, ownersLine(tag, append(slices.Clone(listed), tailkeeperTag)))
+		lines = append(lines, ownersLine(tag, append(slices.Clone(owners[tag]), tailkeeperTag)))
 	}
 	if _, ok := owners[tailkeeperTag]; !ok {
 		problems = append(problems, tailkeeperTag+" has no tagOwners entry of its own")
 		lines = append(lines, ownersLine(tailkeeperTag, []string{"autogroup:admin"}))
 	}
-	extra := ownedOutside(owners, tags)
-	if len(extra) > 0 {
+	direct, nested, cuts := ownedBeyond(owned, tags)
+	if extra := slices.Concat(direct, nested); len(extra) > 0 {
 		problems = append(problems, tailkeeperTag+" also owns "+named(extra)+", which were not chosen")
 	}
 	if len(problems) == 0 {
@@ -204,8 +210,11 @@ func checkSetupPolicy(owners map[string][]string, tags []string) error {
 	if len(lines) > 0 {
 		hint = append(hint, "in the policy's tagOwners section have these entries (an entry that exists keeps its owners and gains "+tailkeeperTag+"): "+strings.Join(lines, " "))
 	}
-	if len(extra) > 0 {
-		hint = append(hint, "remove "+tailkeeperTag+" from the owners of "+named(extra)+", or choose them too")
+	if len(direct) > 0 {
+		hint = append(hint, "remove "+tailkeeperTag+" from the owners of "+named(direct)+", or choose them too")
+	}
+	if len(cuts) > 0 {
+		hint = append(hint, "remove "+named(cuts)+", or choose them too")
 	}
 	hint = append(hint, "then run setup_writes again; the policy is checked as it is now, and a group that lists "+tailkeeperTag+" can change later")
 	return tkerr.New(tkerr.ValidationFailed, "the policy does not match the tags chosen: "+strings.Join(problems, "; "), strings.Join(hint, ". "))
@@ -221,14 +230,84 @@ func ownersLine(tag string, owners []string) string {
 	return strconv.Quote(tag) + ": [" + strings.Join(quoted, ", ") + "],"
 }
 
-// ownedOutside lists the tags, other than tag:tailkeeper and the chosen ones, whose owners
-// include tag:tailkeeper, sorted.
-func ownedOutside(owners map[string][]string, chosen []string) []string {
-	var out []string
-	for tag, listed := range owners {
-		if tag != tailkeeperTag && !slices.Contains(chosen, tag) && slices.Contains(listed, tailkeeperTag) {
-			out = append(out, tag)
+// ownedTags maps every tag that tag:tailkeeper owns in the policy to the owner it is reached
+// through. A tag that lists tag:tailkeeper among its owners is owned directly, with
+// tag:tailkeeper as the owner; a tag that lists a tag that is owned is owned through it, one
+// level at a time, so the owner recorded is on the shortest chain and the same policy always
+// gives the same answer. Owners that point at each other end the walk, because a tag is
+// reached once. tag:tailkeeper is not in the map.
+func ownedTags(owners map[string][]string) map[string]string {
+	names := make([]string, 0, len(owners))
+	for tag := range owners {
+		names = append(names, tag)
+	}
+	sort.Strings(names)
+	via := map[string]string{}
+	for frontier := []string{tailkeeperTag}; len(frontier) > 0; {
+		var next []string
+		for _, tag := range names {
+			if _, reached := via[tag]; reached || tag == tailkeeperTag {
+				continue
+			}
+			for _, from := range frontier {
+				if slices.Contains(owners[tag], from) {
+					via[tag] = from
+					next = append(next, tag)
+					break
+				}
+			}
 		}
+		frontier = next
+	}
+	return via
+}
+
+// ownedBeyond lists the owned tags that were not chosen, sorted, as names with a reason to
+// show. direct holds the tags tag:tailkeeper owns itself; nested holds those it owns through
+// another tag, each as "tag (through owner)"; cuts holds, for each nested tag, the owner entry
+// whose removal ends it, as "owner from the owners of tag".
+func ownedBeyond(owned map[string]string, chosen []string) (direct, nested, cuts []string) {
+	var names []string
+	for tag := range owned {
+		if !slices.Contains(chosen, tag) {
+			names = append(names, tag)
+		}
+	}
+	sort.Strings(names)
+	for _, tag := range names {
+		if owner := owned[tag]; owner == tailkeeperTag {
+			direct = append(direct, tag)
+		} else {
+			nested = append(nested, tag+" (through "+owner+")")
+			cuts = append(cuts, owner+" from the owners of "+tag)
+		}
+	}
+	return direct, nested, cuts
+}
+
+// caseVariants lists, sorted, the names in the policy's tagOwners, as entries and as owners,
+// that equal tag:tailkeeper or a chosen tag when letter case is ignored and are not the same
+// name. Tailscale stores a tag exactly as it is written, and the policy text does not say
+// whether it reads two spellings as one tag, so the check refuses what it cannot model.
+func caseVariants(owners map[string][]string, chosen []string) []string {
+	watched := append([]string{tailkeeperTag}, chosen...)
+	found := map[string]bool{}
+	consider := func(name string) {
+		for _, w := range watched {
+			if name != w && strings.EqualFold(name, w) {
+				found[name] = true
+			}
+		}
+	}
+	for tag, listed := range owners {
+		consider(tag)
+		for _, owner := range listed {
+			consider(owner)
+		}
+	}
+	out := make([]string, 0, len(found))
+	for name := range found {
+		out = append(out, name)
 	}
 	sort.Strings(out)
 	return out

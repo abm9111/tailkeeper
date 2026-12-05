@@ -410,3 +410,37 @@ func TestAnApproverBesideSignersKeepsTheSSHRows(t *testing.T) {
 		t.Errorf("write credential = %+v, want the provider's row", c)
 	}
 }
+
+// The write credential row agrees with the approver row (R2-3): where the approver cannot run,
+// the helper holds no write credential for this process, so the row is n/a with the approver's
+// own reason and is never OK. A shared dotfile configuration with gate.approver on Linux used to
+// read "held by the Touch ID helper" there.
+func TestDoctorWriteCredentialRowIsNAOffMac(t *testing.T) {
+	withFakeSSHVersion(t, fakeVersion, nil)
+	calls := withTouchID(t, false, nil)
+	g := newGateFixture(t)
+	g.approverOnly(pinnedApprover(helperApp(t)))
+	r := g.run()
+	const reason = "the Touch ID approver works on macOS only"
+	if c := checkOf(t, r, "write credential"); c.Status != NA || !strings.Contains(c.Detail, reason) || strings.Contains(c.Detail, "held by") {
+		t.Errorf("write credential = %+v, want n/a with the approver row's reason and no claim that the helper holds it", c)
+	}
+	if c := checkOf(t, r, "approver"); c.Status != NA || !strings.Contains(c.Detail, reason) {
+		t.Errorf("approver = %+v, want the reason the write credential row repeats", c)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("the bundle check ran off macOS: %+v", *calls)
+	}
+}
+
+// The same row on a Mac where setup has not pinned the helper: n/a, naming setup, not OK.
+func TestDoctorWriteCredentialRowIsNAForAnUnpinnedApprover(t *testing.T) {
+	withFakeSSHVersion(t, fakeVersion, nil)
+	withTouchID(t, true, nil)
+	g := newGateFixture(t)
+	g.approverOnly(&config.Approver{Kind: config.KindTouchID, HelperPath: helperApp(t)})
+	c := checkOf(t, g.run(), "write credential")
+	if c.Status != NA || !strings.Contains(c.Detail, "setup has not pinned") || strings.Contains(c.Detail, "held by") {
+		t.Errorf("write credential = %+v, want n/a saying setup has not pinned the helper", c)
+	}
+}
