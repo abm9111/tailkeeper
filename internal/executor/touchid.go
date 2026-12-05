@@ -100,7 +100,7 @@ func applyTouchID(ctx context.Context, a App, st plan.Store, p plan.Plan, ap con
 		ExplainerModelled: len(p.Steps) > 0 && p.Steps[0].Tool == "device_set_tags",
 	}, run.finalize)
 	if err != nil {
-		return plan.Plan{}, errors.Join(err, st.ReleaseUsed(p.ID))
+		return plan.Plan{}, run.released(err)
 	}
 	return waitForApproval(ctx, session, p, pendingAfter)
 }
@@ -129,10 +129,10 @@ type touchIDRun struct {
 }
 
 // finalize is the session's Finalize. A result that reports a write is checked and
-// recorded; every other end is noWrite's.
+// recorded; every other end is noWrite's (touchid_outcome.go).
 func (r touchIDRun) finalize(rep approver.ApproveReport, runErr error) (plan.Plan, error) {
 	if runErr != nil || !rep.HasResult || !writeOutcome(rep.Result.Outcome) {
-		return plan.Plan{}, r.noWrite(rep, runErr)
+		return r.noWrite(rep, runErr)
 	}
 	now := time.Now()
 	approved, checkErr := approver.CheckResult(rep.Keys, r.p.ID, r.sealed, rep.Result, now)
@@ -148,8 +148,8 @@ func (r touchIDRun) finalize(rep approver.ApproveReport, runErr error) (plan.Pla
 }
 
 // writeOutcome reports whether a helper's outcome says the helper reached the write:
-// the four outcomes whose result carries the approval's signature. The claim of a
-// plan with one of them is never released.
+// applied, precondition_failed, failed and outcome_unknown. The claim of a plan with
+// one of them is never released.
 func writeOutcome(outcome string) bool {
 	switch outcome {
 	case "applied", "precondition_failed", "failed", "outcome_unknown":
@@ -181,10 +181,4 @@ func touchIDResult(r approver.ResultBody, checkErr error) plan.Result {
 	}
 	return plan.Result{Status: plan.StatusOutcomeUnknown, HTTPStatus: r.Status,
 		Detail: "outcome_unknown: the helper could not tell whether the change landed; read the device"}
-}
-
-// noWrite is the end of a session that reached no write. This build does not handle
-// it yet: the claim stays, which fails closed, and the error says so.
-func (r touchIDRun) noWrite(_ approver.ApproveReport, runErr error) error {
-	return tkerr.Wrap(tkerr.Internal, runErr, "the approval ended without a write, and this build does not handle that yet", "")
 }

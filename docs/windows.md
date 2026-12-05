@@ -575,4 +575,31 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestSignedPlanKeepsTheSSHRouteEvenWithAnApprover` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestApplyWithBlocksOnTheHelper` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestApplyPendingWithReturnsErrPendingAndALaterCallWaits` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDDeniedMarksThePlanDeniedAndAuditsDenied` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDDeniedMarkerFailureKeepsTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDDeniedPlanIsRefusedOnApplyAgainWithoutLaunching` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRefusedNamesTheRefusal` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDBusyHelperIsAPlainError` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDCancelledSessionLeavesThePlanPending` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDHelperBoundIsApprovalTimeout` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDApprovedNotRunIsUpstreamUnavailable` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDChannelFailureBeforeTheApproveFrameReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDClosedServiceAuditsNotRun` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDChannelFailureAfterTheApproveFrameIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDGoSideTimeoutKeepsTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDTimeoutAfterACancelIsReleased` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDCancelledOrRefusedPlanCanBeAppliedAgain` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDNoWriteOutcomesSaveNoResultFile` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDCancelBeforeThePlanIsSentSendsNothing` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestSSHRouteRefusesADeniedPlan` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestApplyWithRefusesADeniedPlanBeforeTheSignatureCheck` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestMarkDeniedWritesAPrivateMarker` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestMarkDeniedIsIdempotentAndRefusesAMalformedID` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestStateReportsDeniedAfterAResultAndBeforeUsed` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestStateResultWinsOverDenied` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestRemoveDeletesTheDeniedMarker` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestADeniedPlanIsNotCountedAsPending` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestNotRunAndDeniedAreNeverResultStatuses` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestMarkDeniedReportsAMarkerItCannotWrite` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestPlanStatusAndApplyReportADeniedPlan` (`internal/cli`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 <!-- windows-excluded:end -->

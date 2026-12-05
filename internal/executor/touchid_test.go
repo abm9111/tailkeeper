@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -732,5 +734,584 @@ func TestApplyPendingWithReturnsErrPendingAndALaterCallWaits(t *testing.T) {
 	}
 	if c.app.intents != 1 {
 		t.Errorf("intents = %d, want 1", c.app.intents)
+	}
+}
+
+// intentHook is the stub with a function that runs once the intent line is recorded,
+// so a test can change the plans directory after the claim was taken.
+type intentHook struct {
+	*touchIDStub
+	after func()
+}
+
+func (h intentHook) RecordIntent(p plan.Plan, a plan.Approval) (plan.IntentRecord, error) {
+	record, err := h.touchIDStub.RecordIntent(p, a)
+	h.after()
+	return record, err
+}
+
+// scriptedLauncher starts a helper that is a function on its end of a loopback pair,
+// for the answers the fake helper has no script for.
+type scriptedLauncher struct {
+	t      *testing.T
+	script func(conn net.Conn)
+}
+
+func (l scriptedLauncher) Start(context.Context, approver.Mode) (*approver.Process, error) {
+	goEnd, helperEnd := helpertest.Pair(l.t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.script(helperEnd)
+	}()
+	kill := func() { _ = helperEnd.Close() }
+	wait := func() (int, error) {
+		<-done
+		return 0, nil
+	}
+	return approver.NewProcess(goEnd, 4242, kill, wait), nil
+}
+
+// failedLauncher is a launcher that cannot start the helper.
+type failedLauncher struct{ err error }
+
+func (l failedLauncher) Start(context.Context, approver.Mode) (*approver.Process, error) {
+	return nil, l.err
+}
+
+// finish ends the helper's side the way the fake does: a graceful close, so a reset
+// cannot discard the result already written.
+func finish(conn net.Conn) {
+	if half, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = half.CloseWrite()
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	_, _ = io.Copy(io.Discard, conn)
+	_ = conn.Close()
+}
+
+// writeBody sends one frame whose body is body's canonical JSON.
+func writeBody(conn net.Conn, kind approver.Kind, body any) error {
+	raw, err := plan.Canonical(body)
+	if err != nil {
+		return err
+	}
+	return approver.WriteFrame(conn, approver.Frame{Kind: kind, Body: raw})
+}
+
+// helperBoundScript is a helper that greets, sends keys, reads the plan and answers
+// a bare not_run on its own: no signature, no key class, and Go has sent no cancel.
+// It is what the real helper does when its own bound runs out.
+func helperBoundScript(keys []approver.PinnedKey) func(net.Conn) {
+	return func(conn net.Conn) {
+		defer finish(conn)
+		if _, err := approver.ReadFrame(conn); err != nil {
+			return
+		}
+		hello, err := approver.NewHello()
+		if err != nil || approver.WriteFrame(conn, hello) != nil {
+			return
+		}
+		bodies := make([]approver.PublicKeyBody, len(keys))
+		for i, k := range keys {
+			bodies[i] = approver.PublicKeyBody(k)
+		}
+		if writeBody(conn, approver.KindPublicKeys, bodies) != nil {
+			return
+		}
+		if _, err := approver.ReadFrame(conn); err != nil {
+			return
+		}
+		_ = writeBody(conn, approver.KindResult, approver.ResultBody{Outcome: "not_run"})
+	}
+}
+
+// useService gives the case a service over launcher with the given timing, closed
+// when the test ends.
+func useService(t *testing.T, c touchIDCase, launcher approver.LauncherFactory, timing approver.Timing) {
+	t.Helper()
+	svc := approval.New(approval.Options{NewLauncher: launcher, Timing: timing})
+	t.Cleanup(svc.Close)
+	c.app.svc = svc
+}
+
+// requireNoResultFile fails the test when the plan has a result, in the store or as a
+// file: a no-write outcome saves none.
+func requireNoResultFile(t *testing.T, st plan.Store) {
+	t.Helper()
+	if results, err := st.LoadResult(touchIDPlanID); err == nil {
+		t.Errorf("the plan has the result %+v, want none", results)
+	}
+	if _, err := os.Lstat(filepath.Join(st.Dir, touchIDPlanID+".result.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a result file exists: %v", err)
+	}
+}
+
+// requireReleased checks what every no-write outcome except a deny leaves: the error's
+// code, the claim released, one not_run audit line, no result file, no denial, and the
+// plan pending again.
+func requireReleased(t *testing.T, c touchIDCase, err error, want tkerr.Code) {
+	t.Helper()
+	if code := codeOf(err); code != want {
+		t.Fatalf("err = %v, want %s", err, want)
+	}
+	if c.st.Used(touchIDPlanID) {
+		t.Error("the claim was kept for a plan nothing was written for")
+	}
+	if c.st.Denied(touchIDPlanID) {
+		t.Error("the plan is marked denied, and no person denied it")
+	}
+	if len(c.app.recorded) != 1 || c.app.recorded[0].Status != plan.StatusNotRun {
+		t.Errorf("recorded results = %+v, want one not_run line", c.app.recorded)
+	}
+	requireNoResultFile(t, c.st)
+	if state, stateErr := c.st.State(touchIDPlanID); stateErr != nil || state.Status != plan.StatusPending {
+		t.Errorf("State = %+v, %v, want pending", state, stateErr)
+	}
+}
+
+func TestTouchIDDeniedMarksThePlanDeniedAndAuditsDenied(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Denies, nil)
+	p, err := c.apply()
+	if code := codeOf(err); code != tkerr.ApprovalDenied {
+		t.Fatalf("err = %v, want approval_denied", err)
+	}
+	if len(p.Results) != 0 {
+		t.Errorf("results = %+v, want none: a deny is not a result", p.Results)
+	}
+	if !c.st.Denied(touchIDPlanID) {
+		t.Fatal("the plan is not marked denied")
+	}
+	marker := filepath.Join(c.st.Dir, touchIDPlanID+".denied")
+	if info, statErr := os.Lstat(marker); statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the marker at %s: %v, %v, want a 0600 file", marker, info, statErr)
+	}
+	if c.st.Used(touchIDPlanID) {
+		t.Error("the claim was kept after a deny: the marker, not the claim, refuses the plan")
+	}
+	if state, stateErr := c.st.State(touchIDPlanID); stateErr != nil || state.Status != plan.StatusDenied {
+		t.Errorf("State = %+v, %v, want denied", state, stateErr)
+	}
+	if len(c.app.recorded) != 1 || c.app.recorded[0].Status != plan.StatusDenied {
+		t.Errorf("recorded results = %+v, want one denied line", c.app.recorded)
+	}
+	if _, has := c.app.resultFields[0]["approver"]; has {
+		t.Errorf("the denied line names approver %v: nobody approved", c.app.resultFields[0]["approver"])
+	}
+	requireNoResultFile(t, c.st)
+}
+
+func TestTouchIDDeniedMarkerFailureKeepsTheClaim(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes a directory whose mode denies others")
+	}
+	c := newTouchIDCase(t, helpertest.Denies, nil)
+	t.Cleanup(func() { _ = os.Chmod(c.st.Dir, 0o700) })
+	hooked := intentHook{touchIDStub: c.app, after: func() {
+		if err := os.Chmod(c.st.Dir, 0o500); err != nil {
+			t.Errorf("make the plans directory read-only: %v", err)
+		}
+	}}
+	_, err := executor.ApplyWith(context.Background(), hooked, c.st, touchIDPlanID, nil)
+	if code := codeOf(err); code != tkerr.ApprovalDenied {
+		t.Fatalf("err = %v, want approval_denied", err)
+	}
+	if !c.st.Used(touchIDPlanID) {
+		t.Error("the claim was released although the denial could not be written: the plan could be applied again")
+	}
+	if c.st.Denied(touchIDPlanID) {
+		t.Error("a marker exists although the directory was read-only")
+	}
+	if len(c.app.recorded) != 1 || c.app.recorded[0].Status != plan.StatusDenied {
+		t.Errorf("recorded results = %+v, want one denied line", c.app.recorded)
+	}
+	if err := os.Chmod(c.st.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.apply()
+	if code := codeOf(err); code != tkerr.PlanUsed {
+		t.Errorf("apply again = %v, want plan_used from the claim that was kept", err)
+	}
+	if got := c.fake.Launches(); len(got) != 1 {
+		t.Errorf("launches = %v, want the one of the denied apply", got)
+	}
+}
+
+func TestTouchIDDeniedPlanIsRefusedOnApplyAgainWithoutLaunching(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Denies, nil)
+	if _, err := c.apply(); codeOf(err) != tkerr.ApprovalDenied {
+		t.Fatalf("first apply err = %v, want approval_denied", err)
+	}
+	_, err := c.apply()
+	if code := codeOf(err); code != tkerr.ApprovalDenied {
+		t.Fatalf("second apply err = %v, want approval_denied", err)
+	}
+	// A process that has never seen the session still refuses: the marker is a file.
+	restarted := newTouchIDStub(t, c.fake, nil)
+	_, err = executor.ApplyWith(context.Background(), restarted, c.st, touchIDPlanID, nil)
+	if code := codeOf(err); code != tkerr.ApprovalDenied {
+		t.Fatalf("apply after a restart err = %v, want approval_denied", err)
+	}
+	if got := c.fake.Launches(); len(got) != 1 {
+		t.Errorf("launches = %v, want the one of the denied apply", got)
+	}
+	if c.app.intents != 1 || restarted.intents != 0 {
+		t.Errorf("intents %d and %d, want 1 and 0: a denied plan records nothing again", c.app.intents, restarted.intents)
+	}
+}
+
+func TestTouchIDRefusedNamesTheRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		refusal   string
+		retry     int
+		code      tkerr.Code
+		message   string
+		wantRetry int
+	}{
+		{"rate_limited", 42, tkerr.WriteLimitExceeded, "ten minutes", 42},
+		{"suppressed_after_deny", 600, tkerr.WriteLimitExceeded, "someone denied a change a moment ago", 600},
+		{"precondition_drift", 0, tkerr.PreconditionFailed, "tags changed", 0},
+	} {
+		t.Run(tc.refusal, func(t *testing.T) {
+			c := newTouchIDCase(t, helpertest.RefusesApprove, func(f *helpertest.Fake) {
+				f.Refusal, f.RetryAfter = tc.refusal, tc.retry
+			})
+			_, err := c.apply()
+			requireReleased(t, c, err, tc.code)
+			e := tkerr.From(err)
+			if !strings.Contains(e.Message, tc.message) {
+				t.Errorf("message = %q, want it to say %q", e.Message, tc.message)
+			}
+			if e.RetryAfterSeconds != tc.wantRetry {
+				t.Errorf("retry after = %d s, want %d", e.RetryAfterSeconds, tc.wantRetry)
+			}
+		})
+	}
+}
+
+func TestTouchIDBusyHelperIsAPlainError(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Busy, nil)
+	p, err := c.apply()
+	requireReleased(t, c, err, tkerr.WriteLimitExceeded)
+	if !strings.Contains(tkerr.From(err).Message, "another approval window") {
+		t.Errorf("message = %q, want it to say another window is open", tkerr.From(err).Message)
+	}
+	if len(p.Results) != 0 {
+		t.Errorf("results = %+v, want none: a busy helper is an error, not a result", p.Results)
+	}
+}
+
+func TestTouchIDCancelledSessionLeavesThePlanPending(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Holds, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type applied struct {
+		p   plan.Plan
+		err error
+	}
+	done := make(chan applied, 1)
+	go func() {
+		p, err := executor.ApplyWith(ctx, c.app, c.st, touchIDPlanID, nil)
+		done <- applied{p, err}
+	}()
+	select {
+	case <-c.fake.ApproveReceived():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the helper never received the plan")
+	}
+	cancel()
+	var got applied
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ApplyWith did not return after its context ended")
+	}
+	requireReleased(t, c, got.err, tkerr.ApprovalDenied)
+	if !strings.Contains(tkerr.From(got.err).Message, "cancelled before anyone answered") {
+		t.Errorf("message = %q, want a cancel and not a deny", tkerr.From(got.err).Message)
+	}
+	cancels := 0
+	for _, frame := range c.fake.Received() {
+		if frame.Kind == approver.KindCancel {
+			cancels++
+		}
+	}
+	if cancels != 1 {
+		t.Errorf("the helper received %d cancel frames, want 1", cancels)
+	}
+}
+
+func TestTouchIDHelperBoundIsApprovalTimeout(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Approves, nil)
+	useService(t, c, func(string, string) approver.Launcher {
+		return scriptedLauncher{t: t, script: helperBoundScript(c.fake.Keys())}
+	}, touchIDTiming)
+	_, err := c.apply()
+	requireReleased(t, c, err, tkerr.ApprovalTimeout)
+}
+
+func TestTouchIDApprovedNotRunIsUpstreamUnavailable(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.ApprovedNotRun, nil)
+	p, err := c.apply()
+	requireReleased(t, c, err, tkerr.UpstreamUnavailable)
+	if !strings.Contains(tkerr.From(err).Message, "nothing was written") {
+		t.Errorf("message = %q, want it to say nothing was written", tkerr.From(err).Message)
+	}
+	if len(p.Results) != 0 {
+		t.Errorf("results = %+v, want none", p.Results)
+	}
+}
+
+func TestTouchIDChannelFailureBeforeTheApproveFrameReleasesTheClaim(t *testing.T) {
+	quick := approver.Timing{Hello: 100 * time.Millisecond, ResultBound: 30 * time.Second, CancelWait: 5 * time.Second}
+	t.Run("a helper that never answers hello", func(t *testing.T) {
+		c := newTouchIDCase(t, helpertest.Silent, nil)
+		useService(t, c, c.fake.Factory(), quick)
+		_, err := c.apply()
+		requireReleased(t, c, err, tkerr.ApprovalDenied)
+	})
+	t.Run("keys that are not the pinned ones", func(t *testing.T) {
+		c := newTouchIDCase(t, helpertest.WrongKeys, nil)
+		_, err := c.apply()
+		requireReleased(t, c, err, tkerr.ApprovalDenied)
+		select {
+		case <-c.fake.Finished():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the fake helper's session did not end")
+		}
+		for _, frame := range c.fake.Received() {
+			if frame.Kind == approver.KindApprove {
+				t.Error("the plan was sent to a helper whose keys are not the pinned ones")
+			}
+		}
+	})
+	t.Run("a helper that cannot be started", func(t *testing.T) {
+		c := newTouchIDCase(t, helpertest.Approves, nil)
+		launchErr := tkerr.New(tkerr.ConfigInvalid, "the helper is not where the configuration says", "")
+		useService(t, c, func(string, string) approver.Launcher { return failedLauncher{err: launchErr} }, touchIDTiming)
+		_, err := c.apply()
+		requireReleased(t, c, err, tkerr.ConfigInvalid)
+	})
+}
+
+func TestTouchIDClosedServiceAuditsNotRun(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Approves, nil)
+	c.app.svc.Close()
+	_, err := c.apply()
+	if code := codeOf(err); code != tkerr.Internal {
+		t.Fatalf("err = %v, want internal_error from a closed service", err)
+	}
+	if len(c.app.recorded) != 1 || c.app.recorded[0].Status != plan.StatusNotRun {
+		t.Errorf("recorded results = %+v, want the not_run line that pairs the intent", c.app.recorded)
+	}
+	if c.st.Used(touchIDPlanID) {
+		t.Error("the claim was kept although no helper was asked")
+	}
+}
+
+func TestTouchIDChannelFailureAfterTheApproveFrameIsOutcomeUnknown(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.ClosesAfterApprove, nil)
+	p, err := c.apply()
+	if code := codeOf(err); code != tkerr.OutcomeUnknown {
+		t.Fatalf("err = %v, want outcome_unknown", err)
+	}
+	if len(p.Results) != 1 || p.Results[0].Status != plan.StatusOutcomeUnknown {
+		t.Errorf("results = %+v, want one outcome_unknown result: the helper may have written", p.Results)
+	}
+	if !c.st.Used(touchIDPlanID) {
+		t.Error("the claim was released for a plan the helper may have written")
+	}
+	state, stateErr := c.st.State(touchIDPlanID)
+	if stateErr != nil || state.Status != plan.StatusOutcomeUnknown {
+		t.Errorf("State = %+v, %v, want the saved outcome_unknown", state, stateErr)
+	}
+	if len(c.app.recorded) != 1 || c.app.recorded[0].Status != plan.StatusOutcomeUnknown {
+		t.Errorf("recorded results = %+v, want one outcome_unknown line", c.app.recorded)
+	}
+	if _, has := c.app.resultFields[0]["approver"]; has {
+		t.Errorf("the line names approver %v: no signature was checked", c.app.resultFields[0]["approver"])
+	}
+}
+
+func TestTouchIDGoSideTimeoutKeepsTheClaim(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Holds, nil)
+	useService(t, c, c.fake.Factory(), approver.Timing{Hello: 5 * time.Second, ResultBound: 150 * time.Millisecond, CancelWait: 5 * time.Second})
+	p, err := c.apply()
+	if code := codeOf(err); code != tkerr.OutcomeUnknown {
+		t.Fatalf("err = %v, want outcome_unknown: Go stopped waiting, and the helper may still write", err)
+	}
+	if len(p.Results) != 1 || p.Results[0].Status != plan.StatusOutcomeUnknown {
+		t.Errorf("results = %+v, want one outcome_unknown result", p.Results)
+	}
+	if !c.st.Used(touchIDPlanID) {
+		t.Error("the claim was released for a plan the helper may have written")
+	}
+	if state, stateErr := c.st.State(touchIDPlanID); stateErr != nil || state.Status != plan.StatusOutcomeUnknown {
+		t.Errorf("State = %+v, %v, want the saved outcome_unknown", state, stateErr)
+	}
+}
+
+func TestTouchIDTimeoutAfterACancelIsReleased(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.IgnoresCancel, nil)
+	useService(t, c, c.fake.Factory(), approver.Timing{Hello: 5 * time.Second, ResultBound: 30 * time.Second, CancelWait: 150 * time.Millisecond})
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.apply()
+		done <- err
+	}()
+	select {
+	case <-c.fake.ApproveReceived():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the helper never received the plan")
+	}
+	session, ok := c.app.svc.LookupApprove(touchIDPlanID)
+	if !ok {
+		t.Fatal("the service has no session for the plan")
+	}
+	session.Cancel()
+	select {
+	case err := <-done:
+		requireReleased(t, c, err, tkerr.ApprovalTimeout)
+	case <-time.After(10 * time.Second):
+		t.Fatal("ApplyWith did not return after the cancel went unanswered")
+	}
+}
+
+func TestTouchIDCancelledOrRefusedPlanCanBeAppliedAgain(t *testing.T) {
+	t.Run("a refusal", func(t *testing.T) {
+		c := newTouchIDCase(t, helpertest.RefusesApprove, nil)
+		_, err := c.apply()
+		requireReleased(t, c, err, tkerr.WriteLimitExceeded)
+		<-c.fake.Finished()
+		c.fake.Behaviour = helpertest.Approves
+		p, err := c.apply()
+		if err != nil || plan.AppliedStatus(p) != plan.StatusApplied {
+			t.Fatalf("apply again = %+v, %v, want applied", p.Results, err)
+		}
+		if got := c.fake.Launches(); len(got) != 2 {
+			t.Errorf("launches = %v, want one for the refusal and one for the retry", got)
+		}
+	})
+	t.Run("a cancel", func(t *testing.T) {
+		c := newTouchIDCase(t, helpertest.Holds, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := executor.ApplyWith(ctx, c.app, c.st, touchIDPlanID, nil)
+			done <- err
+		}()
+		select {
+		case <-c.fake.ApproveReceived():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the helper never received the plan")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			requireReleased(t, c, err, tkerr.ApprovalDenied)
+		case <-time.After(10 * time.Second):
+			t.Fatal("ApplyWith did not return after its context ended")
+		}
+		<-c.fake.Finished()
+		c.fake.Behaviour = helpertest.Approves
+		p, err := c.apply()
+		if err != nil || plan.AppliedStatus(p) != plan.StatusApplied {
+			t.Fatalf("apply again = %+v, %v, want applied", p.Results, err)
+		}
+	})
+	t.Run("a deny does not", func(t *testing.T) {
+		c := newTouchIDCase(t, helpertest.Denies, nil)
+		if _, err := c.apply(); codeOf(err) != tkerr.ApprovalDenied {
+			t.Fatalf("first apply err = %v, want approval_denied", err)
+		}
+		<-c.fake.Finished()
+		c.fake.Behaviour = helpertest.Approves
+		_, err := c.apply()
+		if code := codeOf(err); code != tkerr.ApprovalDenied {
+			t.Fatalf("apply again err = %v, want approval_denied: a deny is final", err)
+		}
+		if got := c.fake.Launches(); len(got) != 1 {
+			t.Errorf("launches = %v, want only the denied one", got)
+		}
+	})
+}
+
+func TestTouchIDNoWriteOutcomesSaveNoResultFile(t *testing.T) {
+	for _, b := range []helpertest.Behaviour{
+		helpertest.Denies, helpertest.Busy, helpertest.NotConfigured, helpertest.RefusesApprove, helpertest.ApprovedNotRun,
+	} {
+		t.Run(string(b), func(t *testing.T) {
+			c := newTouchIDCase(t, b, nil)
+			p, err := c.apply()
+			if err == nil {
+				t.Fatalf("ApplyWith reported success for a %s helper", b)
+			}
+			if len(p.Results) != 0 {
+				t.Errorf("results = %+v, want none", p.Results)
+			}
+			requireNoResultFile(t, c.st)
+			if got := plan.AppliedStatus(p); got == plan.StatusApplied {
+				t.Errorf("the plan reads %s", got)
+			}
+			if c.st.Used(touchIDPlanID) {
+				t.Error("the claim was kept for a plan nothing was written for")
+			}
+			if len(c.app.recorded) != 1 || c.app.recorded[0].Status == plan.StatusApplied {
+				t.Errorf("recorded results = %+v, want one line that is not applied", c.app.recorded)
+			}
+		})
+	}
+}
+
+// gatedLauncher holds the helper's start until the gate closes, so a test can act on
+// the session before the helper has said anything.
+type gatedLauncher struct {
+	inner approver.Launcher
+	gate  <-chan struct{}
+}
+
+func (g gatedLauncher) Start(ctx context.Context, mode approver.Mode) (*approver.Process, error) {
+	<-g.gate
+	return g.inner.Start(ctx, mode)
+}
+
+func TestTouchIDCancelBeforeThePlanIsSentSendsNothing(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Approves, nil)
+	held := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(held) }) })
+	useService(t, c, func(path, team string) approver.Launcher {
+		return gatedLauncher{inner: c.fake.Factory()(path, team), gate: held}
+	}, touchIDTiming)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.apply()
+		done <- err
+	}()
+	var session *approval.Session[plan.Plan]
+	for deadline := time.Now().Add(5 * time.Second); session == nil; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the service never started a session")
+		}
+		if s, ok := c.app.svc.LookupApprove(touchIDPlanID); ok {
+			session = s
+		}
+	}
+	session.Cancel()
+	once.Do(func() { close(held) })
+	select {
+	case err := <-done:
+		requireReleased(t, c, err, tkerr.ApprovalDenied)
+		if !strings.Contains(tkerr.From(err).Message, "cancelled before anyone answered") {
+			t.Errorf("message = %q, want a cancel", tkerr.From(err).Message)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ApplyWith did not return after the cancel")
+	}
+	for _, frame := range c.fake.Received() {
+		if frame.Kind == approver.KindApprove {
+			t.Error("the plan was sent after the session was cancelled")
+		}
 	}
 }

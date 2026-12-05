@@ -67,8 +67,27 @@ func ApplyWith(ctx context.Context, a App, st plan.Store, id string, spawn Spawn
 	return ApplyPendingWith(ctx, a, st, id, 0, spawn)
 }
 
-// ApplyPendingWith applies a plan by the route its approval takes. A plan with a
-// signature beside it, or a gate with no Touch ID approver, takes the SSH route;
+// loadPlan is the start of every apply, whatever route the plan takes: it loads the plan,
+// checks that this process selected the plan's context, and refuses a plan a person denied
+// (ruling C14). A denied plan is refused before its signature or the helper is looked at.
+func loadPlan(a App, st plan.Store, id string) (plan.Plan, error) {
+	p, err := st.Load(id)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	if name := a.ContextName(); p.Context != name {
+		return plan.Plan{}, tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+name,
+			"select the plan's context and apply it again")
+	}
+	if st.Denied(id) {
+		return plan.Plan{}, deniedError(id)
+	}
+	return p, nil
+}
+
+// ApplyPendingWith applies a plan by the route its approval takes. A plan a person
+// denied is refused first, on either route (ruling C14). A plan with a signature
+// beside it, or a gate with no Touch ID approver, takes the SSH route;
 // a plan with no signature under a gate that names the helper takes the Touch ID
 // route (applyTouchID), where pendingAfter is how long to wait before the call
 // returns approval.ErrPending and the helper's session goes on (zero waits for as
@@ -85,13 +104,9 @@ func ApplyWith(ctx context.Context, a App, st plan.Store, id string, spawn Spawn
 // result, and a result file that cannot be written. The last one still writes the
 // result line to the audit log, because the write may have happened.
 func ApplyPendingWith(ctx context.Context, a App, st plan.Store, id string, pendingAfter time.Duration, spawn Spawner) (plan.Plan, error) {
-	p, err := st.Load(id)
+	p, err := loadPlan(a, st, id)
 	if err != nil {
 		return plan.Plan{}, err
-	}
-	if name := a.ContextName(); p.Context != name {
-		return plan.Plan{}, tkerr.New(tkerr.ConfigInvalid, "the plan names context "+p.Context+", but this process selected "+name,
-			"select the plan's context and apply it again")
 	}
 	if ap, ok := touchIDRoute(a, st, id); ok {
 		return applyTouchID(ctx, a, st, p, ap, pendingAfter)

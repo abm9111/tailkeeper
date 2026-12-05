@@ -66,7 +66,7 @@ Commands:
   sign     read the plan on the terminal, and sign the plan file with --key
   verify   verify the signature beside a plan against allowed_signers
   apply    run an approved plan after re-checking the gate
-  status   report a plan's state: pending, applied, failed, outcome_unknown, used or expired
+  status   report a plan's state: pending, applied, failed, outcome_unknown, denied, used or expired
   prune    remove plans that expired before --older-than (default 24h)
 
 `+planPruneUsage)
