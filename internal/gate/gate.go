@@ -94,6 +94,17 @@ func Check(p plan.Plan, a plan.Approval, now time.Time, cfg config.Gate, stateDi
 	if err := CheckPlan(p, now, stateDir); err != nil {
 		return err
 	}
+	return CheckApproval(p, a, cfg)
+}
+
+// CheckApproval is the part of Check that needs the approval: the approver, the
+// assurance and the tier's minimum, in the order and with the messages Check gives.
+// It reads no clock and no kill switch. The touchid route asks it after the helper
+// has written, because by then a kill switch turned on or an expiry reached during
+// the approval cannot take the write back, and a result that said so would only
+// strand a plan whose change landed (plan review R1-5). It is never a substitute
+// for CheckPlan before a write.
+func CheckApproval(p plan.Plan, a plan.Approval, cfg config.Gate) error {
 	if a.Approver == "" {
 		return tkerr.New(tkerr.SignatureRequired, "the plan has no verified approval",
 			"approve it with `tailkeeper plan sign "+p.ID+"`")

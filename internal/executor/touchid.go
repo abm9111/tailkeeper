@@ -89,7 +89,7 @@ func applyTouchID(ctx context.Context, a App, st plan.Store, p plan.Plan, ap con
 	if _, err := a.RecordIntent(p, plan.Approval{}); err != nil {
 		return plan.Plan{}, errors.Join(err, st.ReleaseUsed(p.ID))
 	}
-	run := touchIDRun{a: a, st: st, p: p, sealed: sealed, gate: gateCfg, stateDir: stateDir}
+	run := touchIDRun{a: a, st: st, p: p, sealed: sealed, gate: gateCfg}
 	session, err := svc.Approve(approval.ApproveRequest{
 		Key:               p.ID,
 		HelperPath:        ap.Path(),
@@ -120,24 +120,27 @@ func waitForApproval(ctx context.Context, s *approval.Session[plan.Plan], p plan
 // on the session's goroutine, once, whether or not anyone is still waiting, and it
 // takes no lock but the audit log's and the plan store's own.
 type touchIDRun struct {
-	a        App
-	st       plan.Store
-	p        plan.Plan
-	sealed   []byte
-	gate     config.Gate
-	stateDir string
+	a      App
+	st     plan.Store
+	p      plan.Plan
+	sealed []byte
+	gate   config.Gate
 }
 
 // finalize is the session's Finalize. A result that reports a write is checked and
-// recorded; every other end is noWrite's (touchid_outcome.go).
+// recorded; every other end is noWrite's (touchid_outcome.go). The check after a
+// write is the signature over the exact sealed plan and the gate's look at the
+// approval (gate.CheckApproval): the kill switch and the plan's expiry were checked
+// before the helper was launched, and one that turned during the approval cannot
+// take back a write already made, so it does not turn a verified write into
+// outcome_unknown (plan review R1-5).
 func (r touchIDRun) finalize(rep approver.ApproveReport, runErr error) (plan.Plan, error) {
-	if runErr != nil || !rep.HasResult || !writeOutcome(rep.Result.Outcome) {
+	if runErr != nil || !rep.HasResult || !writeOutcome(rep.Result) {
 		return r.noWrite(rep, runErr)
 	}
-	now := time.Now()
-	approved, checkErr := approver.CheckResult(rep.Keys, r.p.ID, r.sealed, rep.Result, now)
+	approved, checkErr := approver.CheckResult(rep.Keys, r.p.ID, r.sealed, rep.Result, time.Now())
 	if checkErr == nil {
-		checkErr = gate.Check(r.p, approved, now, r.gate, r.stateDir)
+		checkErr = gate.CheckApproval(r.p, approved, r.gate)
 	}
 	result := touchIDResult(rep.Result, checkErr)
 	out := r.p
@@ -147,13 +150,19 @@ func (r touchIDRun) finalize(rep approver.ApproveReport, runErr error) (plan.Pla
 	return out, errors.Join(saveErr, recordErr)
 }
 
-// writeOutcome reports whether a helper's outcome says the helper reached the write:
-// applied, precondition_failed, failed and outcome_unknown. The claim of a plan with
-// one of them is never released.
-func writeOutcome(outcome string) bool {
-	switch outcome {
-	case "applied", "precondition_failed", "failed", "outcome_unknown":
+// writeOutcome reports whether a helper's result says the helper reached the write:
+// applied, precondition_failed, outcome_unknown, and a failed that carries a
+// signature or a key class. The claim of a plan with one of them is never released.
+// A failed with neither is the helper's own read failing before any approval window
+// (Session.swift), which noWrite handles; one with either comes after the approval,
+// and touchIDResult decides it: a verified 4xx is a refused write, and anything else
+// is kept as a possible write (plan review R1-2).
+func writeOutcome(r approver.ResultBody) bool {
+	switch r.Outcome {
+	case "applied", "precondition_failed", "outcome_unknown":
 		return true
+	case "failed":
+		return len(r.Signature) > 0 || r.KeyClass != nil
 	}
 	return false
 }
@@ -161,7 +170,10 @@ func writeOutcome(outcome string) bool {
 // touchIDResult maps a helper's write outcome to the plan's result (ruling C1). When
 // the signature or the gate's second look refused the approval, the write may still
 // have landed, so the result is outcome_unknown and names only the code of the
-// refusal, never the helper's words.
+// refusal, never the helper's words. A failed that reaches here carries a signature
+// or a key class (writeOutcome) and passed both checks, so the person approved: with
+// a 4xx status it is the definite answer of an API that refused the one write, a
+// finished failure, and with any other status it is outcome_unknown.
 func touchIDResult(r approver.ResultBody, checkErr error) plan.Result {
 	if checkErr != nil {
 		return plan.Result{Status: plan.StatusOutcomeUnknown, HTTPStatus: r.Status,
@@ -173,11 +185,11 @@ func touchIDResult(r approver.ResultBody, checkErr error) plan.Result {
 	case "precondition_failed":
 		return plan.Result{Status: plan.StatusFailed, HTTPStatus: r.Status, Detail: string(tkerr.PreconditionFailed)}
 	case "failed":
-		detail := string(tkerr.APIError)
-		if r.Status == 404 {
-			detail = string(tkerr.TargetGone)
+		if r.Status >= 400 && r.Status < 500 {
+			return plan.Result{Status: plan.StatusFailed, HTTPStatus: r.Status, Detail: string(failedCode(r.Status))}
 		}
-		return plan.Result{Status: plan.StatusFailed, HTTPStatus: r.Status, Detail: detail}
+		return plan.Result{Status: plan.StatusOutcomeUnknown, HTTPStatus: r.Status,
+			Detail: "outcome_unknown: the helper reported a failed write without a 4xx status, which is not proof that nothing was written; read the device"}
 	}
 	return plan.Result{Status: plan.StatusOutcomeUnknown, HTTPStatus: r.Status,
 		Detail: "outcome_unknown: the helper could not tell whether the change landed; read the device"}

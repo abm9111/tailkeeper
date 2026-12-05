@@ -4,12 +4,17 @@ package executor_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -107,11 +112,18 @@ func (c touchIDCase) apply() (plan.Plan, error) {
 // savePlanWithTool saves an unsigned one-step plan whose step runs tool.
 func savePlanWithTool(t *testing.T, st plan.Store, tool string) {
 	t.Helper()
+	savePlanFor(t, st, tool, time.Hour)
+}
+
+// savePlanFor saves an unsigned one-step plan whose step runs tool and that expires
+// lifetime from now.
+func savePlanFor(t *testing.T, st plan.Store, tool string, lifetime time.Duration) {
+	t.Helper()
 	now := time.Now().UTC()
 	p := plan.Plan{
 		Version: plan.Version, ID: touchIDPlanID, Context: "p", TailnetID: apitest.Tailnet,
 		Requester: plan.Requester{Kind: "cli", Client: "tailkeeper"},
-		Created:   now, Expires: now.Add(time.Hour), EffectiveTier: "escalation", Flags: []string{},
+		Created:   now, Expires: now.Add(lifetime), EffectiveTier: "escalation", Flags: []string{},
 		Steps: []plan.Step{{
 			Tool: tool, Effects: []string{"access_grant"}, Tier: "escalation", Credential: "write",
 			Scopes: []string{"devices:core"}, Args: json.RawMessage(`{"device":"nAAAA11CNTRL","tags":["tag:b"]}`),
@@ -314,27 +326,165 @@ func TestTouchIDPreconditionFailedIsAFailedResultWithTheCode(t *testing.T) {
 	}
 }
 
-func TestTouchIDFailedStatus404IsTargetGone(t *testing.T) {
-	for _, c := range []struct {
+func TestTouchIDSignedFailedWith4xxIsAFinishedFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		code       tkerr.Code
+		killSwitch bool
+	}{
+		{"status 404", 404, tkerr.TargetGone, false},
+		{"status 403", 403, tkerr.APIError, false},
+		{"status 400", 400, tkerr.APIError, false},
+		{"status 404 with the kill switch turned during the approval", 404, tkerr.TargetGone, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTouchIDCase(t, helpertest.Approves, nil)
+			c.fake.Write = func(context.Context, helpertest.PlanFacts) (int, string) {
+				if tc.killSwitch {
+					if err := writeFile(gate.KillSwitchPath(c.app.state)); err != nil {
+						t.Errorf("turn the kill switch on: %v", err)
+					}
+				}
+				return tc.status, "failed"
+			}
+			p, err := c.apply()
+			if err != nil {
+				t.Fatalf("ApplyWith: %v", err)
+			}
+			if len(p.Results) != 1 || p.Results[0].Status != plan.StatusFailed ||
+				p.Results[0].HTTPStatus != tc.status || p.Results[0].Detail != string(tc.code) {
+				t.Fatalf("results = %+v, want one failed result with status %d and detail %s", p.Results, tc.status, tc.code)
+			}
+			if code := codeOf(executor.OutcomeError(p)); code != tc.code {
+				t.Errorf("OutcomeError code = %q, want %s", code, tc.code)
+			}
+			if !c.st.Used(touchIDPlanID) {
+				t.Error("the claim was released: the person approved the plan and the API refused it, so the plan is finished")
+			}
+			state, stateErr := c.st.State(touchIDPlanID)
+			if stateErr != nil || state.Status != plan.StatusFailed {
+				t.Errorf("State = %+v, %v, want the saved failed result", state, stateErr)
+			}
+			if len(c.app.recorded) != 1 || c.app.recorded[0].Status != plan.StatusFailed || c.app.recorded[0].HTTPStatus != tc.status {
+				t.Errorf("recorded results = %+v, want one failed line with status %d", c.app.recorded, tc.status)
+			}
+			if got := c.app.resultFields[0]["approver"]; got != "touchid" {
+				t.Errorf("the result line names approver %v, want the verified touchid approval", got)
+			}
+			if _, err := c.apply(); codeOf(err) != tkerr.PlanUsed {
+				t.Errorf("apply again = %v, want plan_used", err)
+			}
+		})
+	}
+}
+
+// signedByAnotherKey is a DER ECDSA signature over a message that is not the plan's,
+// made by a key the helper never pinned: well formed, and it verifies under no pinned key.
+func signedByAnotherKey(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("not the plan"))
+	signature, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signature
+}
+
+func TestTouchIDFailedWithSignatureIsOutcomeUnknown(t *testing.T) {
+	passcode := approver.Passcode
+	for _, tc := range []struct {
+		name   string
 		status int
-		detail tkerr.Code
+		result func(t *testing.T) *approver.ResultBody
+	}{
+		{"a status of 0", 0, nil},
+		{"a status of 500", 500, nil},
+		{"a status of 503", 503, nil},
+		{"a signature that does not verify", 404, func(t *testing.T) *approver.ResultBody {
+			return &approver.ResultBody{Outcome: "failed", Status: 404, KeyClass: &passcode, Signature: signedByAnotherKey(t)}
+		}},
+		{"a key class and no signature", 404, func(*testing.T) *approver.ResultBody {
+			return &approver.ResultBody{Outcome: "failed", Status: 404, KeyClass: &passcode}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTouchIDCase(t, helpertest.Approves, nil)
+			c.fake.Write = func(context.Context, helpertest.PlanFacts) (int, string) { return tc.status, "failed" }
+			if tc.result != nil {
+				useService(t, c, func(string, string) approver.Launcher {
+					return scriptedLauncher{t: t, script: answerScript(c.fake.Keys(), *tc.result(t))}
+				}, touchIDTiming)
+			}
+			p, err := c.apply()
+			if err != nil {
+				t.Fatalf("ApplyWith: %v", err)
+			}
+			if len(p.Results) != 1 || p.Results[0].Status != plan.StatusOutcomeUnknown || p.Results[0].HTTPStatus != tc.status {
+				t.Fatalf("results = %+v, want one outcome_unknown result with status %d: only a verified 4xx is a refused write", p.Results, tc.status)
+			}
+			if code := codeOf(executor.OutcomeError(p)); code != tkerr.OutcomeUnknown {
+				t.Errorf("OutcomeError code = %q, want outcome_unknown", code)
+			}
+			if !c.st.Used(touchIDPlanID) {
+				t.Error("the claim was released for a failed result that may have been a write")
+			}
+			state, stateErr := c.st.State(touchIDPlanID)
+			if stateErr != nil || state.Status != plan.StatusOutcomeUnknown {
+				t.Errorf("State = %+v, %v, want the saved outcome_unknown", state, stateErr)
+			}
+		})
+	}
+}
+
+func TestTouchIDFailedWithoutSignatureReleasesTheClaim(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   tkerr.Code
 	}{
 		{404, tkerr.TargetGone},
-		{403, tkerr.APIError},
+		{400, tkerr.APIError},
 		{0, tkerr.APIError},
 	} {
-		tc := newTouchIDCase(t, helpertest.Approves, nil)
-		tc.fake.Write = func(context.Context, helpertest.PlanFacts) (int, string) { return c.status, "failed" }
-		p, err := tc.apply()
-		if err != nil {
-			t.Fatalf("status %d: ApplyWith: %v", c.status, err)
-		}
-		if len(p.Results) != 1 || p.Results[0].Status != plan.StatusFailed || p.Results[0].Detail != string(c.detail) || p.Results[0].HTTPStatus != c.status {
-			t.Errorf("status %d: results = %+v, want failed with %s", c.status, p.Results, c.detail)
-		}
-		if code := codeOf(executor.OutcomeError(p)); code != c.detail {
-			t.Errorf("status %d: OutcomeError code = %q, want %s", c.status, code, c.detail)
-		}
+		t.Run("status "+strconv.Itoa(tc.status), func(t *testing.T) {
+			c := newTouchIDCase(t, helpertest.Approves, nil)
+			useService(t, c, func(string, string) approver.Launcher {
+				return scriptedLauncher{t: t, script: answerScript(c.fake.Keys(), approver.ResultBody{Outcome: "failed", Status: tc.status})}
+			}, touchIDTiming)
+			p, err := c.apply()
+			if code := codeOf(err); code != tc.code {
+				t.Fatalf("err = %v, want %s", err, tc.code)
+			}
+			if len(p.Results) != 0 {
+				t.Errorf("results = %+v, want none: nothing was written", p.Results)
+			}
+			if c.st.Used(touchIDPlanID) {
+				t.Error("the claim was kept for a plan the helper failed before it wrote anything")
+			}
+			if c.st.Denied(touchIDPlanID) {
+				t.Error("the plan is marked denied, and no person denied it")
+			}
+			if len(c.app.recorded) != 1 || c.app.recorded[0].Status != plan.StatusFailed ||
+				c.app.recorded[0].HTTPStatus != tc.status || c.app.recorded[0].Detail != string(tc.code) {
+				t.Errorf("recorded results = %+v, want one failed line with status %d and detail %s", c.app.recorded, tc.status, tc.code)
+			}
+			if _, has := c.app.resultFields[0]["approver"]; has {
+				t.Errorf("the line names approver %v: no signature came with it", c.app.resultFields[0]["approver"])
+			}
+			requireNoResultFile(t, c.st)
+			if state, stateErr := c.st.State(touchIDPlanID); stateErr != nil || state.Status != plan.StatusPending {
+				t.Errorf("State = %+v, %v, want pending", state, stateErr)
+			}
+			useService(t, c, c.fake.Factory(), touchIDTiming)
+			again, err := c.apply()
+			if err != nil || plan.AppliedStatus(again) != plan.StatusApplied {
+				t.Fatalf("apply again = %+v, %v, want applied", again.Results, err)
+			}
+		})
 	}
 }
 
@@ -405,6 +555,27 @@ func TestTouchIDWrongKeysSendNoPlan(t *testing.T) {
 
 func TestTouchIDGateRecheckFailureAfterAWriteIsOutcomeUnknown(t *testing.T) {
 	c := newTouchIDCase(t, helpertest.Approves, nil)
+	c.app.stubApp.gate.MinAssurance = map[string]string{"escalation": config.AssurancePresence}
+	p, err := c.apply()
+	if err != nil {
+		t.Fatalf("ApplyWith: %v", err)
+	}
+	if len(p.Results) != 1 || p.Results[0].Status != plan.StatusOutcomeUnknown {
+		t.Fatalf("results = %+v, want outcome_unknown: a passcode approval does not meet a presence tier", p.Results)
+	}
+	if want := "approval_check_failed: " + string(tkerr.ApprovalDenied); p.Results[0].Detail != want {
+		t.Errorf("detail = %q, want %q", p.Results[0].Detail, want)
+	}
+	if got := c.app.resultFields[0]["approver"]; got != "touchid" {
+		t.Errorf("the result line names approver %v, want the verified touchid approval", got)
+	}
+	if !c.st.Used(touchIDPlanID) {
+		t.Error("the claim was released for a write that landed")
+	}
+}
+
+func TestTouchIDKillSwitchFlippedDuringThePopupStillRecordsTheWrite(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Approves, nil)
 	c.fake.Write = func(context.Context, helpertest.PlanFacts) (int, string) {
 		if err := writeFile(gate.KillSwitchPath(c.app.state)); err != nil {
 			t.Errorf("turn the kill switch on: %v", err)
@@ -415,17 +586,48 @@ func TestTouchIDGateRecheckFailureAfterAWriteIsOutcomeUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyWith: %v", err)
 	}
-	if len(p.Results) != 1 || p.Results[0].Status != plan.StatusOutcomeUnknown {
-		t.Fatalf("results = %+v, want outcome_unknown: the write was made before the kill switch", p.Results)
+	if len(p.Results) != 1 || p.Results[0].Status != plan.StatusApplied || p.Results[0].HTTPStatus != 200 {
+		t.Fatalf("results = %+v, want applied: the write landed before the kill switch was looked at again", p.Results)
 	}
-	if want := "approval_check_failed: " + string(tkerr.KillSwitch); p.Results[0].Detail != want {
-		t.Errorf("detail = %q, want %q", p.Results[0].Detail, want)
+	if err := executor.OutcomeError(p); err != nil {
+		t.Errorf("OutcomeError = %v, want nil for an applied plan", err)
 	}
 	if got := c.app.resultFields[0]["approver"]; got != "touchid" {
 		t.Errorf("the result line names approver %v, want the verified touchid approval", got)
 	}
+	if state, stateErr := c.st.State(touchIDPlanID); stateErr != nil || state.Status != plan.StatusApplied {
+		t.Errorf("State = %+v, %v, want the persisted applied result", state, stateErr)
+	}
 	if !c.st.Used(touchIDPlanID) {
 		t.Error("the claim was released for a write that landed")
+	}
+}
+
+func TestTouchIDWriteDuringThePopupIsAppliedEvenIfThePlanExpiredMeanwhile(t *testing.T) {
+	c := newTouchIDCaseFor(t, helpertest.Approves, nil, func(st plan.Store) { savePlanFor(t, st, "device_set_tags", time.Second) })
+	saved, err := c.st.Load(touchIDPlanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.fake.Write = func(context.Context, helpertest.PlanFacts) (int, string) {
+		time.Sleep(time.Until(saved.Expires) + 50*time.Millisecond)
+		return 200, "applied"
+	}
+	p, err := c.apply()
+	if err != nil {
+		t.Fatalf("ApplyWith: %v", err)
+	}
+	if !time.Now().After(saved.Expires) {
+		t.Fatal("the plan had not expired when the helper answered, so the test shows nothing")
+	}
+	if len(p.Results) != 1 || p.Results[0].Status != plan.StatusApplied {
+		t.Fatalf("results = %+v, want applied: the plan was live when the helper was launched", p.Results)
+	}
+	if err := executor.OutcomeError(p); err != nil {
+		t.Errorf("OutcomeError = %v, want nil for an applied plan", err)
+	}
+	if state, stateErr := c.st.State(touchIDPlanID); stateErr != nil || state.Status != plan.StatusApplied {
+		t.Errorf("State = %+v, %v, want the persisted applied result", state, stateErr)
 	}
 }
 
@@ -803,6 +1005,12 @@ func writeBody(conn net.Conn, kind approver.Kind, body any) error {
 // a bare not_run on its own: no signature, no key class, and Go has sent no cancel.
 // It is what the real helper does when its own bound runs out.
 func helperBoundScript(keys []approver.PinnedKey) func(net.Conn) {
+	return answerScript(keys, approver.ResultBody{Outcome: "not_run"})
+}
+
+// answerScript is a helper that greets, sends keys, reads the plan and answers with
+// result exactly as it is: no signature and no key class unless result carries them.
+func answerScript(keys []approver.PinnedKey, result approver.ResultBody) func(net.Conn) {
 	return func(conn net.Conn) {
 		defer finish(conn)
 		if _, err := approver.ReadFrame(conn); err != nil {
@@ -822,7 +1030,23 @@ func helperBoundScript(keys []approver.PinnedKey) func(net.Conn) {
 		if _, err := approver.ReadFrame(conn); err != nil {
 			return
 		}
-		_ = writeBody(conn, approver.KindResult, approver.ResultBody{Outcome: "not_run"})
+		_ = writeBody(conn, approver.KindResult, result)
+	}
+}
+
+// earlyResultScript is a helper that greets and then answers with result where Go
+// expects its keys, so the answer comes before the plan was sent.
+func earlyResultScript(result approver.ResultBody) func(net.Conn) {
+	return func(conn net.Conn) {
+		defer finish(conn)
+		if _, err := approver.ReadFrame(conn); err != nil {
+			return
+		}
+		hello, err := approver.NewHello()
+		if err != nil || approver.WriteFrame(conn, hello) != nil {
+			return
+		}
+		_ = writeBody(conn, approver.KindResult, result)
 	}
 }
 
@@ -1151,13 +1375,17 @@ func TestTouchIDGoSideTimeoutKeepsTheClaim(t *testing.T) {
 	}
 }
 
-func TestTouchIDTimeoutAfterACancelIsReleased(t *testing.T) {
+func TestTouchIDUnansweredCancelAfterSendIsOutcomeUnknown(t *testing.T) {
 	c := newTouchIDCase(t, helpertest.IgnoresCancel, nil)
 	useService(t, c, c.fake.Factory(), approver.Timing{Hello: 5 * time.Second, ResultBound: 30 * time.Second, CancelWait: 150 * time.Millisecond})
-	done := make(chan error, 1)
+	type applied struct {
+		p   plan.Plan
+		err error
+	}
+	done := make(chan applied, 1)
 	go func() {
-		_, err := c.apply()
-		done <- err
+		p, err := c.apply()
+		done <- applied{p, err}
 	}()
 	select {
 	case <-c.fake.ApproveReceived():
@@ -1169,11 +1397,49 @@ func TestTouchIDTimeoutAfterACancelIsReleased(t *testing.T) {
 		t.Fatal("the service has no session for the plan")
 	}
 	session.Cancel()
+	var got applied
 	select {
-	case err := <-done:
-		requireReleased(t, c, err, tkerr.ApprovalTimeout)
+	case got = <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("ApplyWith did not return after the cancel went unanswered")
+	}
+	if code := codeOf(got.err); code != tkerr.OutcomeUnknown {
+		t.Fatalf("err = %v, want outcome_unknown: the plan was sent, and the helper may have written while the cancel went unanswered", got.err)
+	}
+	if len(got.p.Results) != 1 || got.p.Results[0].Status != plan.StatusOutcomeUnknown {
+		t.Errorf("results = %+v, want one outcome_unknown result", got.p.Results)
+	}
+	if !strings.Contains(got.p.Results[0].Detail, "cancel") {
+		t.Errorf("detail = %q, want it to say the cancel went unanswered", got.p.Results[0].Detail)
+	}
+	if !c.st.Used(touchIDPlanID) {
+		t.Error("the claim was released for a plan the helper may have written")
+	}
+	if c.st.Denied(touchIDPlanID) {
+		t.Error("the plan is marked denied, and no person denied it")
+	}
+	if state, stateErr := c.st.State(touchIDPlanID); stateErr != nil || state.Status != plan.StatusOutcomeUnknown {
+		t.Errorf("State = %+v, %v, want the saved outcome_unknown", state, stateErr)
+	}
+	if len(c.app.recorded) != 1 || c.app.recorded[0].Status != plan.StatusOutcomeUnknown {
+		t.Errorf("recorded results = %+v, want one outcome_unknown line", c.app.recorded)
+	}
+}
+
+func TestTouchIDDeniedBeforeThePlanWasSentIsNotFinal(t *testing.T) {
+	c := newTouchIDCase(t, helpertest.Approves, nil)
+	useService(t, c, func(string, string) approver.Launcher {
+		return scriptedLauncher{t: t, script: earlyResultScript(approver.ResultBody{Outcome: "denied"})}
+	}, touchIDTiming)
+	_, err := c.apply()
+	requireReleased(t, c, err, tkerr.Internal)
+	if !strings.Contains(tkerr.From(err).Message, "answered before it saw the plan") {
+		t.Errorf("message = %q, want it to say the helper answered before it saw the plan", tkerr.From(err).Message)
+	}
+	useService(t, c, c.fake.Factory(), touchIDTiming)
+	p, err := c.apply()
+	if err != nil || plan.AppliedStatus(p) != plan.StatusApplied {
+		t.Fatalf("apply again = %+v, %v, want applied: nobody denied the plan", p.Results, err)
 	}
 }
 

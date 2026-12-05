@@ -559,11 +559,15 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestTouchIDExplainerModelledOnlyForDeviceSetTags` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDPasswordAsPresenceReachesTheResult` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDPreconditionFailedIsAFailedResultWithTheCode` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
-- `TestTouchIDFailedStatus404IsTargetGone` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDSignedFailedWith4xxIsAFinishedFailure` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDFailedWithSignatureIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDFailedWithoutSignatureReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDOutcomeUnknownIsKept` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDBadSignatureOnAnAppliedResultIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDWrongKeysSendNoPlan` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDGateRecheckFailureAfterAWriteIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDKillSwitchFlippedDuringThePopupStillRecordsTheWrite` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDWriteDuringThePopupIsAppliedEvenIfThePlanExpiredMeanwhile` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDRefusesAnUnpinnedApprover` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDRefusesWithoutAService` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDRefusesALongTagPlanBeforeLaunching` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
@@ -587,7 +591,8 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestTouchIDClosedServiceAuditsNotRun` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDChannelFailureAfterTheApproveFrameIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDGoSideTimeoutKeepsTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
-- `TestTouchIDTimeoutAfterACancelIsReleased` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDUnansweredCancelAfterSendIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDDeniedBeforeThePlanWasSentIsNotFinal` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDCancelledOrRefusedPlanCanBeAppliedAgain` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDNoWriteOutcomesSaveNoResultFile` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDCancelBeforeThePlanIsSentSendsNothing` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
