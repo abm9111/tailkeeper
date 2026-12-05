@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/abm9111/tailkeeper/internal/sanitize"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
@@ -95,15 +97,35 @@ func CheckKeys(keys []PinnedKey, pinned string) error {
 	return nil
 }
 
-// checkHelper runs the two codesign checks with a Runner, so every system's
-// tests can drive the decisions without running codesign. CheckHelper selects
-// it on macOS.
+// checkHelper runs the two codesign checks on a running helper's pid with a
+// Runner, so every system's tests can drive the decisions without running
+// codesign. CheckHelper selects it on macOS.
 func checkHelper(ctx context.Context, pid int, want Expect, run Runner) error {
 	if pid <= 1 {
 		return tkerr.New(tkerr.ApprovalDenied, "the Touch ID helper's process ID is not a process tailkeeper started",
 			"start the helper from tailkeeper and try again")
 	}
-	verifyArgs := []string{"--verify", "-R=" + want.Requirement, strconv.Itoa(pid)}
+	target := strconv.Itoa(pid)
+	return checkTarget(ctx, []string{"--verify", "-R=" + want.Requirement, target}, []string{"-d", "--verbose=2", target}, want, run)
+}
+
+// checkBundle runs the same two checks on the helper app on disk, without running
+// it (doctor and setup): the signature is verified strictly, so a file added to
+// or changed inside the bundle after it was signed fails, and the hardened
+// runtime is required unless want allows otherwise. The path must be absolute
+// and must not begin with a dash, so codesign cannot read it as an option.
+func checkBundle(ctx context.Context, path string, want Expect, run Runner) error {
+	if err := checkBundlePath(path); err != nil {
+		return err
+	}
+	return checkTarget(ctx, []string{"--verify", "--strict", "-R=" + want.Requirement, path}, []string{"-d", "--verbose=2", path}, want, run)
+}
+
+// checkTarget runs codesign's verify and then its flags read, each with the
+// arguments the caller built for its target (a pid or a path), and applies the
+// hardened-runtime rule of want. Both checks must pass; the flags of a target
+// whose signature failed are never read.
+func checkTarget(ctx context.Context, verifyArgs, flagsArgs []string, want Expect, run Runner) error {
 	_, _, exitCode, err := run(ctx, CodesignPath, verifyArgs)
 	if err != nil {
 		return tkerr.Wrap(tkerr.ApprovalDenied, err, "the Touch ID helper's signature cannot be checked",
@@ -113,7 +135,6 @@ func checkHelper(ctx context.Context, pid int, want Expect, run Runner) error {
 		return tkerr.New(tkerr.ApprovalDenied, "the Touch ID helper is not the signed tailkeeper helper",
 			helperCheckHint)
 	}
-	flagsArgs := []string{"-d", "--verbose=2", strconv.Itoa(pid)}
 	_, stderr, exitCode, err := run(ctx, CodesignPath, flagsArgs)
 	if err != nil {
 		return tkerr.Wrap(tkerr.ApprovalDenied, err, "the Touch ID helper's code-signing flags cannot be read",
@@ -133,6 +154,47 @@ func checkHelper(ctx context.Context, pid int, want Expect, run Runner) error {
 			helperCheckHint)
 	}
 	return nil
+}
+
+// checkBundlePath refuses a helper path codesign could misread: a relative path
+// depends on the working directory, and one that begins with a dash is an option.
+func checkBundlePath(path string) error {
+	if strings.HasPrefix(path, "-") || !filepath.IsAbs(path) {
+		return tkerr.New(tkerr.ConfigInvalid,
+			"the Touch ID helper's path "+strconv.Quote(sanitize.String(path, 200))+" is not an absolute path",
+			"set the helper's path in the gate.approver configuration to an absolute path")
+	}
+	return nil
+}
+
+// readTeamID reads the Team ID the helper app at path was signed with: the one
+// line codesign -d --verbose=4 prints that begins TeamIdentifier=, whose value
+// must be ten upper-case letters or digits. A second such line is a refusal, not a
+// second opinion: a directory name with a line break in it can carry a line of
+// its own choosing, as for the hardened flag. The Team ID is only a first-use pin
+// (setup stores it); the pid check, the key pin and the system sheet still decide.
+func readTeamID(ctx context.Context, path string, run Runner) (string, error) {
+	if err := checkBundlePath(path); err != nil {
+		return "", err
+	}
+	_, stderr, exitCode, err := run(ctx, CodesignPath, []string{"-d", "--verbose=4", path})
+	if err != nil {
+		return "", tkerr.Wrap(tkerr.ApprovalDenied, err, "the Touch ID helper's Team ID cannot be read", helperCheckHint)
+	}
+	if exitCode != 0 {
+		return "", tkerr.New(tkerr.ApprovalDenied, "the Touch ID helper's Team ID cannot be read", helperCheckHint)
+	}
+	var found []string
+	for _, line := range strings.Split(string(stderr), "\n") {
+		if value, ok := strings.CutPrefix(line, "TeamIdentifier="); ok {
+			found = append(found, value)
+		}
+	}
+	if len(found) != 1 || !teamIDPattern.MatchString(found[0]) {
+		return "", tkerr.New(tkerr.ApprovalDenied,
+			"the Touch ID helper carries no Team ID, so it is not signed with a Developer ID", helperCheckHint)
+	}
+	return found[0], nil
 }
 
 // hardenedFlag reads the runtime flag from the CodeDirectory line codesign -d

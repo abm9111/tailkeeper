@@ -547,4 +547,8 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestDarwinWaitReturnsTheHelpersExitCode` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinLauncherRefusesAnExecutableThatCannotStart` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
 - `TestDarwinKillReapsTheChild` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinCheckBundleAcceptsAHardenedFileByCdhash` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
+- `TestDarwinCheckBundleRefusesAFileChangedAfterSigning` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
+- `TestDarwinCheckBundleRefusesAnUnhardenedFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
+- `TestDarwinProductionBundleChecksRefuseAnAdHocFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
 <!-- windows-excluded:end -->
