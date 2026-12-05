@@ -552,4 +552,27 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestDarwinCheckBundleRefusesAnUnhardenedFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
 - `TestDarwinProductionBundleChecksRefuseAnAdHocFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
 - `TestFakeOverARealSocketpair` (`internal/approver/helpertest`): the test runs the fake helper over a real Unix socket pair, which Windows does not have.
+- `TestTouchIDAppliesAndRecordsTheVerifiedApproval` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDWritesNoSignatureFile` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDIntentCarriesNoApproval` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDSendsTheTiersMinimumAssurance` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDExplainerModelledOnlyForDeviceSetTags` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDPasswordAsPresenceReachesTheResult` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDPreconditionFailedIsAFailedResultWithTheCode` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDFailedStatus404IsTargetGone` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDOutcomeUnknownIsKept` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDBadSignatureOnAnAppliedResultIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDWrongKeysSendNoPlan` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDGateRecheckFailureAfterAWriteIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRefusesAnUnpinnedApprover` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRefusesWithoutAService` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRefusesALongTagPlanBeforeLaunching` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDKillSwitchStopsBeforeTheHelperIsLaunched` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRecordIntentFailureReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDClosedServiceReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDStopsWhenTheClaimCannotBeTaken` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDSecondApplyAfterAWriteIsPlanUsed` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestSignedPlanKeepsTheSSHRouteEvenWithAnApprover` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApplyWithBlocksOnTheHelper` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApplyPendingWithReturnsErrPendingAndALaterCallWaits` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 <!-- windows-excluded:end -->
