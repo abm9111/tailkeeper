@@ -41,12 +41,15 @@ fail() {
 ents=""
 formatted=""
 decoded=""
-trap 'rm -f "$ents" "$formatted" "$decoded"' EXIT
+unsigned=""
+trap 'rm -f "$ents" "$formatted" "$decoded" "$unsigned"' EXIT
 
 if ! codesign --verify --strict "$app" >/dev/null 2>&1; then
 	fail "the signature does not verify (codesign --verify --strict refused the bundle)"
 fi
-display=$(codesign -dv "$app" 2>&1 || true)
+# -dvv, not -dv: the Authority= lines the release branch reads appear only at
+# the second verbosity level.
+display=$(codesign -dvv "$app" 2>&1 || true)
 case $display in
 *"runtime)"*) ;;
 *) fail "the hardened-runtime flag is missing" ;;
@@ -187,10 +190,18 @@ fi
 # out: released code already carries the words "either" (a Requirement case),
 # "keys" and "keychain" (the Keychain's own status text), so those three
 # would refuse every release. The 10 checked names cannot appear in a
-# binary built without --acceptance.
+# binary built without --acceptance. The scan reads a copy with the code
+# signature removed: a Developer ID signature embeds Apple's certificates,
+# whose policy text says "assumes acceptance of the then applicable standard
+# terms", and that is not code. An ad-hoc signature carries no certificate,
+# so only the owner's signed build showed this.
 binary="$app/Contents/MacOS/approver"
+unsigned=$(mktemp)
+cp "$binary" "$unsigned"
+codesign --remove-signature "$unsigned" 2>/dev/null ||
+	fail "could not strip the signature from a copy of the binary for the probe scan"
 for name in sign-p sign-b no-second-sheet biometric-only exists-uiskip clamshell popup cleanup cancel-sheet acceptance; do
-	if LC_ALL=C grep -a -q -w -F -- "$name" "$binary"; then
+	if LC_ALL=C grep -a -q -w -F -- "$name" "$unsigned"; then
 		fail "the binary names the acceptance probe $name; build without --acceptance"
 	fi
 done

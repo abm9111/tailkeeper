@@ -428,7 +428,7 @@ echo "check-bundle-test.sh: an unparsable or non-positive Ledger epoch stops the
 # The release-mode branches with a faked codesign display (review 4, N-3,
 # plants W8 and W9): the release check needs a Developer ID signature and a
 # real profile, neither of which may appear here, so the fixture's display
-# comes from a stub codesign -dv and the profile decode from a stub
+# comes from a stub codesign -dvv and the profile decode from a stub
 # security, while the strict verify, the entitlements and the file list stay
 # real. The fixture carries a made-up team, because the release mode
 # refuses the test team by name.
@@ -436,14 +436,20 @@ release_bin="$work/releasebin"
 mkdir -p "$release_bin"
 cat > "$release_bin/codesign" <<'STUB'
 #!/bin/bash
-# Stub codesign for the release-mode controls: -dv prints the canned
+# Stub codesign for the release-mode controls: -dvv prints the canned
 # display, --verify --strict -R=<req> checks the Developer ID requirement
 # string (or simulates a requirement failure when STUB_CODESIGN_REQ_FAIL=1)
 # before running strict verify on the bundle, and everything else passes
 # through to the real codesign.
 set -euo pipefail
-if [ "${1:-}" = "-dv" ] || { [ "${1:-}" = "-d" ] && [ "${2:-}" = "-v" ]; }; then
+# Like the real codesign, a single -v leaves out the Authority= lines; only
+# -dvv prints them, so a check that asks for too little detail fails here too.
+if [ "${1:-}" = "-dvv" ]; then
 	printf '%s\n' "$STUB_CODESIGN_DISPLAY" >&2
+	exit 0
+fi
+if [ "${1:-}" = "-dv" ] || { [ "${1:-}" = "-d" ] && [ "${2:-}" = "-v" ]; }; then
+	printf '%s\n' "$STUB_CODESIGN_DISPLAY" | grep -v '^Authority=' >&2 || true
 	exit 0
 fi
 req=""
