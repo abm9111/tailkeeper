@@ -12,11 +12,13 @@ let corpusRoot = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("../internal/approver/testdata/conformance")
     .standardizedFileURL
 
-/// The manifest format this test reads; the Go generator writes version 7,
-/// whose edition adds the fourteen accepted result bodies that refuse under
-/// the setup refusal names (ruling C9). Version 6 put setup-null-tags in
-/// canonical key order with bad_field on both sides (agy review M-2).
-private let manifestVersion = 7
+/// The manifest format this test reads; the Go generator writes version 8,
+/// whose edition adds the two plans on the tag-length edge (ruling C10): 64
+/// name characters accepted and 65 refused. Version 7 added the fourteen
+/// accepted result bodies that refuse under the setup refusal names (ruling
+/// C9), and version 6 put setup-null-tags in canonical key order with
+/// bad_field on both sides (agy review M-2).
+private let manifestVersion = 8
 
 /// The corpus is only a conformance corpus if it is this large.
 private let minimumEntries = 80
@@ -154,6 +156,7 @@ private let requiredCaseNames: [String] = [
     "frames/whitespace.bin",
     "messages/flagged.txt",
     "messages/plain.txt",
+    "plans/bad-tag-65.json",
     "plans/tampered-approval.json",
     "plans/tampered-bad-field.json",
     "plans/tampered-digest.json",
@@ -168,6 +171,7 @@ private let requiredCaseNames: [String] = [
     "plans/valid-hostile-tags.json",
     "plans/valid-html-summary.json",
     "plans/valid-narrowing.json",
+    "plans/valid-tag-64.json",
     "plans/valid-u2028-summary.json",
     "plans/valid-unicode.json",
     "plans/valid-user-owned.json",

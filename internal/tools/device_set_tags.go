@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -22,12 +21,6 @@ import (
 
 // planTTL is how long a plan may be approved and applied (design §9.1).
 const planTTL = 24 * time.Hour
-
-// maxPlanTags is the most tags one plan may set: a device with more is not a
-// request this slice accepts.
-const maxPlanTags = 32
-
-var planTagRE = regexp.MustCompile(`^tag:[a-z0-9-]+$`)
 
 // DeviceSetTagsInput asks for one device's tag set to be replaced. Device is a
 // node ID: the child's write guard allows exactly that device's tag operation.
@@ -45,8 +38,9 @@ func (in DeviceSetTagsInput) Check() error {
 	return err
 }
 
-// normalizeTags sorts and dedupes tags, and refuses one of the wrong shape or a
-// set over the limit.
+// normalizeTags sorts and dedupes tags, and refuses one of the wrong shape, one
+// longer than the helper's parser accepts (plan.MaxTagName) or a set over the
+// limit (plan.MaxTags).
 func normalizeTags(tags []string) ([]string, error) {
 	// The command line's --tags takes a comma-separated list as well as being
 	// repeatable; no valid tag holds a comma or a space.
@@ -59,14 +53,14 @@ func normalizeTags(tags []string) ([]string, error) {
 		}
 	}
 	for _, tag := range out {
-		if !planTagRE.MatchString(tag) {
+		if !plan.ValidTag(tag) {
 			return nil, validationf("tags must look like tag:name, in lowercase")
 		}
 	}
 	sort.Strings(out)
 	out = slices.Compact(out)
-	if len(out) > maxPlanTags {
-		return nil, validationf(fmt.Sprintf("a device may carry at most %d tags", maxPlanTags))
+	if len(out) > plan.MaxTags {
+		return nil, validationf(fmt.Sprintf("a device may carry at most %d tags", plan.MaxTags))
 	}
 	return out, nil
 }

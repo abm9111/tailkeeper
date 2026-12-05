@@ -2277,11 +2277,19 @@ final class SessionTests: XCTestCase {
 
     // Final review F1, M1: a reason that would cut a tag at the tag limit or
     // hide one behind "and N more" cannot be shown faithfully, so the session
-    // refuses before the popup: no slot spent, the reviewer never called.
+    // refuses before the popup: no slot spent, the reviewer never called. A tag
+    // name over 64 characters, the cut case this test held with 90, no longer
+    // reaches the reason: the plan parser refuses it first (ruling C10), so that
+    // run fails before any state is read. The elided case now uses the longest
+    // names the parser accepts.
     func testReasonThatWouldCutOrElideATagRefusesBeforeThePopup() async throws {
         let cutTag = "tag:" + String(repeating: "a", count: 90)
-        let elidedTags = (0..<20).map { "tag:" + String(repeating: "a", count: 64) + "-\($0)" }.sorted()
-        for after in [[cutTag], elidedTags] {
+        let elidedTags = (0..<20).map { "tag:" + String(repeating: "a", count: 61) + String(format: "%03d", $0) }.sorted()
+        let rows: [([String], Outcome)] = [
+            ([cutTag], .failed(0)),
+            (elidedTags, .refused(.unsupportedTool)),
+        ]
+        for (after, expected) in rows {
             let sealed = sealedPlanBytes(before: ["tag:ci"], after: after)
             let stateStore = SessionStateStore()
             let transport = SessionTransport([
@@ -2299,7 +2307,7 @@ final class SessionTests: XCTestCase {
 
             let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
 
-            XCTAssertEqual(result.outcome, .refused(.unsupportedTool), "a reason that cannot show every tag was accepted")
+            XCTAssertEqual(result.outcome, expected, "a reason that cannot show every tag was accepted")
             let reviews = await reviewer.reviewCount()
             XCTAssertEqual(reviews, 0, "the popup was shown a change the reason cannot show")
             let snapshot = await stateStore.snapshot()

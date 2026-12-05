@@ -43,7 +43,7 @@ var corpusDir = filepath.Join("testdata", "conformance")
 const (
 	corpusDevice    = "nAAAA11CNTRL"
 	corpusTailnet   = "T1234CNTRL"
-	corpusVersion   = 7
+	corpusVersion   = 8
 	minCorpusFiles  = 80
 	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
 	hostileCaseName = "plans/valid-hostile-controls.json"
@@ -290,6 +290,13 @@ func planCases(t *testing.T) map[string]corpusCase {
 			effects: []string{"access_revoke"},
 			current: []string{"tag:a", "tag:b"}, desired: []string{},
 		},
+		{
+			name: "valid-tag-64", id: "00000000000c", context: "prod",
+			summary: "Set tags on device " + corpusDevice + " to a tag of 64 characters",
+			undo:    "restore_pre_image", tier: "escalation",
+			effects: []string{"access_grant"},
+			current: []string{"tag:a"}, desired: []string{"tag:" + strings.Repeat("a", plan.MaxTagName)},
+		},
 	}
 	for _, c := range valid {
 		p := corpusPlan(t, c.id, c.context, c.summary, c.undo, c.tier, c.effects, c.current, c.desired, c.flags)
@@ -307,6 +314,13 @@ func planCases(t *testing.T) map[string]corpusCase {
 		digest:     widening.Digest,
 		projection: widening.Steps[0].Precondition.Value,
 	}
+	// A tag of 65 characters is canonical, sealed and loadable by the plan store,
+	// and refused by the stored-plan check on the Go side and by the helper's
+	// parser on the Swift side, both as bad_field (ruling C10).
+	tooLong := corpusPlan(t, "00000000000d", "prod",
+		"Set tags on device "+corpusDevice+" to a tag of 65 characters", "restore_pre_image", "escalation",
+		[]string{"access_grant"}, []string{"tag:a"}, []string{"tag:" + strings.Repeat("a", plan.MaxTagName+1)}, nil)
+	cases["plans/bad-tag-65.json"] = corpusCase{accept: false, data: sealed(t, tooLong), reason: "bad_field"}
 	return cases
 }
 
@@ -841,8 +855,9 @@ func validPlanID(id string) bool {
 }
 
 // loadSealedPlan runs a plan file through the production store: the strict
-// decoder, the canonical-bytes check, the digest check and the version check.
-// The clock is fixed before the plan's expiry so expiry decides nothing here.
+// decoder, the canonical-bytes check, the digest check and the version check,
+// and then the stored-plan tag check the executor makes before a launch. The
+// clock is fixed before the plan's expiry so expiry decides nothing here.
 func loadSealedPlan(t *testing.T, data []byte) (plan.Plan, error) {
 	t.Helper()
 	var head struct {
@@ -860,7 +875,14 @@ func loadSealedPlan(t *testing.T, data []byte) (plan.Plan, error) {
 		t.Fatalf("write plan copy: %v", err)
 	}
 	store := plan.Store{Dir: dir, Now: func() time.Time { return corpusCreated.Add(time.Minute) }}
-	return store.Load(head.ID)
+	p, err := store.Load(head.ID)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	if err := executor.CheckPlanTags(p); err != nil {
+		return plan.Plan{}, err
+	}
+	return p, nil
 }
 
 // readManifest reads the committed manifest from disk.
@@ -1068,6 +1090,37 @@ func TestCorpusHoldsTheHostileCharacters(t *testing.T) {
 		}
 		if !strings.Contains(p.Steps[0].Undo, character) {
 			t.Errorf("the undo of %s does not hold U+%04X", hostileCaseName, []rune(character)[0])
+		}
+	}
+}
+
+// TestCorpusHoldsTheTagEdges proves the two tag plans sit on the edge the
+// ruling names: one tag of exactly 64 name characters is accepted and one of 65
+// is refused. Both sides parse the files, so a regeneration that moved the edge
+// would otherwise move it for both generators at once.
+func TestCorpusHoldsTheTagEdges(t *testing.T) {
+	for _, c := range []struct {
+		file   string
+		length int
+	}{
+		{"plans/valid-tag-64.json", 64},
+		{"plans/bad-tag-65.json", 65},
+	} {
+		var p plan.Plan
+		if err := json.Unmarshal(readCorpusFile(t, c.file), &p); err != nil {
+			t.Fatalf("decode %s: %v", c.file, err)
+		}
+		if len(p.Steps) != 1 {
+			t.Fatalf("%s has %d steps, want one", c.file, len(p.Steps))
+		}
+		var args struct {
+			Tags []string `json:"tags"`
+		}
+		if err := json.Unmarshal(p.Steps[0].Args, &args); err != nil {
+			t.Fatalf("decode the arguments of %s: %v", c.file, err)
+		}
+		if len(args.Tags) != 1 || len(args.Tags[0]) != len("tag:")+c.length {
+			t.Errorf("%s sets %v, want one tag of exactly %d name characters", c.file, args.Tags, c.length)
 		}
 	}
 }
@@ -1418,10 +1471,20 @@ func planReasonHolds(data []byte, reason string) bool {
 			if err := json.Unmarshal(data, &head); err != nil {
 				return false
 			}
-			return head.Version != plan.Version
+			return head.Version != plan.Version || carriesRefusedTag(data)
 		}
 	}
 	return false
+}
+
+// carriesRefusedTag reports whether a plan file's first step sets a tag the
+// stored-plan check refuses: the defect plans/bad-tag-65.json shows.
+func carriesRefusedTag(data []byte) bool {
+	var p plan.Plan
+	if err := json.Unmarshal(data, &p); err != nil {
+		return false
+	}
+	return executor.CheckPlanTags(p) != nil
 }
 
 // frameReasonHolds reports whether a frame shows the named defect.
