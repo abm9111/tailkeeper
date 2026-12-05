@@ -195,6 +195,93 @@ final class TailscaleTests: XCTestCase {
         XCTAssertEqual(fields["scope"], "devices:core")
     }
 
+    /// The scope probe (review 2, I3) asks the endpoint what the client itself
+    /// may do: no scope member and no tags. Its body is asserted byte for byte.
+    func testScopeProbeRequestHasNoScopeOrTags() async throws {
+        let transport = TailscaleFakeTransport([response(200, tokenBody)])
+        let client = TailscaleClient(transport: transport)
+        let grant = try await client.scopeProbe(clientID: testClientID, secret: testClientCredential)
+        XCTAssertEqual(grant.token, "EXAMPLE-issued-token")
+        XCTAssertNil(grant.scope, "an answer without a scope member reported one")
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 1)
+        let request = requests[0]
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.url.host, TailscaleClient.host)
+        XCTAssertEqual(request.url.path, "/api/v2/oauth/token")
+        XCTAssertEqual(request.headers["Content-Type"], "application/x-www-form-urlencoded")
+        XCTAssertNil(request.headers["Authorization"])
+        let fields = formFields(request.body)
+        XCTAssertEqual(fields["grant_type"], "client_credentials")
+        XCTAssertEqual(fields["client_id"], testClientID)
+        XCTAssertEqual(fields["client_secret"], testClientCredential)
+        XCTAssertNil(fields["scope"], "the scope probe asked for a scope")
+        XCTAssertNil(fields["tags"], "the scope probe carried tags")
+        XCTAssertEqual(
+            String(decoding: request.body, as: UTF8.self),
+            "grant_type=client_credentials&client_id=kTestClient01&client_secret=EXAMPLE-not-a-real-credential"
+        )
+    }
+
+    /// The narrowed request carries the scope and the setup tags; its body is
+    /// asserted byte for byte.
+    func testNarrowedRequestCarriesScopeAndTags() async throws {
+        let transport = TailscaleFakeTransport([response(200, tokenBody)])
+        let client = TailscaleClient(transport: transport)
+        let grant = try await client.tokenGrant(
+            clientID: testClientID,
+            secret: testClientCredential,
+            scope: TailscaleClient.writeScope,
+            tags: ["tag:ci", "tag:build"]
+        )
+        XCTAssertEqual(grant.token, "EXAMPLE-issued-token")
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 1)
+        let request = requests[0]
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.url.host, TailscaleClient.host)
+        XCTAssertEqual(request.url.path, "/api/v2/oauth/token")
+        XCTAssertEqual(request.headers["Content-Type"], "application/x-www-form-urlencoded")
+        XCTAssertNil(request.headers["Authorization"])
+        let fields = formFields(request.body)
+        XCTAssertEqual(fields["grant_type"], "client_credentials")
+        XCTAssertEqual(fields["client_id"], testClientID)
+        XCTAssertEqual(fields["client_secret"], testClientCredential)
+        XCTAssertEqual(fields["scope"], "devices:core")
+        XCTAssertEqual(fields["tags"], "tag:ci tag:build")
+        XCTAssertEqual(
+            String(decoding: request.body, as: UTF8.self),
+            "grant_type=client_credentials&client_id=kTestClient01"
+                + "&client_secret=EXAMPLE-not-a-real-credential&scope=devices%3Acore&tags=tag%3Aci+tag%3Abuild"
+        )
+    }
+
+    /// No description, reflection, dump or error of the client ever carries the
+    /// pasted secret or an issued token.
+    func testScopeProbeHidesTheSecretInDescriptionsAndErrors() async throws {
+        let transport = TailscaleFakeTransport([response(200, tokenBody)])
+        let client = TailscaleClient(transport: transport)
+        _ = try await client.scopeProbe(clientID: testClientID, secret: testClientCredential)
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 1)
+        let request = requests[0]
+        var dumped = ""
+        dump(request, to: &dumped)
+        for text in [String(describing: request), String(reflecting: request), dumped] {
+            XCTAssertFalse(text.contains(testClientCredential), text)
+            XCTAssertFalse(text.contains(testAccessToken), text)
+        }
+        let failing = TailscaleClient(transport: TailscaleFakeTransport([response(500)]))
+        do {
+            _ = try await failing.scopeProbe(clientID: testClientID, secret: testClientCredential)
+            XCTFail("a 500 answer was accepted")
+        } catch {
+            let text = String(describing: error) + String(reflecting: error)
+            XCTAssertFalse(text.contains(testClientCredential), text)
+            XCTAssertFalse(text.contains(testAccessToken), text)
+        }
+    }
+
     func testReadTokenHasNoTags() async throws {
         let transport = TailscaleFakeTransport([response(200, tokenBody)])
         let client = TailscaleClient(transport: transport)
@@ -209,6 +296,36 @@ final class TailscaleTests: XCTestCase {
         XCTAssertEqual(fields["scope"], "devices:core:read")
         XCTAssertNil(fields["tags"], "a read token is not scoped to any tag")
         XCTAssertEqual(fields["grant_type"], "client_credentials")
+    }
+
+    func testTokenGrantReadsScope() async throws {
+        let granted = Array(#"{"access_token":"EXAMPLE-issued-token","scope":"devices:core"}"#.utf8)
+        let transport = TailscaleFakeTransport([response(200, granted)])
+        let client = TailscaleClient(transport: transport)
+        let grant = try await client.tokenGrant(
+            clientID: testClientID,
+            secret: testClientCredential,
+            scope: TailscaleClient.writeScope,
+            tags: ["tag:ci"]
+        )
+        XCTAssertEqual(grant, TokenGrant(token: "EXAMPLE-issued-token", scope: "devices:core"))
+        let requests = await transport.recorded()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(formFields(requests[0].body)["scope"], "devices:core")
+        XCTAssertEqual(formFields(requests[0].body)["tags"], "tag:ci")
+    }
+
+    func testTokenGrantScopeMissingIsNil() async throws {
+        let transport = TailscaleFakeTransport([response(200, tokenBody)])
+        let client = TailscaleClient(transport: transport)
+        let grant = try await client.tokenGrant(
+            clientID: testClientID,
+            secret: testClientCredential,
+            scope: TailscaleClient.writeScope,
+            tags: ["tag:ci"]
+        )
+        XCTAssertEqual(grant.token, "EXAMPLE-issued-token")
+        XCTAssertNil(grant.scope, "a token answer without a scope reported one")
     }
 
     func testRedirectRefused() async throws {

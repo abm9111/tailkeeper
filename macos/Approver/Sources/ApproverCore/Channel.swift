@@ -393,4 +393,29 @@ public enum Descriptors {
         }
         return true
     }
+
+    /// closeAbove closes every open descriptor above `floor` and reports how
+    /// many it closed. A close-on-exec mark only helps across exec, and this
+    /// helper never execs again, so a socket launch closes what it inherited
+    /// instead of carrying a stray peer copy for its whole life (review 2,
+    /// M6). Descriptors up to and including `floor` are left alone.
+    public static func closeAbove(_ floor: Int32) -> Int {
+        let limit = getdtablesize()
+        guard limit > 0 else { return 0 }
+        var closed = 0
+        var descriptor: Int32 = 0
+        if floor < Int32.max {
+            descriptor = floor + 1
+        }
+        while descriptor < limit {
+            if fcntl(descriptor, F_GETFD) >= 0 {
+                if Darwin.close(descriptor) == 0 {
+                    closed += 1
+                }
+            }
+            if descriptor == Int32.max { break }
+            descriptor += 1
+        }
+        return closed
+    }
 }

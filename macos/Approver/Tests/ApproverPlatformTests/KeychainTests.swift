@@ -17,7 +17,10 @@ private let testGroup = KeychainNames.accessGroup(teamID: testTeamID, epoch: sec
 
 /// A Keychain that keeps its items in memory and records every dictionary it
 /// was handed, so a test asserts the whole query, not only that a call
-/// happened. Nothing here touches the real Keychain.
+/// happened. It answers the statuses the real keychain answers — duplicate
+/// on an add of an existing item, not found on an update or a delete of a
+/// missing one — so the stores' tolerances are exercised for real. Nothing
+/// here touches the real Keychain.
 private final class FakeKeychain: @unchecked Sendable {
     enum Operation: Equatable {
         case add
@@ -128,6 +131,7 @@ private final class FakeKeychain: @unchecked Sendable {
               let data = query[kSecValueData as String] as? Data else {
             return errSecParam
         }
+        guard items[key] == nil else { return errSecDuplicateItem }
         items[key] = data
         return errSecSuccess
     }
@@ -167,6 +171,7 @@ private final class FakeKeychain: @unchecked Sendable {
         deletionLog.append(query)
         if let status = forcedDeleteStatus { return status }
         guard let key = Self.itemKey(of: query) else { return errSecParam }
+        guard items[key] != nil else { return errSecItemNotFound }
         items[key] = nil
         return errSecSuccess
     }
@@ -855,5 +860,151 @@ final class KeychainTests: XCTestCase {
             before,
             "an update leaked the lock descriptor it opened"
         )
+    }
+
+    // Ruling B8: Remove deletes every write client of this helper in one call,
+    // and the query names no account.
+    func testRemoveAllQueryHasNoAccount() async throws {
+        let fake = FakeKeychain()
+        fake.forceDelete(errSecSuccess)
+        let store = KeychainSecretStore(teamID: testTeamID, api: fake.api())
+        try await store.removeAll()
+
+        let deletions = fake.deleted()
+        XCTAssertEqual(deletions.count, 1)
+        assertDictionary(
+            deletions[0],
+            equals: [
+                kSecClass as String: kSecClassGenericPassword as String,
+                kSecAttrService as String: KeychainNames.clientService,
+                kSecAttrAccessGroup as String: testGroup,
+                kSecUseDataProtectionKeychain as String: true,
+            ],
+            "the remove-all query"
+        )
+        XCTAssertNil(deletions[0][kSecAttrAccount as String], "the remove-all query named an account")
+        XCTAssertNil(deletions[0][kSecAttrAccessible as String])
+        XCTAssertNil(deletions[0][kSecAttrSynchronizable as String])
+    }
+
+    func testRemoveAllNotFoundIsSuccess() async throws {
+        let fake = FakeKeychain()
+        fake.forceDelete(errSecItemNotFound)
+        let store = KeychainSecretStore(teamID: testTeamID, api: fake.api())
+        do {
+            try await store.removeAll()
+        } catch {
+            XCTFail("removing no client threw \(error)")
+        }
+        XCTAssertEqual(fake.deleted().count, 1)
+    }
+
+    func testRemoveAllOtherStatusThrows() async throws {
+        let fake = FakeKeychain()
+        fake.forceDelete(errSecAuthFailed)
+        let store = KeychainSecretStore(teamID: testTeamID, api: fake.api())
+        do {
+            try await store.removeAll()
+            XCTFail("a failing remove-all was reported as removed")
+        } catch {
+            XCTAssertEqual(error as? KeychainError, .status(errSecAuthFailed))
+        }
+    }
+
+    // Final review F1, M-7: the fake answers the statuses the real keychain
+    // answers — duplicate on an add of an existing item, not found on an
+    // update or a delete of a missing one — so every tolerance in the stores
+    // and the epoch move is exercised the way it is met on this Mac, and a
+    // fake that drifts back to overwrite-and-always-succeed fails here first.
+    // The move scenario at the end pins the source side of this task: with
+    // both states readable the epoch move merges the ledgers into the
+    // current group, which the code before this task never wrote (it kept
+    // the current state untouched), so this test fails against that source.
+    func testFakeKeychainAnswersSecItemStatuses() async throws {
+        let fake = FakeKeychain()
+        fake.seed(service: KeychainNames.stateService, account: "state", data: Data("kept".utf8))
+        let stateQuery: [String: any Sendable] = [
+            kSecClass as String: kSecClassGenericPassword as String,
+            kSecAttrService as String: KeychainNames.stateService,
+            kSecAttrAccount as String: "state",
+            kSecAttrAccessGroup as String: testGroup,
+        ]
+        var absentQuery = stateQuery
+        absentQuery[kSecAttrAccount as String] = "absent"
+        var addQuery = stateQuery
+        addQuery[kSecValueData as String] = Data("other".utf8)
+        let addStatus = fake.api().add(addQuery)
+        XCTAssertEqual(addStatus, errSecDuplicateItem, "an add of an existing item answered success")
+        let kept = fake.api().copyMatching(stateQuery)
+        XCTAssertEqual(kept.1, Data("kept".utf8), "a duplicate add overwrote the item")
+        let missingUpdate = fake.api().update(
+            absentQuery,
+            [kSecValueData as String: Data("value".utf8)]
+        )
+        XCTAssertEqual(missingUpdate, errSecItemNotFound, "an update of a missing item answered success")
+        let missingDelete = fake.api().delete(absentQuery)
+        XCTAssertEqual(missingDelete, errSecItemNotFound, "a delete of a missing item answered success")
+
+        let recorder = MigrationRecorder()
+        let grouped = FakeMigrationKeychain(recorder: recorder)
+        var previousState = HelperState()
+        previousState.ledger = [
+            LedgerEntry(
+                planID: testPlanID,
+                sealedSHA256Hex: String(repeating: "ab", count: 32),
+                at: Date(timeIntervalSince1970: 1_700_000_000),
+                keyClass: .biometric,
+                outcome: "applied"
+            )
+        ]
+        previousState.highestEpoch = 1
+        grouped.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: KeychainNames.accessGroup(teamID: testTeamID, epoch: 1),
+            data: try JSONEncoder().encode(previousState)
+        )
+        grouped.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: KeychainNames.accessGroup(teamID: testTeamID, epoch: 2),
+            data: try JSONEncoder().encode(HelperState())
+        )
+
+        let moved = try await EpochMigration.run(
+            api: grouped.api(),
+            keys: KeyAPI(
+                create: { _, _, _ in throw EnclaveError.keyMissing },
+                exists: { _, _ in false },
+                sign: { _, _, _, _ in throw EnclaveError.keyMissing },
+                delete: { _, _ in errSecSuccess }
+            ),
+            teamID: testTeamID,
+            epoch: 2,
+            lock: NoopStatusTestLock()
+        )
+
+        XCTAssertEqual(moved, .moved(secrets: 0))
+        guard let mergedData = grouped.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: KeychainNames.accessGroup(teamID: testTeamID, epoch: 2)
+        ) else {
+            XCTFail("the merged state vanished")
+            return
+        }
+        XCTAssertEqual(
+            try JSONDecoder().decode(HelperState.self, from: mergedData).ledger.map(\.planID),
+            [testPlanID],
+            "the move kept the current state and lost the previous ledger"
+        )
+    }
+}
+
+/// A lock that takes nothing: the merge scenario in the fake-status test
+/// only needs the move to run, not to hold a real file lock.
+private struct NoopStatusTestLock: StateUpdateLock {
+    func hold<T: Sendable>(_ body: @Sendable () throws -> T) async throws -> T {
+        try body()
     }
 }

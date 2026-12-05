@@ -12,6 +12,7 @@ public enum Kind: String, Sendable, CaseIterable {
     case result
     case cancel
     case publicKeys = "public_keys"
+    case setup
     case auditQuery = "audit_query"
     case auditReply = "audit_reply"
 }

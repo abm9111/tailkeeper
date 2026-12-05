@@ -2,28 +2,19 @@
 // over protocols with in-memory fakes: the authenticator, the key, the secret
 // store, the state store, the clock and the HTTP transport. The order is fixed:
 // parse the bytes, admit the peer, check the limits, read the facts with a
-// read-only token, decide the key class, take the popup slot, ask, check the
-// answered key class, sign, re-read, request the write token, write the
-// in-flight ledger entry, write once, read back, settle and save. The token is a
+// read-only token, decide the key class, take the popup slot, show the helper's
+// own review sheet, ask the system sheet, check the answered key class, sign,
+// re-read, request the write token, write the in-flight ledger entry, write
+// once, read back, settle and save. The token is a
 // local value: it is never stored, logged or returned. The session is an actor,
 // so two runs cannot interleave and a second run is refused as busy.
 //
-// Every write to the store goes through StateStore.update and mutates only the
-// fields this session owns: ledger entries, limits and highestEpoch. The state
-// loaded at the start is only read; it is never written back, so a settings
-// change that lands while the popup is open is not undone by the approval and a
-// ledger entry written meanwhile is not dropped (review 1, I-1). After the
-// prompt the kill switch and the configuration are read fresh through update,
-// before the write token is requested.
+// Every write goes through StateStore.update and mutates only the fields this
+// session owns, so a settings change or a ledger entry that lands while the
+// popup is open survives (review 1, I-1). The kill switch and configuration
+// are re-read fresh through update before the write token is requested.
 
 import Foundation
-
-/// What asks the person and names the key class that answered (S2 supplies
-/// LocalAuthentication and the Secure Enclave; tests supply a fake).
-public protocol Authenticator: Sendable {
-    var touchIDAvailable: Bool { get }
-    func approve(reason: String, requirement: Requirement) async throws -> KeyClass
-}
 
 /// The write client's credentials for one tailnet (S2 supplies the Keychain).
 public protocol SecretStore: Sendable {
@@ -115,15 +106,22 @@ private struct FetchedFacts: Sendable {
     let facts: Facts
 }
 
-/// What the helper decided to ask for, and the sheet's reason (S2, R7).
+/// What the helper decided to ask for, the sheet it shows first and the system
+/// sheet's reason (S2, R7, B1).
 private struct PreparedApproval: Sendable {
     let admitted: AdmittedPlan
     let fetched: FetchedFacts
     let requirement: Requirement
     let passwordAsPresence: Bool
+    let callerMinimum: Assurance
+    let minimum: Assurance
     let reason: String
+    let sheet: ReviewSheet
 
     var plan: SealedPlan { admitted.plan }
+    var basis: DecisionBasis {
+        DecisionBasis(plan: plan, facts: fetched.facts, passwordAsPresence: passwordAsPresence, callerMinimum: callerMinimum, minimum: minimum)
+    }
 }
 
 /// The answered key class and the instant the answer stands at.
@@ -164,6 +162,7 @@ private enum Stage<Value: Sendable>: Sendable {
 /// the whole flow (review 4, CODE-001).
 public actor ApprovalSession {
     private let auth: Authenticator
+    private let reviewer: ChangeReviewer
     private let signer: Signer
     private let secrets: SecretStore
     private let state: StateStore
@@ -173,6 +172,7 @@ public actor ApprovalSession {
 
     public init(
         auth: Authenticator,
+        reviewer: ChangeReviewer,
         signer: Signer,
         secrets: SecretStore,
         state: StateStore,
@@ -180,6 +180,7 @@ public actor ApprovalSession {
         clock: Clock
     ) {
         self.auth = auth
+        self.reviewer = reviewer
         self.signer = signer
         self.secrets = secrets
         self.state = state
@@ -189,10 +190,9 @@ public actor ApprovalSession {
 
     /// run carries one sealed plan through the approval session. A refusal
     /// before the prompt records nothing and spends no popup slot; a deny
-    /// records "denied" and starts the ten-minute silence; a write is preceded
-    /// by an in-flight ledger entry, and a save that fails after the write makes
-    /// the outcome unknown. Each stage below hands a value forward or returns
-    /// the result, so no single function is the whole flow.
+    /// records "denied" and starts the ten-minute silence; a late failed save
+    /// after a write makes the outcome unknown. Each stage hands a value
+    /// forward or returns the result, so no single function is the whole flow.
     public func run(
         sealed: [UInt8],
         explainerModelled: Bool,
@@ -253,7 +253,7 @@ public actor ApprovalSession {
 
     /// admitStage parses the plan and applies every start-of-run refusal: the
     /// epoch, a used plan, a no-change plan and the popup limits. A refusal
-    /// here spends no slot and records nothing but the epoch.
+    /// spends no slot and records nothing but the epoch.
     private func admitStage(sealed: [UInt8], peerEpoch: Int) async -> Stage<AdmittedPlan> {
         let plan: SealedPlan
         do {
@@ -262,8 +262,7 @@ public actor ApprovalSession {
             return .result(Self.failedResult(0))
         }
 
-        // The start-of-run copy is read only. Every save below is an update, so
-        // nothing loaded here is ever written back over a later change.
+        // The start-of-run copy is read only; every save below is an update.
         var helper: HelperState
         do {
             helper = try await state.load()
@@ -313,7 +312,7 @@ public actor ApprovalSession {
 
         let readToken: String
         do {
-            readToken = try await tailscale.token(
+            readToken = try await tailscale.scopedToken(
                 clientID: credentials.clientID,
                 secret: credentials.secret,
                 scope: TailscaleClient.readScope,
@@ -344,6 +343,7 @@ public actor ApprovalSession {
         peerEpoch: Int
     ) async -> Stage<PreparedApproval> {
         let plan = admitted.plan
+        let minimum = Policy.effectiveMinimum(plan: plan, facts: fetched.facts, floor: admitted.helper.tierFloor, callerMinimum: minAssurance)
         let decision: Decision
         do {
             decision = try Policy.decide(
@@ -351,7 +351,7 @@ public actor ApprovalSession {
                 facts: fetched.facts,
                 explainerModelled: explainerModelled,
                 touchIDAvailable: auth.touchIDAvailable,
-                minAssurance: minAssurance,
+                minAssurance: minimum,
                 passwordAsPresence: admitted.helper.passwordAsPresence,
                 now: admitted.now
             )
@@ -370,19 +370,36 @@ public actor ApprovalSession {
             await persistAdmission(peerEpoch: peerEpoch)
             return .result(Self.refusedResult(.unsupportedTool))
         }
+        // A reason that would cut a tag or hide one behind "and N more" cannot
+        // be shown faithfully, so the change refuses before the popup (final review F1, M1).
+        guard Display.reasonFits(deviceName: fetched.facts.deviceName, deviceID: fetched.facts.deviceID,
+            added: change.added, removed: change.removed) else {
+            await persistAdmission(peerEpoch: peerEpoch)
+            return .result(Self.refusedResult(.unsupportedTool))
+        }
+        let sheet = ReviewSheet.build(
+            plan: plan,
+            facts: fetched.facts,
+            requirement: decision.requirement,
+            explainerModelled: explainerModelled,
+            passwordAsPresence: decision.passwordAsPresence
+        )
         return .proceed(PreparedApproval(
             admitted: admitted,
             fetched: fetched,
             requirement: decision.requirement,
             passwordAsPresence: decision.passwordAsPresence,
-            reason: reason
+            callerMinimum: minAssurance,
+            minimum: minimum,
+            reason: reason,
+            sheet: sheet
         ))
     }
 
     /// takeSlot takes the popup slot immediately before the prompt, after every
     /// refusal above has been decided, so a refusal spends no slot. The update
-    /// re-admits on fresh state: a kill switch or a tombstone since the start
-    /// refuses here and wins over the slot.
+    /// re-admits on fresh state, so a kill switch or a tombstone since the
+    /// start refuses here and wins over the slot.
     private func takeSlot(_ prepared: PreparedApproval, peerEpoch: Int) async -> Stage<Void> {
         let plan = prepared.plan
         do {
@@ -399,19 +416,15 @@ public actor ApprovalSession {
         return .proceed(())
     }
 
-    /// recheckSettings reads the owner's settings fresh after the prompt and
-    /// before anything is signed or a write token is requested: the kill switch
-    /// works while a popup is open (review 1, I-1), and an opt-in the decision
-    /// used that has since been turned off refuses (review 4, n-2 / VIGIL
-    /// SEC-001).
+    /// recheckSettings reads the owner's settings fresh after the prompt, and
+    /// again immediately before the write token is minted: the kill switch
+    /// works while a popup is open (review 1, I-1) and stops the token itself
+    /// (final review F1, M3); an opt-in turned off since (review 4, n-2) or a
+    /// tier floor that changed the decision's minimum (round 7) refuses.
     private func recheckSettings(_ prepared: PreparedApproval) async -> Stage<Void> {
         do {
             try await state.update { fresh in
-                guard !fresh.killSwitch else { throw Refusal.killSwitchOn }
-                guard fresh.configured else { throw Refusal.notConfigured }
-                if prepared.passwordAsPresence, !fresh.passwordAsPresence {
-                    throw Refusal.presenceUnavailable
-                }
+                try fresh.requireDecisionStands(prepared.basis)
             }
         } catch let refusal as Refusal {
             return .result(Self.refusedResult(refusal))
@@ -421,21 +434,43 @@ public actor ApprovalSession {
         return .proceed(())
     }
 
-    /// promptStage takes the slot, asks the person, and checks what came back:
-    /// the answered class, the plan's expiry and the owner's fresh settings. A
-    /// deny records itself and starts the ten-minute silence.
+    /// promptStage takes the slot, shows the helper's own review sheet, then
+    /// asks the person through the system sheet, and checks the answered
+    /// class, the expiry and the fresh settings. A deny records itself; a
+    /// cancel records nothing (ruling B2).
     private func promptStage(_ prepared: PreparedApproval, peerEpoch: Int) async -> Stage<ApprovedApproval> {
+        // A task the caller cancelled before the popup shows nothing and
+        // spends no slot (review 1, M-9).
+        if Task.isCancelled { return .result(Self.notRunResult()) }
         let slot = await takeSlot(prepared, peerEpoch: peerEpoch)
         if case let .result(result) = slot {
             return .result(result)
         }
 
+        switch await reviewer.review(prepared.sheet) {
+        case .deny:
+            return .result(await recordDenial(prepared))
+        case .cancelled:
+            return .result(Self.notRunResult())
+        case .approve:
+            break
+        }
+        // The sheet can be up when the caller cancels: an approve that lands
+        // after the cancellation is not an approval, and nothing is recorded.
+        if Task.isCancelled { return .result(Self.notRunResult()) }
+
         let keyClass: KeyClass
         do {
             keyClass = try await auth.approve(reason: prepared.reason, requirement: prepared.requirement)
         } catch {
+            // A deny that lands after the caller cancelled is not a deny:
+            // nothing is recorded and the silence never starts (review 1, I-1).
+            if Task.isCancelled { return .result(Self.notRunResult()) }
             return .result(await recordDenial(prepared))
         }
+        // An approve the sheet returned after the cancellation is not one
+        // either (review 1, I-1): no signature follows it.
+        if Task.isCancelled { return .result(Self.notRunResult()) }
 
         // The sheet is the trust anchor, but the class it answered is checked
         // here: a passcode answer to a biometric requirement, or a biometric
@@ -460,8 +495,7 @@ public actor ApprovalSession {
         return .proceed(ApprovedApproval(prepared: prepared, keyClass: keyClass, at: at))
     }
 
-    /// recordDenial writes the deny and starts the ten-minute silence through
-    /// one update, so nothing loaded at the start is written back.
+    /// recordDenial writes the deny and starts the silence through one update.
     private func recordDenial(_ prepared: PreparedApproval) async -> ApprovalResult {
         let at = clock.now()
         _ = try? await state.update { fresh in
@@ -504,8 +538,7 @@ public actor ApprovalSession {
         }
     }
 
-    /// writeStage re-reads the device, checks the approved precondition, gets
-    /// the write token and writes once.
+    /// writeStage re-reads the device, checks the precondition, writes once.
     private func writeStage(_ signed: SignedApproval) async -> ApprovalResult {
         let approved = signed.approved
         let plan = approved.plan
@@ -529,9 +562,17 @@ public actor ApprovalSession {
             return signed.result(.preconditionFailed)
         }
 
+        // One more cancel re-check before the write token (review 2, I1): a
+        // caller that cancelled after the approval gets the same unrecorded
+        // notRun — no write token, no POST, no ledger entry, no silence.
+        guard !Task.isCancelled else { return Self.notRunResult() }
+        // The settings are read fresh once more immediately before the token
+        // request (final review F1, M3): off means no tokens, so a switch
+        // flipped after the post-sheet check stops the token before it exists.
+        if case let .result(result) = await recheckSettings(approved.prepared) { return result }
         let writeToken: String
         do {
-            writeToken = try await tailscale.token(
+            writeToken = try await tailscale.scopedToken(
                 clientID: approved.prepared.fetched.credentials.clientID,
                 secret: approved.prepared.fetched.credentials.secret,
                 scope: TailscaleClient.writeScope,
@@ -550,22 +591,16 @@ public actor ApprovalSession {
     }
 
     /// postWrite writes the in-flight entry, sends the one POST and settles on
-    /// the read-back. The in-flight update re-checks the kill switch and the
-    /// configuration immediately before the write (review 4, n-1), and the
-    /// opt-in as well when the decision used it (review 5, M-3): a setting
-    /// turned off between the post-prompt re-read and this update refuses here.
-    /// A save that fails there refuses with no key class and no signature: a
-    /// refused result must not carry either (review 4, N-2).
+    /// the read-back. The in-flight update re-checks the kill switch, the
+    /// configuration, the opt-in and the tier floor immediately before the
+    /// write (review 4, n-1, review 5, M-3, round 7); a save that fails there
+    /// refuses with no key class and no signature (review 4, N-2).
     private func postWrite(_ signed: SignedApproval, writeToken: String) async -> ApprovalResult {
         let approved = signed.approved
         let plan = approved.plan
         do {
             try await state.update { fresh in
-                guard !fresh.killSwitch else { throw Refusal.killSwitchOn }
-                guard fresh.configured else { throw Refusal.notConfigured }
-                if approved.passwordAsPresence, !fresh.passwordAsPresence {
-                    throw Refusal.presenceUnavailable
-                }
+                try fresh.requireDecisionStands(approved.prepared.basis)
                 try fresh.record(Self.ledgerEntry(
                     plan: plan,
                     at: approved.at,
@@ -605,8 +640,7 @@ public actor ApprovalSession {
         )
     }
 
-    /// recordLedger appends one outcome entry through an update and never writes
-    /// back any field the session did not name.
+    /// recordLedger appends one outcome entry through an update.
     private func recordLedger(_ approved: ApprovedApproval, outcome: String) async {
         _ = try? await state.update { fresh in
             try? fresh.record(Self.ledgerEntry(
@@ -619,8 +653,7 @@ public actor ApprovalSession {
         }
     }
 
-    /// settle is the short form of the outcome settle below: the same update,
-    /// the same in-flight replacement, for a signed approval.
+    /// settle is the short form of the settle below, for a signed approval.
     private func settle(_ signed: SignedApproval, outcome: Outcome, ledger: String) async -> ApprovalResult {
         await settle(
             plan: signed.approved.plan,
@@ -633,8 +666,7 @@ public actor ApprovalSession {
         )
     }
 
-    /// persistAdmission raises the recorded epoch through one update and never
-    /// writes any other field. A refused admission saves nothing.
+    /// persistAdmission raises the recorded epoch through one update.
     private func persistAdmission(peerEpoch: Int) async {
         _ = try? await state.update { fresh in
             try fresh.admit(peerEpoch: peerEpoch, minimum: securityEpoch)
@@ -642,8 +674,7 @@ public actor ApprovalSession {
     }
 
     /// settle replaces the in-flight entry with the outcome and releases the
-    /// popup slot, through one update. A save that fails after the write makes
-    /// the outcome unknown whatever the read-back said.
+    /// popup slot; a late failed save makes the outcome unknown.
     private func settle(
         plan: SealedPlan,
         keyClass: KeyClass,
@@ -745,6 +776,12 @@ public actor ApprovalSession {
         return "outcome_unknown"
     }
 
+    /// The unrecorded notRun a cancelled run returns (ruling B2): no key
+    /// class, no signature, no flag; the slot stays spent, nothing is written.
+    private static func notRunResult() -> ApprovalResult {
+        ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil, passwordAsPresence: false)
+    }
+
     private static func refusedResult(_ refusal: Refusal) -> ApprovalResult {
         ApprovalResult(outcome: .refused(refusal), keyClass: nil, signature: nil)
     }
@@ -759,15 +796,18 @@ public actor ApprovalSession {
         }
         return 0
     }
+}
 
-    private static func hex(_ bytes: [UInt8]) -> String {
-        let digits = Array("0123456789abcdef".utf8)
-        var out: [UInt8] = []
-        out.reserveCapacity(bytes.count * 2)
-        for byte in bytes {
-            out.append(digits[Int(byte >> 4)])
-            out.append(digits[Int(byte & 0x0F)])
-        }
-        return String(decoding: out, as: UTF8.self)
+/// hex is the lowercase hex a ledger entry records the plan digest under. It
+/// sits at file scope so the actor stays inside the lint ratchet's type-body
+/// limit.
+private func hex(_ bytes: [UInt8]) -> String {
+    let digits = Array("0123456789abcdef".utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count * 2)
+    for byte in bytes {
+        out.append(digits[Int(byte >> 4)])
+        out.append(digits[Int(byte & 0x0F)])
     }
+    return String(decoding: out, as: UTF8.self)
 }

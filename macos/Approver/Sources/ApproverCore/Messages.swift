@@ -57,6 +57,31 @@ public struct ResultBody: Equatable, Sendable {
     }
 }
 
+/// The setup message (B6): the epoch, the tags tailkeeper may manage and the
+/// tailnet the write client belongs to. S3 sends it and the helper parses it.
+public struct SetupBody: Equatable, Sendable {
+    public let epoch: Int
+    public let tags: [String]
+    public let tailnetID: String
+
+    public init(epoch: Int, tags: [String], tailnetID: String) {
+        self.epoch = epoch
+        self.tags = tags
+        self.tailnetID = tailnetID
+    }
+
+    /// encode writes the setup frame Wire.decode reads back. A value B6 refuses
+    /// is still encoded: the parser is the one place the rule lives.
+    public func encode() -> [UInt8] {
+        (try? Wire.encode(Messages.setup(self))) ?? []
+    }
+
+    /// parse reads a setup frame and requires every field B6 defines.
+    public static func parse(_ bytes: [UInt8]) throws(WireError) -> SetupBody {
+        try Messages.decodeSetup(Wire.decode(bytes))
+    }
+}
+
 /// Why a frame body is not one this side accepts. A frame read by the wrong
 /// decoder, bytes that are not the canonical encoding of the body they claim,
 /// and a decoded body whose value breaks a closed set or a range are three
@@ -162,6 +187,75 @@ public enum Messages {
             minAssurance: assurance,
             sealed: sealed
         )
+    }
+
+    /// maximumSetupTags, maximumSetupTagLength and maximumTailnetIDLength bound
+    /// the setup body, Go's maxSetupTags, maxSetupTagLength and
+    /// maxTailnetIDLength (B6).
+    private static let maximumSetupTags = 16
+    private static let maximumSetupTagLength = 64
+    private static let maximumTailnetIDLength = 64
+
+    /// setup builds the setup frame (B6): the epoch, the tags and the tailnet.
+    public static func setup(_ body: SetupBody) -> Frame {
+        Frame(kind: .setup, body: .object([
+            ("epoch", .number(String(body.epoch))),
+            ("tags", .array(body.tags.map { JSONValue.string($0) })),
+            ("tailnet_id", .string(body.tailnetID)),
+        ]))
+    }
+
+    /// decodeSetup reads the setup body: an epoch of at least 1, one to sixteen
+    /// sorted unique tags and a printable tailnet ID (B6).
+    public static func decodeSetup(_ f: Frame) throws(WireError) -> SetupBody {
+        guard f.kind == .setup else { throw wrongKind(.setup, f.kind) }
+        guard let members = objectMembers(f.body, allowed: ["epoch", "tags", "tailnet_id"]),
+              let epochValue = field(members, "epoch"),
+              let epoch = integer(epochValue),
+              let tagsValue = field(members, "tags"),
+              let tailnetValue = field(members, "tailnet_id"),
+              let tailnet = string(tailnetValue) else {
+            throw .message(.notCanonical)
+        }
+        var tags: [String] = []
+        switch tagsValue {
+        case .null:
+            break
+        case let .array(tagValues):
+            for value in tagValues {
+                guard let tag = string(value) else { throw .message(.notCanonical) }
+                tags.append(tag)
+            }
+        default:
+            throw .message(.notCanonical)
+        }
+        guard epoch >= 1 else {
+            throw .message(.badField("the setup body names epoch \(epoch), and an epoch is at least 1"))
+        }
+        guard (1...maximumSetupTags).contains(tags.count) else {
+            throw .message(.badField(
+                "the setup body names \(tags.count) tags, and a setup names 1 to \(maximumSetupTags)"
+            ))
+        }
+        var previous: [UInt8]?
+        for tag in tags {
+            guard validTag(tag) else {
+                throw .message(.badField(
+                    "the setup body's tag \(tag) is not tag: and 1 to \(maximumSetupTagLength) of a-z, 0-9 or -"
+                ))
+            }
+            let bytes = Array(tag.utf8)
+            if let previous, !previous.lexicographicallyPrecedes(bytes) {
+                throw .message(.badField("the setup body's tags are not sorted and unique"))
+            }
+            previous = bytes
+        }
+        guard validTailnetID(tailnet) else {
+            throw .message(.badField(
+                "the setup body's tailnet ID is not 1 to \(maximumTailnetIDLength) printable characters without a space"
+            ))
+        }
+        return SetupBody(epoch: epoch, tags: tags, tailnetID: tailnet)
     }
 
     /// result builds the result frame from an approval result. now is the
@@ -387,7 +481,7 @@ public enum Messages {
             return "wrong_key_class"
         case .stateUnsaved:
             return "state_unsaved"
-        case .presenceUnavailable:
+        case .presenceUnavailable, .tierFloorRaised:
             return "presence_unavailable"
         }
     }
@@ -502,6 +596,25 @@ public enum Messages {
 
     private static func encodeBase64(_ bytes: [UInt8]) -> String {
         Data(bytes).base64EncodedString()
+    }
+
+    /// validTag reports whether tag is "tag:" and 1 to 64 characters of a-z,
+    /// 0-9 or -, Go's validSetupTag.
+    private static func validTag(_ tag: String) -> Bool {
+        guard tag.hasPrefix("tag:") else { return false }
+        let name = Array(tag.utf8.dropFirst(4))
+        guard (1...maximumSetupTagLength).contains(name.count) else { return false }
+        return name.allSatisfy { byte in
+            (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39) || byte == 0x2D
+        }
+    }
+
+    /// validTailnetID reports whether text is 1 to 64 printable ASCII bytes
+    /// without a space, Go's validTailnetID.
+    private static func validTailnetID(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard (1...maximumTailnetIDLength).contains(bytes.count) else { return false }
+        return bytes.allSatisfy { $0 >= 0x21 && $0 <= 0x7E }
     }
 
     /// validPoint is the same check Go's ecdsa.ParseUncompressedPublicKey makes:

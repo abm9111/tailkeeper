@@ -10,14 +10,33 @@ import ApproverCore
 import Foundation
 import Security
 
-/// The four Keychain operations, as the stores see them.
+/// One item a copyAll query found: the account it was stored under and its
+/// value. The epoch move re-adds both under the new access group.
+public struct KeychainItem: Equatable, Sendable {
+    public let account: String
+    public let data: Data
+
+    public init(account: String, data: Data) {
+        self.account = account
+        self.data = data
+    }
+}
+
+/// The Keychain operations, as the stores see them.
 public struct KeychainAPI: Sendable {
     public var add: @Sendable ([String: any Sendable]) -> OSStatus
     public var copyMatching: @Sendable ([String: any Sendable]) -> (OSStatus, Data?)
     public var update: @Sendable ([String: any Sendable], [String: any Sendable]) -> OSStatus
     public var delete: @Sendable ([String: any Sendable]) -> OSStatus
+    /// copyAll lists every item a query matches, with its account and value,
+    /// because the epoch move has to re-add each under the new access group and
+    /// the single-item copyMatching cannot carry more than one. The default
+    /// refuses, so a shim built without it cannot move anything.
+    public var copyAll: @Sendable ([String: any Sendable]) -> (OSStatus, [KeychainItem]?) = { _ in
+        (errSecUnimplemented, nil)
+    }
 
-    /// live is the whole Keychain surface the helper uses: four calls and no
+    /// live is the whole Keychain surface the helper uses: five calls and no
     /// branches. No test calls it.
     public static let live = KeychainAPI(
         add: { query in
@@ -33,6 +52,9 @@ public struct KeychainAPI: Sendable {
         },
         delete: { query in
             SecItemDelete(KeychainAPI.cfDictionary(query))
+        },
+        copyAll: { query in
+            KeychainAPI.copyEvery(query)
         }
     )
 
@@ -45,6 +67,28 @@ public struct KeychainAPI: Sendable {
             bridged[key] = value
         }
         return bridged as CFDictionary
+    }
+
+    /// copyEvery is the one live read that returns more than one item. It asks
+    /// for attributes and data, so each row carries the account to re-add the
+    /// value under.
+    private static func copyEvery(_ query: [String: any Sendable]) -> (OSStatus, [KeychainItem]?) {
+        var all = query
+        all[kSecMatchLimit as String] = kSecMatchLimitAll as String
+        all[kSecReturnAttributes as String] = true
+        all[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(cfDictionary(all), &result)
+        if status == errSecItemNotFound { return (errSecItemNotFound, []) }
+        guard status == errSecSuccess else { return (status, nil) }
+        guard let rows = result as? [[String: Any]] else { return (errSecDecode, nil) }
+        var items: [KeychainItem] = []
+        for row in rows {
+            guard let account = row[kSecAttrAccount as String] as? String,
+                  let data = row[kSecValueData as String] as? Data else { continue }
+            items.append(KeychainItem(account: account, data: data))
+        }
+        return (errSecSuccess, items)
     }
 }
 
@@ -81,12 +125,21 @@ public enum KeychainNames {
     public static func accessGroup(teamID: String, epoch: Int) -> String {
         "\(teamID).dev.shadow.tailkeeper.approver.e\(epoch)"
     }
+
+    /// accessGroups is what the entitlement lists (ruling B9): the current
+    /// group and, above epoch 1, the one before it, so the launch that moves an
+    /// epoch can still read what it is moving.
+    public static func accessGroups(teamID: String, epoch: Int) -> [String] {
+        let current = accessGroup(teamID: teamID, epoch: epoch)
+        guard epoch > 1 else { return [current] }
+        return [current, accessGroup(teamID: teamID, epoch: epoch - 1)]
+    }
 }
 
 /// The dictionaries every operation shares. A match, update or delete query is
 /// the base query; an add carries the accessibility and the value; a read adds
 /// the return keys.
-private enum KeychainQuery {
+enum KeychainQuery {
     static func base(service: String, account: String, group: String) -> [String: any Sendable] {
         [
             kSecClass as String: kSecClassGenericPassword as String,
@@ -116,11 +169,22 @@ private enum KeychainQuery {
         query[kSecMatchLimit as String] = kSecMatchLimitOne as String
         return query
     }
+
+    /// deleteAll matches every generic-password item of a service in a group.
+    /// It names no account, because Remove deletes whatever tailnets stored.
+    static func deleteAll(service: String, group: String) -> [String: any Sendable] {
+        [
+            kSecClass as String: kSecClassGenericPassword as String,
+            kSecAttrService as String: service,
+            kSecAttrAccessGroup as String: group,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+    }
 }
 
 /// The three operations both stores share, written once so the update-then-add
 /// rule and the status mapping cannot drift apart.
-private enum KeychainStore {
+enum KeychainStore {
     static func group(teamID: String) -> String {
         KeychainNames.accessGroup(teamID: teamID, epoch: securityEpoch)
     }
@@ -303,7 +367,7 @@ final class StateFileLock: @unchecked Sendable {
 /// exclusive, bounded file lock; the lock file is required, so no store can
 /// run an update unserialised.
 public struct KeychainStateStore: StateStore, Sendable {
-    private static let account = "state"
+    static let account = "state"
 
     /// gates is the registry every store in this process shares, keyed by the
     /// lock file it was given.
@@ -389,8 +453,8 @@ public struct KeychainStateStore: StateStore, Sendable {
 /// One write client per tailnet, selected by the tailnet ID and never by a
 /// context name (ruling R5).
 public struct KeychainSecretStore: SecretStore, Sendable {
-    private let teamID: String
-    private let api: KeychainAPI
+    let teamID: String
+    let api: KeychainAPI
 
     /// The stored value is S9's JSON: the OAuth client id and its secret.
     private struct Credentials: Codable {
@@ -449,5 +513,20 @@ public struct KeychainSecretStore: SecretStore, Sendable {
             account: tailnetID,
             group: KeychainStore.group(teamID: teamID)
         )
+    }
+
+    /// removeAll deletes every write client this helper stored (ruling B8).
+    /// The query names no account, so one call covers every tailnet, and an
+    /// empty service is still a success.
+    public func removeAll() async throws {
+        let status = api.delete(
+            KeychainQuery.deleteAll(
+                service: KeychainNames.clientService,
+                group: KeychainStore.group(teamID: teamID)
+            )
+        )
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError.status(status)
+        }
     }
 }

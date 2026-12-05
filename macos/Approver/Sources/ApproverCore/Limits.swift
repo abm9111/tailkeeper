@@ -76,4 +76,41 @@ public struct Limits: Codable, Equatable, Sendable {
             suppressedUntil = now.addingTimeInterval(Self.suppression)
         }
     }
+
+    /// merged combines two popup histories so an epoch move that meets a
+    /// current state written by settings keeps every popup timestamp, the
+    /// later deny-suppression deadline and the fuller rolling daily window
+    /// (agy review I-2). A timestamp recorded in both snapshots counts once
+    /// unless one snapshot itself held repeated entries at that instant.
+    public func merged(with other: Limits) -> Limits {
+        var selfCounts: [Date: Int] = [:]
+        for timestamp in popups {
+            selfCounts[timestamp, default: 0] += 1
+        }
+        var otherCounts: [Date: Int] = [:]
+        for timestamp in other.popups {
+            otherCounts[timestamp, default: 0] += 1
+        }
+        var combined: [Date] = []
+        for timestamp in Set(selfCounts.keys).union(otherCounts.keys).sorted() {
+            let count = max(selfCounts[timestamp] ?? 0, otherCounts[timestamp] ?? 0)
+            for _ in 0..<count {
+                combined.append(timestamp)
+            }
+        }
+        var result = Limits()
+        result.popups = combined
+        switch (suppressedUntil, other.suppressedUntil) {
+        case let (lhs?, rhs?):
+            result.suppressedUntil = max(lhs, rhs)
+        case let (lhs?, nil):
+            result.suppressedUntil = lhs
+        case let (nil, rhs?):
+            result.suppressedUntil = rhs
+        case (nil, nil):
+            result.suppressedUntil = nil
+        }
+        result.busy = busy || other.busy
+        return result
+    }
 }

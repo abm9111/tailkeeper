@@ -4,7 +4,7 @@ import XCTest
 
 @testable import ApproverCore
 
-private let corpusRoot = URL(fileURLWithPath: #filePath)
+let corpusRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
     .deletingLastPathComponent()
@@ -12,9 +12,10 @@ private let corpusRoot = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("../internal/approver/testdata/conformance")
     .standardizedFileURL
 
-/// The manifest format this test reads; the Go generator writes version 3,
-/// whose second edition adds the typed bodies and the signed messages.
-private let manifestVersion = 3
+/// The manifest format this test reads; the Go generator writes version 6,
+/// whose fifth edition puts setup-null-tags in canonical key order with
+/// bad_field on both sides (agy review M-2).
+private let manifestVersion = 6
 
 /// The corpus is only a conformance corpus if it is this large.
 private let minimumEntries = 80
@@ -54,6 +55,33 @@ private let requiredCaseNames: [String] = [
     "bodies/public-keys-valid.bin",
     "bodies/public-keys-wrong-kind.bin",
     "bodies/public-keys-wrong-prefix.bin",
+    "bodies/setup-16-tags.bin",
+    "bodies/setup-17-tags.bin",
+    "bodies/setup-bad-tag-char.bin",
+    "bodies/setup-case-variant.bin",
+    "bodies/setup-duplicate-member.bin",
+    "bodies/setup-duplicate-tag.bin",
+    "bodies/setup-epoch-negative-zero.bin",
+    "bodies/setup-missing-member.bin",
+    "bodies/setup-no-tags.bin",
+    "bodies/setup-null-tags.bin",
+    "bodies/setup-tag-64.bin",
+    "bodies/setup-tag-65.bin",
+    "bodies/setup-tag-empty-name.bin",
+    "bodies/setup-tag-hyphen-digit.bin",
+    "bodies/setup-tag-no-prefix.bin",
+    "bodies/setup-tag-underscore.bin",
+    "bodies/setup-tailnet-64.bin",
+    "bodies/setup-tailnet-65.bin",
+    "bodies/setup-tailnet-del.bin",
+    "bodies/setup-tailnet-empty.bin",
+    "bodies/setup-tailnet-non-ascii.bin",
+    "bodies/setup-tailnet-space.bin",
+    "bodies/setup-unknown-member.bin",
+    "bodies/setup-unsorted-tags.bin",
+    "bodies/setup-valid.bin",
+    "bodies/setup-wrong-kind.bin",
+    "bodies/setup-zero-epoch.bin",
     "bodies/result-case-variant.bin",
     "bodies/result-empty-signature.bin",
     "bodies/result-flagged-valid.bin",
@@ -210,7 +238,7 @@ private func manifestEntries() throws -> [ManifestEntry] {
     return entries
 }
 
-private func corpusBytes(_ file: String) throws -> [UInt8] {
+func corpusBytes(_ file: String) throws -> [UInt8] {
     Array(try Data(contentsOf: corpusRoot.appendingPathComponent(file)))
 }
 
@@ -317,6 +345,9 @@ private func expectedBodyKind(_ file: String) -> Kind? {
     if name.hasPrefix("public-keys-") {
         return .publicKeys
     }
+    if name.hasPrefix("setup-") {
+        return .setup
+    }
     return nil
 }
 
@@ -333,6 +364,8 @@ private func bodyCase(_ kind: Kind, _ frame: Frame) -> (accept: Bool, reason: St
             _ = try Messages.decodeResult(frame)
         case .publicKeys:
             _ = try Messages.decodePublicKeys(frame)
+        case .setup:
+            _ = try Messages.decodeSetup(frame)
         default:
             return (false, "wrong_kind")
         }
@@ -340,6 +373,20 @@ private func bodyCase(_ kind: Kind, _ frame: Frame) -> (accept: Bool, reason: St
     } catch {
         return (false, wireReason(error))
     }
+}
+
+/// bodyOutcome reads one bodies/ file the way its name selects. Most bodies
+/// are decided by the body decoder; a body with a duplicate member is refused
+/// before any body decoder runs, by the frame reader, and the frame's reason
+/// is the manifest's.
+private func bodyOutcome(_ kind: Kind, _ bytes: [UInt8]) -> (accept: Bool, reason: String) {
+    let frame: Frame
+    do {
+        frame = try Wire.decode(bytes)
+    } catch {
+        return (false, wireReason(error))
+    }
+    return bodyCase(kind, frame)
 }
 
 final class ConformanceTests: XCTestCase {
@@ -410,12 +457,11 @@ final class ConformanceTests: XCTestCase {
                 XCTAssertEqual(entry.digest, "", "\(entry.file) is a frame but carries a digest")
                 XCTAssertEqual(entry.projection, "", "\(entry.file) is a frame but carries a projection")
             } else if entry.file.hasPrefix("bodies/") {
-                let frame = try Wire.decode(bytes)
                 guard let kind = expectedBodyKind(entry.file) else {
                     XCTFail("\(entry.file) names no body kind")
                     continue
                 }
-                let outcome = bodyCase(kind, frame)
+                let outcome = bodyOutcome(kind, bytes)
                 XCTAssertEqual(outcome.accept, entry.accept, "\(entry.file) acceptance")
                 if !entry.accept {
                     XCTAssertEqual(outcome.reason, entry.reason, "\(entry.file) refusal reason")
@@ -464,8 +510,8 @@ final class ConformanceTests: XCTestCase {
                 }
                 XCTAssertEqual(wireReason(error), entry.reason, "\(entry.file) refusal reason")
             } else if entry.file.hasPrefix("bodies/") {
-                // testBodies maps every body refusal; the plan and frame arms
-                // above stay exactly as they were.
+                // testBodies maps every body refusal, frame level included;
+                // the plan and frame arms above stay exactly as they were.
             } else if entry.file.hasPrefix("messages/") {
                 XCTFail("\(entry.file) is a signed message and is accepted")
             } else {
@@ -481,12 +527,11 @@ final class ConformanceTests: XCTestCase {
     func testBodies() throws {
         var checked = 0
         for entry in try manifestEntries() where entry.file.hasPrefix("bodies/") {
-            let frame = try Wire.decode(try corpusBytes(entry.file))
             guard let kind = expectedBodyKind(entry.file) else {
                 XCTFail("\(entry.file) names no body kind")
                 continue
             }
-            let outcome = bodyCase(kind, frame)
+            let outcome = bodyOutcome(kind, try corpusBytes(entry.file))
             XCTAssertEqual(outcome.accept, entry.accept, "\(entry.file) acceptance")
             if !entry.accept {
                 XCTAssertEqual(outcome.reason, entry.reason, "\(entry.file) refusal reason")
@@ -518,5 +563,23 @@ final class ConformanceTests: XCTestCase {
             "\npassword-as-presence",
             "the flag adds no line or the wrong one"
         )
+    }
+
+    // Agy review M-2: a canonical setup body with null tags reaches
+    // Messages.decodeSetup and is refused as bad_field, matching Go's
+    // DecodeSetup and the version-6 corpus file bodies/setup-null-tags.bin.
+    func testSetupNullTagsIsCanonicalAndRefusedAsBadField() throws {
+        let inMemory = Frame(kind: .setup, body: .object([
+            ("epoch", .number("1")),
+            ("tags", .null),
+            ("tailnet_id", .string("T1234CNTRL")),
+        ]))
+        XCTAssertEqual(bodyCase(.setup, inMemory).accept, false)
+        XCTAssertEqual(bodyCase(.setup, inMemory).reason, "bad_field")
+        let bytes = try corpusBytes("bodies/setup-null-tags.bin")
+        let decoded = try Wire.decode(bytes)
+        XCTAssertEqual(decoded, inMemory)
+        XCTAssertEqual(bodyCase(.setup, decoded).accept, false)
+        XCTAssertEqual(bodyCase(.setup, decoded).reason, "bad_field")
     }
 }

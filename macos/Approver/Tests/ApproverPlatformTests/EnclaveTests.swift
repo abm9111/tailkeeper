@@ -721,4 +721,29 @@ final class EnclaveTests: XCTestCase {
         XCTAssertNil(KeyAPI.key(from: foreign), "a non-SecKey CFTypeRef was cast to a key")
         XCTAssertNil(KeyAPI.key(from: nil))
     }
+
+    // Review 3 M1: a real software SecKey made in memory — no Keychain, no
+    // Secure Enclave — goes through key(from:) and comes back as the same
+    // object, and then signs.
+    func testRealKeyPassesKeyFromCast() throws {
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom as String,
+            kSecAttrKeySizeInBits as String: 256,
+        ]
+        var error: Unmanaged<CFError>?
+        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
+            XCTFail("a software key could not be made in memory: \(String(describing: error))")
+            return
+        }
+        let found = KeyAPI.key(from: key as CFTypeRef)
+        XCTAssertEqual(found, key, "a real SecKey did not survive key(from:)")
+        guard let found else { return }
+        let signature = SecKeyCreateSignature(
+            found,
+            .ecdsaSignatureMessageX962SHA256,
+            Data("tailkeeper-setup-v1".utf8) as CFData,
+            &error
+        )
+        XCTAssertNotNil(signature, "the key key(from:) returned could not sign")
+    }
 }

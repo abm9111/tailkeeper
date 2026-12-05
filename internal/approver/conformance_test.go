@@ -43,7 +43,7 @@ var corpusDir = filepath.Join("testdata", "conformance")
 const (
 	corpusDevice    = "nAAAA11CNTRL"
 	corpusTailnet   = "T1234CNTRL"
-	corpusVersion   = 3
+	corpusVersion   = 6
 	minCorpusFiles  = 80
 	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
 	hostileCaseName = "plans/valid-hostile-controls.json"
@@ -636,6 +636,93 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 	return cases
 }
 
+// setupCases builds the setup corpus (B6): the accepted body written from the
+// production struct, and one refused body for every rule the setup validator
+// applies.
+func setupCases(t *testing.T) map[string]corpusCase {
+	t.Helper()
+	cases := make(map[string]corpusCase)
+	valid := approver.SetupBody{
+		Epoch:     approver.SecurityEpoch,
+		Tags:      []string{"tag:a", "tag:b"},
+		TailnetID: corpusTailnet,
+	}
+	addBody(t, cases, "setup-valid", approver.KindSetup, valid, true, "")
+	addBody(t, cases, "setup-unsorted-tags", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:b", "tag:a"}, TailnetID: corpusTailnet},
+		false, "bad_field")
+	addBody(t, cases, "setup-duplicate-tag", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a", "tag:a"}, TailnetID: corpusTailnet},
+		false, "bad_field")
+	addBody(t, cases, "setup-no-tags", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-17-tags", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: setupTagList(17), TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-bad-tag-char", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:A"}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-tag-65", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:" + strings.Repeat("a", 65)}, TailnetID: corpusTailnet},
+		false, "bad_field")
+	addBody(t, cases, "setup-tailnet-space", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: "T1234 CNTRL"}, false, "bad_field")
+	addBody(t, cases, "setup-tailnet-empty", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: ""}, false, "bad_field")
+	addBody(t, cases, "setup-zero-epoch", approver.KindSetup,
+		approver.SetupBody{Epoch: 0, Tags: []string{"tag:a"}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-unknown-member", approver.KindSetup,
+		json.RawMessage(`{"epoch":1,"extra":true,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"}`),
+		false, "not_canonical")
+	addBody(t, cases, "setup-case-variant", approver.KindSetup,
+		json.RawMessage(`{"Epoch":1,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"}`),
+		false, "not_canonical")
+	addBody(t, cases, "setup-wrong-kind", approver.KindHello, valid, false, "wrong_kind")
+	// Review 1 I-7: the corpus holds an accepted body at every limit and a
+	// refused body for each character rule, so a parser that moves a boundary
+	// fails a named case on both sides instead of surviving a plant.
+	addBody(t, cases, "setup-tag-64", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:" + strings.Repeat("a", 64)}, TailnetID: corpusTailnet}, true, "")
+	addBody(t, cases, "setup-16-tags", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: setupTagList(16), TailnetID: corpusTailnet}, true, "")
+	addBody(t, cases, "setup-tailnet-64", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: strings.Repeat("a", 64)}, true, "")
+	addBody(t, cases, "setup-tag-hyphen-digit", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:2nd-build"}, TailnetID: corpusTailnet}, true, "")
+	addBody(t, cases, "setup-tailnet-65", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: strings.Repeat("a", 65)}, false, "bad_field")
+	addBody(t, cases, "setup-tailnet-del", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: "T1234CNTRL\x7f"}, false, "bad_field")
+	addBody(t, cases, "setup-tailnet-non-ascii", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:a"}, TailnetID: "T1234CNTRLé"}, false, "bad_field")
+	addBody(t, cases, "setup-tag-underscore", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:ci_bot"}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-tag-no-prefix", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"ci-bot"}, TailnetID: corpusTailnet}, false, "bad_field")
+	addBody(t, cases, "setup-tag-empty-name", approver.KindSetup,
+		approver.SetupBody{Epoch: 1, Tags: []string{"tag:"}, TailnetID: corpusTailnet}, false, "bad_field")
+	// A duplicate member in the body is refused before any body decoder runs:
+	// Go's canonical re-encode of the frame drops the duplicate and Swift's
+	// strict frame reader refuses the duplicate key, so both sides map the
+	// refusal to duplicate_key. The frame is written by hand: the codec's own
+	// encoder refuses a body with a duplicate member, as any strict writer
+	// must.
+	cases["bodies/setup-duplicate-member.bin"] = corpusCase{
+		accept: false,
+		data:   rawFrame([]byte(`{"body":{"epoch":1,"epoch":1,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"},"kind":"setup"}`)),
+		reason: "duplicate_key",
+	}
+	// Null tags in canonical key order reach DecodeSetup and Messages.decodeSetup
+	// and are refused as bad_field (0 tags, matching approve-null-sealed; agy
+	// review M-2). A missing member and a negative-zero epoch remain
+	// canonical-shape refusals on both sides, so their reason is not_canonical.
+	addBody(t, cases, "setup-missing-member", approver.KindSetup,
+		json.RawMessage(`{"epoch":1,"tailnet_id":"T1234CNTRL"}`), false, "not_canonical")
+	addBody(t, cases, "setup-null-tags", approver.KindSetup,
+		json.RawMessage(`{"epoch":1,"tags":null,"tailnet_id":"T1234CNTRL"}`), false, "bad_field")
+	addBody(t, cases, "setup-epoch-negative-zero", approver.KindSetup,
+		json.RawMessage(`{"epoch":-0,"tags":["tag:a"],"tailnet_id":"T1234CNTRL"}`), false, "not_canonical")
+	return cases
+}
+
 // messageCases writes the exact signed-message bytes for the one plan the two
 // messages cover, flag off and flag on. Go writes them from approver.Message;
 // Swift must produce the same bytes from SignedMessage.
@@ -658,6 +745,9 @@ func corpusCases(t *testing.T) map[string]corpusCase {
 		cases[name] = c
 	}
 	for name, c := range bodyCases(t) {
+		cases[name] = c
+	}
+	for name, c := range setupCases(t) {
 		cases[name] = c
 	}
 	for name, c := range messageCases(t) {
@@ -811,17 +901,8 @@ func TestConformanceCorpus(t *testing.T) {
 			t.Errorf("%s is stale; run go test ./internal/approver -run TestConformanceCorpus -update", path)
 		}
 	}
-	for _, dir := range []string{"plans", "frames"} {
-		entries, err := os.ReadDir(filepath.Join(corpusDir, dir))
-		if err != nil {
-			t.Fatalf("read %s: %v", dir, err)
-		}
-		for _, entry := range entries {
-			path := dir + "/" + entry.Name()
-			if _, ok := generated[path]; !ok {
-				t.Errorf("%s is not generated by this test; run with -update", path)
-			}
-		}
+	for _, path := range unlistedCorpusFiles(t, corpusDir, generated) {
+		t.Errorf("%s is not generated by this test; run with -update", path)
 	}
 
 	manifest := readManifest(t)
@@ -1052,6 +1133,33 @@ func TestConformanceBodies(t *testing.T) {
 		"bodies/public-keys-not-array.bin":              false,
 		"bodies/public-keys-case-variant.bin":           false,
 		"bodies/public-keys-wrong-kind.bin":             false,
+		"bodies/setup-16-tags.bin":                      false,
+		"bodies/setup-17-tags.bin":                      false,
+		"bodies/setup-bad-tag-char.bin":                 false,
+		"bodies/setup-case-variant.bin":                 false,
+		"bodies/setup-duplicate-member.bin":             false,
+		"bodies/setup-duplicate-tag.bin":                false,
+		"bodies/setup-epoch-negative-zero.bin":          false,
+		"bodies/setup-missing-member.bin":               false,
+		"bodies/setup-no-tags.bin":                      false,
+		"bodies/setup-null-tags.bin":                    false,
+		"bodies/setup-tag-64.bin":                       false,
+		"bodies/setup-tag-65.bin":                       false,
+		"bodies/setup-tag-empty-name.bin":               false,
+		"bodies/setup-tag-hyphen-digit.bin":             false,
+		"bodies/setup-tag-no-prefix.bin":                false,
+		"bodies/setup-tag-underscore.bin":               false,
+		"bodies/setup-tailnet-64.bin":                   false,
+		"bodies/setup-tailnet-65.bin":                   false,
+		"bodies/setup-tailnet-del.bin":                  false,
+		"bodies/setup-tailnet-empty.bin":                false,
+		"bodies/setup-tailnet-non-ascii.bin":            false,
+		"bodies/setup-tailnet-space.bin":                false,
+		"bodies/setup-unknown-member.bin":               false,
+		"bodies/setup-unsorted-tags.bin":                false,
+		"bodies/setup-valid.bin":                        false,
+		"bodies/setup-wrong-kind.bin":                   false,
+		"bodies/setup-zero-epoch.bin":                   false,
 	}
 	checked := 0
 	for _, entry := range manifest.Files {
@@ -1061,7 +1169,17 @@ func TestConformanceBodies(t *testing.T) {
 		data := readCorpusFile(t, entry.File)
 		frame, err := approver.Decode(data)
 		if err != nil {
-			t.Errorf("%s is not a frame: %v", entry.File, err)
+			// A body file can be refused before any body decoder runs: a
+			// duplicate member in the body makes the whole frame non-canonical.
+			// The frame's reason is the manifest's, exactly as for frames/.
+			if got := goFrameReason(t, data, err); !entry.Accept && got == entry.Reason {
+				if _, ok := required[entry.File]; ok {
+					required[entry.File] = true
+				}
+				checked++
+				continue
+			}
+			t.Errorf("%s is not a frame Go decodes: %v", entry.File, err)
 			continue
 		}
 		kind, ok := bodyKind(entry.File)
@@ -1162,6 +1280,8 @@ func bodyKind(file string) (approver.Kind, bool) {
 		return approver.KindResult, true
 	case strings.HasPrefix(name, "public-keys-"):
 		return approver.KindPublicKeys, true
+	case strings.HasPrefix(name, "setup-"):
+		return approver.KindSetup, true
 	}
 	return "", false
 }
@@ -1180,6 +1300,8 @@ func decodeBodyCase(kind approver.Kind, frame approver.Frame) (bool, string) {
 		_, err = approver.DecodeResult(frame)
 	case approver.KindPublicKeys:
 		_, err = approver.DecodePublicKeys(frame)
+	case approver.KindSetup:
+		_, err = approver.DecodeSetup(frame)
 	default:
 		return false, "unknown_kind"
 	}
@@ -1210,7 +1332,9 @@ func goBodyReason(err error) string {
 func bodyReasonHolds(file string, data []byte, reason string) bool {
 	frame, err := approver.Decode(data)
 	if err != nil {
-		return false
+		// A body refused before its body decoder runs shows a frame defect: a
+		// duplicate member in the body makes the whole frame non-canonical.
+		return frameReasonHolds(data, reason)
 	}
 	kind, ok := bodyKind(file)
 	if !ok {
@@ -1333,7 +1457,7 @@ func frameReasonHolds(data []byte, reason string) bool {
 func knownFrameKind(kind string) bool {
 	switch approver.Kind(kind) {
 	case approver.KindHello, approver.KindApprove, approver.KindResult, approver.KindCancel,
-		approver.KindPublicKeys, approver.KindAuditQuery, approver.KindAuditReply:
+		approver.KindPublicKeys, approver.KindSetup, approver.KindAuditQuery, approver.KindAuditReply:
 		return true
 	}
 	return false
@@ -1503,4 +1627,92 @@ func scanForDuplicate(decoder *json.Decoder) (bool, error) {
 		return false, err
 	}
 	return false, nil
+}
+
+// unlistedCorpusFiles returns the slash-separated paths of any files on disk
+// under root's corpus subdirectories that generated does not contain.
+func unlistedCorpusFiles(t *testing.T, root string, generated map[string][]byte) []string {
+	t.Helper()
+	var unlisted []string
+	for _, dir := range []string{"plans", "frames", "bodies", "messages"} {
+		entries, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil {
+			t.Fatalf("read %s: %v", dir, err)
+		}
+		for _, entry := range entries {
+			path := dir + "/" + entry.Name()
+			if _, ok := generated[path]; !ok {
+				unlisted = append(unlisted, path)
+			}
+		}
+	}
+	return unlisted
+}
+
+// TestCorpusOrphanCheckCoversEveryDirectory holds agy review M-2: an unlisted
+// file in any of the four corpus directories — plans, frames, bodies or
+// messages — must be reported by the orphan scan, not only in plans and frames.
+func TestCorpusOrphanCheckCoversEveryDirectory(t *testing.T) {
+	root := t.TempDir()
+	want := []string{
+		"plans/orphan.json",
+		"frames/orphan.bin",
+		"bodies/orphan.bin",
+		"messages/orphan.txt",
+	}
+	generated := map[string][]byte{
+		"plans/kept.json":   []byte("{}"),
+		"frames/kept.bin":   []byte{0, 0, 0, 2, '{', '}'},
+		"bodies/kept.bin":   []byte{0, 0, 0, 2, '{', '}'},
+		"messages/kept.txt": []byte("ok"),
+	}
+	for path, data := range generated {
+		full := filepath.Join(root, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
+		if err := os.WriteFile(full, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	for _, path := range want {
+		full := filepath.Join(root, filepath.FromSlash(path))
+		if err := os.WriteFile(full, []byte("orphan"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	got := unlistedCorpusFiles(t, root, generated)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("unlistedCorpusFiles = %v, want %v", got, want)
+	}
+}
+
+// TestSetupNullTagsIsCanonicalAndRefusedAsBadField holds agy review M-2:
+// bodies/setup-null-tags.bin must be a canonical outer frame so Decode reaches
+// DecodeSetup, and DecodeSetup must refuse null tags with bad_field, matching
+// the manifest entry at version 6.
+func TestSetupNullTagsIsCanonicalAndRefusedAsBadField(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(corpusDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var head struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		t.Fatalf("decode manifest version: %v", err)
+	}
+	if head.Version < 6 {
+		t.Errorf("manifest version = %d, want at least 6", head.Version)
+	}
+	raw := readCorpusFile(t, "bodies/setup-null-tags.bin")
+	frame, err := approver.Decode(raw)
+	if err != nil {
+		t.Fatalf("Decode(setup-null-tags.bin) failed before DecodeSetup ran: %v", err)
+	}
+	if _, err := approver.DecodeSetup(frame); err == nil {
+		t.Fatal("DecodeSetup(setup-null-tags.bin) succeeded, want bad_field refusal")
+	} else if got := goBodyReason(err); got != "bad_field" {
+		t.Errorf("DecodeSetup(setup-null-tags.bin) reason = %q, want \"bad_field\"", got)
+	}
 }

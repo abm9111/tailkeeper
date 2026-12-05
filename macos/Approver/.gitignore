@@ -1,3 +1,12 @@
-# SwiftPM build output and Xcode's package state.
+# SwiftPM build output, the package state of Xcode and the assembled
+# app bundles (ruling B11).
 /.build/
 /.swiftpm/
+/build/
+
+# Apple signing material, defence in depth: profiles, certificates and
+# private keys are owner files outside the repository.
+*.provisionprofile
+*.p12
+*.cer
+*.mobileprovision

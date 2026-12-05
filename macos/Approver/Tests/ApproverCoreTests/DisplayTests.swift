@@ -249,4 +249,60 @@ final class DisplayTests: XCTestCase {
             removed: []
         ))
     }
+
+    /// Final review F1, M1: the reason sanitised tags at the 64-character name
+    /// cap, so two tags differing only after character 64 collapsed into the
+    /// same "..." line. The reason sanitises at ReviewSheet.tagLimit instead,
+    /// and two such tags stay whole and distinct.
+    func testReasonShowsLongTagsWholeAtTheTagLimit() throws {
+        let base = String(repeating: "a", count: 61)
+        let first = "tag:" + base + "b"
+        let second = "tag:" + base + "c"
+        let firstReason = try XCTUnwrap(Display.reason(
+            deviceName: "phone",
+            deviceID: "nAAAA11CNTRL",
+            added: [first],
+            removed: []
+        ))
+        XCTAssertEqual(firstReason, "add " + first + " on \"phone\" (nAAAA11CNTRL)")
+        let secondReason = try XCTUnwrap(Display.reason(
+            deviceName: "phone",
+            deviceID: "nAAAA11CNTRL",
+            added: [second],
+            removed: []
+        ))
+        XCTAssertEqual(secondReason, "add " + second + " on \"phone\" (nAAAA11CNTRL)")
+        XCTAssertNotEqual(firstReason, secondReason, "two tags differing after character 64 had the same reason")
+    }
+
+    /// Final review F1, M1: reasonFits is the predicate the session refuses
+    /// on: false when a tag would be cut at the tag limit, when the reason
+    /// would elide tags behind "and N more", or when there is no change to
+    /// show, and true when the whole change fits.
+    func testReasonFitsReportsCutAndElidedChanges() {
+        XCTAssertTrue(Display.reasonFits(
+            deviceName: "phone",
+            deviceID: "nAAAA11CNTRL",
+            added: ["tag:" + String(repeating: "a", count: 61) + "b"],
+            removed: []
+        ), "a 66-character tag fits the reason whole")
+        XCTAssertFalse(Display.reasonFits(
+            deviceName: "phone",
+            deviceID: "nAAAA11CNTRL",
+            added: ["tag:" + String(repeating: "a", count: 90)],
+            removed: []
+        ), "a tag cut at the tag limit still counted as fitting")
+        XCTAssertFalse(Display.reasonFits(
+            deviceName: "phone",
+            deviceID: "nAAAA11CNTRL",
+            added: (0..<20).map { "tag:" + String(repeating: "a", count: 64) + "-\($0)" },
+            removed: []
+        ), "an elided reason still counted as fitting")
+        XCTAssertFalse(Display.reasonFits(
+            deviceName: "phone",
+            deviceID: "nAAAA11CNTRL",
+            added: [],
+            removed: []
+        ), "no change counted as fitting")
+    }
 }

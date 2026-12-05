@@ -25,6 +25,7 @@ const (
 	KindResult     Kind = "result"
 	KindCancel     Kind = "cancel"
 	KindPublicKeys Kind = "public_keys"
+	KindSetup      Kind = "setup"
 	KindAuditQuery Kind = "audit_query"
 	KindAuditReply Kind = "audit_reply"
 )
@@ -42,7 +43,7 @@ type Frame struct {
 // known reports whether k is one of the message kinds (R11).
 func (k Kind) known() bool {
 	switch k {
-	case KindHello, KindApprove, KindResult, KindCancel, KindPublicKeys, KindAuditQuery, KindAuditReply:
+	case KindHello, KindApprove, KindResult, KindCancel, KindPublicKeys, KindSetup, KindAuditQuery, KindAuditReply:
 		return true
 	}
 	return false

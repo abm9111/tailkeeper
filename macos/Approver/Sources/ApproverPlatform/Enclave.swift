@@ -12,7 +12,9 @@
 
 import ApproverCore
 import Foundation
-import LocalAuthentication
+// preconcurrency: an LAContext crosses into withTaskCancellationHandler's
+// @Sendable cancel handler, where the same single context is invalidated.
+@preconcurrency import LocalAuthentication
 import Security
 
 /// The system sheet, behind a protocol so a fake can stand in for it.
@@ -267,10 +269,14 @@ public struct KeyAPI: Sendable {
         return Array(signature as Data)
     }
 
-    /// key checks the CFTypeID before the cast, as the S0 spike did.
+    /// key checks the CFTypeID before the cast, as the S0 spike did, and then
+    /// downcasts the reference the check just proved is a SecKey: Swift treats
+    /// both `as!` and `as?` to a CoreFoundation type as a compile error, and the
+    /// lint ratchet refuses the force cast, so the guarded downcast is the one
+    /// spelling left.
     static func key(from result: CFTypeRef?) -> SecKey? {
         guard let result, CFGetTypeID(result) == SecKeyGetTypeID() else { return nil }
-        return (result as! SecKey)
+        return unsafeDowncast(result, to: SecKey.self)
     }
 
     /// mappedError keeps the OSStatus a Security failure carries instead of
@@ -313,7 +319,7 @@ public enum KeyNames {
 public struct SecureEnclaveSigner: Signer, Sendable {
     private let teamID: String
     private let box: ApprovalContextBox
-    private let api: KeyAPI
+    let api: KeyAPI
     private let biometricsAvailable: @Sendable () -> Bool
 
     public init(
@@ -334,11 +340,19 @@ public struct SecureEnclaveSigner: Signer, Sendable {
     /// deletes what this call created and rethrows the original error, so a
     /// partial set is never reported as a setup.
     public func createKeys() throws -> [(KeyClass, [UInt8])] {
+        try createKeys(biometryAvailable: biometricsAvailable())
+    }
+
+    /// createKeys(biometryAvailable:) is the same creation with the caller's
+    /// own answer (review 3, M9): the session's flag decides whether key B is
+    /// created, so the live biometry check and the wiring's flag cannot
+    /// silently disagree.
+    public func createKeys(biometryAvailable: Bool) throws -> [(KeyClass, [UInt8])] {
         let group = KeychainNames.accessGroup(teamID: teamID, epoch: securityEpoch)
         var created: [(KeyClass, [UInt8])] = []
         do {
             created.append((.passcode, try make(.passcode, group: group)))
-            if biometricsAvailable() {
+            if biometryAvailable {
                 created.append((.biometric, try make(.biometric, group: group)))
             }
             return created
@@ -399,7 +413,15 @@ public struct SystemPolicyEvaluator: PolicyEvaluator, Sendable {
         let policy: LAPolicy = biometricOnly
             ? .deviceOwnerAuthenticationWithBiometrics
             : .deviceOwnerAuthentication
-        guard try await context.evaluatePolicy(policy, localizedReason: reason) else {
+        // A cancel while the sheet is up invalidates the context, so the
+        // pending evaluatePolicy returns at once and the sheet goes away
+        // (review 1, I-1): nothing can be approved after the caller gave up.
+        let answered: Bool = try await withTaskCancellationHandler {
+            try await context.evaluatePolicy(policy, localizedReason: reason)
+        } onCancel: {
+            context.invalidate()
+        }
+        guard answered else {
             throw Denied()
         }
         return AuthToken(context: context)
@@ -428,6 +450,15 @@ public struct LocalAuthenticator: Authenticator, OwnerAuthenticator, Sendable {
         self.box = box
         self.evaluator = evaluator
         self.keys = keys
+    }
+
+    /// biometryUsable is usable biometry now, without asking whether key B
+    /// exists (final review F1, C1): setup asks this, so a Touch ID Mac
+    /// creates key B before the key exists; touchIDAvailable keeps meaning
+    /// usable biometry and a created key B, which is what the key-class
+    /// decision reads.
+    public var biometryUsable: Bool {
+        evaluator.canEvaluateBiometrics()
     }
 
     /// touchIDAvailable is usable biometry now and key B already created.

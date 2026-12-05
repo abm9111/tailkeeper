@@ -10,7 +10,7 @@ GORELEASER  := github.com/goreleaser/goreleaser/v2@v2.18.2
 BINDIR      ?= $(HOME)/.local/bin
 TEST_TIMEOUT ?= 300s
 
-.PHONY: build install test swift-test cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
+.PHONY: build install test swift-test swift-lint approver-app approver-app-check cover cover-pkg bench fuzz mutate live probe-acl vet fmt-check lint lint-extra actionlint vuln docs docs-check deps deps-check release-notes-check release-check verify
 
 # Every go command a recipe runs refuses to change go.mod or go.sum, whatever GOFLAGS the
 # environment or the command line carries (a stray -mod=mod) and even if a vendor/
@@ -64,13 +64,84 @@ test:
 # The Swift tests of the macOS approver helper. SWIFT_TEST_FLAGS adds flags to
 # swift test, for example --disable-sandbox on a host that forbids sandbox-exec;
 # it is empty by default, so SwiftPM keeps its build sandbox. Other hosts skip,
-# so `make verify` stays portable.
+# so `make verify` stays portable. Every XCTest bundle that starts must also
+# print its matching passed line (re-check G, item 3), so a process exit
+# mid-bundle cannot read as green. APPROVER_REQUIRE_WINDOW=1 (CI pins it) adds
+# the window-session contract (final F2, I-3): window tests skip when
+# the runner has no display, and a green run that skipped them proves nothing,
+# so the target greps the XCTest output for skipped tests and fails above
+# zero instead of letting CI read a pass that never opened a window.
 SWIFT_TEST_FLAGS ?=
+APPROVER_REQUIRE_WINDOW ?=
 swift-test:
 ifeq ($(shell uname -s),Darwin)
-	swift test --package-path macos/Approver $(SWIFT_TEST_FLAGS)
+	@log=$$(mktemp) || exit 1; trap 'rm -f "$$log"' EXIT INT TERM; \
+	swift test --package-path macos/Approver $(SWIFT_TEST_FLAGS) >"$$log" 2>&1; status=$$?; cat "$$log"; \
+	[ "$$status" -eq 0 ] || exit "$$status"; \
+	awk -F"'" 'NF == 3 && $$1 == "Test Suite " && $$2 ~ /\.xctest$$/ { \
+		if ($$3 ~ /^ started at /) { open[$$2]++; total++ } \
+		else if ($$3 ~ /^ passed at / && open[$$2] > 0) { open[$$2]-- } } \
+		END { if (total == 0) { print "swift-test: no XCTest bundle ran"; exit 1 } \
+			for (b in open) if (open[b] != 0) { print "swift-test: " b " started without a matching passed line"; exit 1 } }' "$$log" || exit 1; \
+	if [ "$(APPROVER_REQUIRE_WINDOW)" = "1" ]; then \
+		skipped=$$(grep "' skipped" "$$log" | wc -l | tr -d ' '); \
+		[ "$$skipped" -eq 0 ] || { echo "swift-test: $$skipped test(s) skipped and APPROVER_REQUIRE_WINDOW=1: the window behaviours went untested"; exit 1; }; \
+	fi
 else
 	@echo "swift-test: skipped (macOS only)"
+endif
+
+# The helper's lint ratchet (ruling B10): force casts, tries and unwraps are
+# refused, and the complexity and length limits are the worst values Sources/
+# held when the ratchet was measured, so nothing can grow past them. --strict
+# makes a warning fail too, and a swiftlint:disable comment in Sources fails
+# the target: a rule a comment disables is a rule the ratchet no longer
+# measures (review 3, M2). It runs from the package so it finds its own
+# configuration and the tests' narrower one. Other hosts skip, so
+# `make verify` stays portable.
+swift-lint:
+ifeq ($(shell uname -s),Darwin)
+	cd macos/Approver && swiftlint lint --strict
+	@if grep -rn "swiftlint:disable" macos/Approver/Sources; then \
+		echo "swift-lint: a swiftlint:disable comment disables a ratchet rule; remove it"; \
+		exit 1; \
+	fi
+else
+	@echo "swift-lint: skipped (macOS only)"
+endif
+
+# The owner's signed bundle (ruling B11). build-app.sh reads the Team ID from
+# the provisioning profile named by APPROVER_PROFILE and never prints it; the
+# certificate, the profile and the notary keychain profile stay outside the
+# repository, and the bundle lands in macos/Approver/build/release. The
+# release check runs on the owner's bundle before it can be notarised
+# (review 3, I1). Other hosts skip.
+approver-app:
+ifeq ($(shell uname -s),Darwin)
+	bash macos/Approver/scripts/build-app.sh
+	bash macos/Approver/scripts/check-bundle.sh --release "macos/Approver/build/release/tailkeeper Approver.app"
+else
+	@echo "approver-app: skipped (macOS only)"
+endif
+
+# The bundle checks CI runs (rulings B10 and B11, review 3 I1 and I2): build
+# the ad-hoc bundle and check it, build the acceptance variant, then run
+# check-bundle-test.sh over both — the acceptance refusal is a control there
+# now (final F3, I-2), and the target requires the script's own "every
+# control behaved" line, so an early exit inside it cannot read as a pass.
+# SWIFT_BUILD_FLAGS adds flags to the script's swift build the way
+# SWIFT_TEST_FLAGS does for swift test; it is empty by default, so CI runs
+# the build as written.
+SWIFT_BUILD_FLAGS ?=
+approver-app-check:
+ifeq ($(shell uname -s),Darwin)
+	bash macos/Approver/scripts/build-app.sh --adhoc
+	bash macos/Approver/scripts/check-bundle.sh --adhoc "macos/Approver/build/adhoc/tailkeeper Approver.app"
+	bash macos/Approver/scripts/build-app.sh --adhoc --acceptance
+	@out=$$(bash macos/Approver/scripts/check-bundle-test.sh "macos/Approver/build/adhoc/tailkeeper Approver.app" "macos/Approver/build/acceptance/tailkeeper Approver.app" 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
+	printf '%s\n' "$$out" | grep -q "every control behaved" || { echo "approver-app-check: check-bundle-test.sh never reached its final line"; exit 1; }
+else
+	@echo "approver-app-check: skipped (macOS only)"
 endif
 
 # Statement coverage of every package by every test, the end-to-end runs of the
@@ -273,6 +344,7 @@ actionlint:
 	if [ -d "$$tmp/scripts" ]; then shellcheck "$$tmp"/scripts/*.sh || exit 1; fi
 	$(GO) run $(ACTIONLINT)
 	shellcheck scripts/*.sh
+	shellcheck macos/Approver/scripts/*.sh
 
 vuln:
 	$(GO) run $(GOVULNCHECK) ./...

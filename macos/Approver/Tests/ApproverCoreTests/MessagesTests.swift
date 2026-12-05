@@ -108,6 +108,18 @@ private func x963(_ key: P256.Signing.PrivateKey) -> [UInt8] {
     Array(key.publicKey.x963Representation)
 }
 
+private func setupMembers(_ body: SetupBody) -> JSONValue {
+    .object([
+        ("epoch", .number(String(body.epoch))),
+        ("tags", .array(body.tags.map { JSONValue.string($0) })),
+        ("tailnet_id", .string(body.tailnetID)),
+    ])
+}
+
+private func setupTags(_ count: Int) -> [String] {
+    (0..<count).map { String(format: "tag:t%02d", $0) }
+}
+
 final class MessagesTests: XCTestCase {
     func testMessagesHelloRoundTrip() throws {
         let frame = Messages.hello(epoch: 3)
@@ -162,6 +174,92 @@ final class MessagesTests: XCTestCase {
         for (name, frame, want) in cases {
             XCTAssertEqual(refusalKind(messageError { try Messages.decodeApprove(frame) }), want, name)
         }
+    }
+
+    func testSetupRoundTrip() throws {
+        let body = SetupBody(epoch: 2, tags: ["tag:a", "tag:b"], tailnetID: "T1234CNTRL")
+        let bytes = body.encode()
+        XCTAssertEqual(try SetupBody.parse(bytes), body)
+        let frame = try Wire.decode(bytes)
+        XCTAssertEqual(frame.kind, .setup)
+        XCTAssertEqual(try Messages.decodeSetup(frame), body)
+        XCTAssertEqual(try Wire.encode(frame), bytes)
+    }
+
+    func testSetupRefusals() {
+        let valid = SetupBody(epoch: 1, tags: ["tag:a"], tailnetID: "T1234CNTRL")
+        let cases: [(String, Frame, RefusalKind)] = [
+            ("wrong kind", Frame(kind: .hello, body: setupMembers(valid)), .wrongKind),
+            ("unknown member", Frame(kind: .setup, body: .object([
+                ("epoch", .number("1")),
+                ("extra", .bool(true)),
+                ("tags", .array([.string("tag:a")])),
+                ("tailnet_id", .string("T1234CNTRL")),
+            ])), .notCanonical),
+            ("case variant", Frame(kind: .setup, body: .object([
+                ("Epoch", .number("1")),
+                ("tags", .array([.string("tag:a")])),
+                ("tailnet_id", .string("T1234CNTRL")),
+            ])), .notCanonical),
+            ("zero epoch", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 0, tags: ["tag:a"], tailnetID: "T1234CNTRL")
+            )), .badField),
+            ("no tags", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 1, tags: [], tailnetID: "T1234CNTRL")
+            )), .badField),
+            ("17 tags", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 1, tags: setupTags(17), tailnetID: "T1234CNTRL")
+            )), .badField),
+            ("unsorted tags", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 1, tags: ["tag:b", "tag:a"], tailnetID: "T1234CNTRL")
+            )), .badField),
+            ("duplicate tag", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 1, tags: ["tag:a", "tag:a"], tailnetID: "T1234CNTRL")
+            )), .badField),
+            ("bad tag character", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 1, tags: ["tag:A"], tailnetID: "T1234CNTRL")
+            )), .badField),
+            ("65-character tag", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 1, tags: ["tag:" + String(repeating: "a", count: 65)], tailnetID: "T1234CNTRL")
+            )), .badField),
+            ("tailnet with a space", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 1, tags: ["tag:a"], tailnetID: "T1234 CNTRL")
+            )), .badField),
+            ("empty tailnet", Frame(kind: .setup, body: setupMembers(
+                SetupBody(epoch: 1, tags: ["tag:a"], tailnetID: "")
+            )), .badField),
+        ]
+        for (name, frame, want) in cases {
+            XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(frame) }), want, name)
+        }
+    }
+
+    // DEL (0x7F) is one past printable ASCII, and a tailnet ID holding it is
+    // refused for the field's reason, not the shape's (review 1 I-7): the
+    // corpus holds the boundary as setup-tailnet-del, and this test reads it
+    // back, so a parser that lets the range drift to 0x7F fails a named test
+    // and a corpus that lost the case fails before the parser ever runs.
+    func testSetupTailnetDELIsRefused() throws {
+        let frame = Frame(kind: .setup, body: setupMembers(
+            SetupBody(epoch: 1, tags: ["tag:a"], tailnetID: "T1234CNTRL\u{7F}")
+        ))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(frame) }), .badField)
+        let corpus = try Wire.decode(try corpusBytes("bodies/setup-tailnet-del.bin"))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(corpus) }), .badField)
+    }
+
+    // The "tag:" prefix is what makes the name a tag (review 1 I-7): the
+    // corpus holds the rule as setup-tag-no-prefix, and this test reads it
+    // back, so a parser that validates the name without requiring the prefix
+    // fails a named test and a corpus that lost the case fails before the
+    // parser ever runs.
+    func testSetupTagPrefixIsRequired() throws {
+        let frame = Frame(kind: .setup, body: setupMembers(
+            SetupBody(epoch: 1, tags: ["ci-bot"], tailnetID: "T1234CNTRL")
+        ))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(frame) }), .badField)
+        let corpus = try Wire.decode(try corpusBytes("bodies/setup-tag-no-prefix.bin"))
+        XCTAssertEqual(refusalKind(messageError { try Messages.decodeSetup(corpus) }), .badField)
     }
 
     func testMessagesResultRoundTrip() throws {

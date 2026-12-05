@@ -170,7 +170,9 @@ func TestSwiftStepIsExact(t *testing.T) {
 // TestSwiftStepHasNoEnv refuses any value for SWIFT_TEST_FLAGS on the Swift
 // step: a value there would change what CI runs. The step must carry the
 // explicit empty pin, so the no-env contract is a fact of the workflow and not
-// an accident of omission; any other env variable is refused too.
+// an accident of omission. Edited in the final fix round: the only other
+// variable allowed is APPROVER_REQUIRE_WINDOW pinned to "1" (final review F2
+// I-3), the window-session contract; any other env variable is refused.
 func TestSwiftStepHasNoEnv(t *testing.T) {
 	wf := loadSwiftWorkflow(t)
 	j, ok := wf.Jobs["test-os"]
@@ -179,7 +181,7 @@ func TestSwiftStepHasNoEnv(t *testing.T) {
 	}
 	s := swiftStep(t, j)
 	if s.Env == nil {
-		t.Fatal("the swift-test step has no env map: it must pin SWIFT_TEST_FLAGS to empty")
+		t.Fatal("the swift-test step has no env map: it must pin SWIFT_TEST_FLAGS to empty and APPROVER_REQUIRE_WINDOW to \"1\"")
 	}
 	value, pinned := s.Env["SWIFT_TEST_FLAGS"]
 	if !pinned {
@@ -187,8 +189,14 @@ func TestSwiftStepHasNoEnv(t *testing.T) {
 	} else if value != "" {
 		t.Errorf("the swift-test step sets SWIFT_TEST_FLAGS=%q: the step must run the Makefile target as written", value)
 	}
-	if len(s.Env) != 1 {
-		t.Errorf("the swift-test step sets env %v, want only SWIFT_TEST_FLAGS pinned to empty", s.Env)
+	window, windowPinned := s.Env["APPROVER_REQUIRE_WINDOW"]
+	if !windowPinned {
+		t.Errorf("the swift-test step's env %v does not pin APPROVER_REQUIRE_WINDOW: skipped window tests would read as a green run", s.Env)
+	} else if window != "1" {
+		t.Errorf("the swift-test step sets APPROVER_REQUIRE_WINDOW=%q: only \"1\" asks the target to refuse skipped window tests", window)
+	}
+	if len(s.Env) != 2 {
+		t.Errorf("the swift-test step sets env %v, want only SWIFT_TEST_FLAGS pinned to empty and APPROVER_REQUIRE_WINDOW pinned to \"1\"", s.Env)
 	}
 }
 
