@@ -551,4 +551,5 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestDarwinCheckBundleRefusesAFileChangedAfterSigning` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
 - `TestDarwinCheckBundleRefusesAnUnhardenedFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
 - `TestDarwinProductionBundleChecksRefuseAnAdHocFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
+- `TestFakeOverARealSocketpair` (`internal/approver/helpertest`): the test runs the fake helper over a real Unix socket pair, which Windows does not have.
 <!-- windows-excluded:end -->
