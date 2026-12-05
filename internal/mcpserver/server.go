@@ -217,7 +217,7 @@ func hiddenReason(m registry.Meta, o Options, writeEnabled bool) string {
 		return platform.PlansReason
 	}
 	if registry.IsWriteTier(m.Tier) && !writeEnabled {
-		return "no write credential is configured for this context; add one under credentials.write in the configuration"
+		return "no write route is configured for this context; add a write credential under credentials.write in the configuration, or on a Mac set up the Touch ID approver with setup_writes"
 	}
 	if m.Stage == registry.StageAlpha && !o.EnableAlpha {
 		return "it is an alpha tool; start the server with --enable-alpha, or set mcp.enableAlpha"

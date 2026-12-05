@@ -81,6 +81,10 @@ A file with no `sk-` key still works: every approval then carries `session` assu
 - `write scopes`: for an `oidc` client, the scopes and tags its key record holds; anything beyond `devices:core` and `tag:tailkeeper` is a warning. An `exec` provider keeps the client ID out of the parent process, so the row says what the client should hold instead.
 - `kill switch`: whether `DISABLED` is present.
 - `plans directory`: that the directory and its files are private (mode 0700 and 0600).
+- `approver`: with a Touch ID approver configured on a Mac, that the helper app is where `gate.approver` says, passes the pinned code-signature requirement and has its keys pinned; with `gate.approver` set and no `allowed_signers`, the `ssh-keygen` and `allowed_signers` rows are not used.
+- `approver opt-in`: whether the last Touch ID approval in the audit log counted the Mac password as presence.
+
+On a Mac the Touch ID helper is a second route, set up from inside Claude with the `setup_writes` tool instead of the steps above (README, "One gated write"): it needs no SSH key and no write credential in the configuration.
 
 Fix every failure before the first plan.
 

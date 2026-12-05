@@ -8,9 +8,9 @@ import (
 )
 
 // TestTheApproverAcceptanceRunbookIsCommitted holds the runbook task 10 adds:
-// docs/approver-acceptance.md exists, names every acceptance probe, marks the
-// S3 rows as S3, and names no identifier-shaped value and no home path other
-// than the profile directory. A runbook that named the Team ID, an identity
+// docs/approver-acceptance.md exists, names every acceptance probe, marks no
+// manual row as S3 (every row is runnable since slice 3a), and names no
+// identifier-shaped value and no home path other than the profile directory. A runbook that named the Team ID, an identity
 // or a private path would put an owner-held value into the repository.
 func TestTheApproverAcceptanceRunbookIsCommitted(t *testing.T) {
 	data, err := os.ReadFile("../../docs/approver-acceptance.md")
@@ -27,8 +27,8 @@ func TestTheApproverAcceptanceRunbookIsCommitted(t *testing.T) {
 			t.Errorf("the runbook does not name the acceptance probe %s", probe)
 		}
 	}
-	if strings.Count(doc, "| S3") < 4 {
-		t.Error("the runbook does not mark the manual items that need Go's setup side as S3")
+	if strings.Contains(doc, "| S3") {
+		t.Error("the runbook still marks a manual item as S3, although slice 3a made every row runnable")
 	}
 	if !strings.Contains(doc, "not available on this Mac") {
 		t.Error("the runbook does not say which hardware rows stay open")
@@ -43,21 +43,21 @@ func TestTheApproverAcceptanceRunbookIsCommitted(t *testing.T) {
 	}
 }
 
-// TestTheDocsMarkSliceTwoB holds the status the docs must state once slice 2b
-// has landed: the design paragraph says S2b landed and S3 open, the threat
+// TestTheDocsMarkSliceThreeA holds the status the docs must state once slice 3a
+// has landed: the design paragraph says S3a landed and S3b open, the threat
 // model says the helper's own review popup is not a boundary and names the
-// runbook, and the changelog carries the unreleased 2b bullet.
-func TestTheDocsMarkSliceTwoB(t *testing.T) {
+// runbook, and the changelog carries the unreleased 2b and 3a bullets.
+func TestTheDocsMarkSliceThreeA(t *testing.T) {
 	design, err := os.ReadFile("../../docs/design.md")
 	if err != nil {
 		t.Fatal(err)
 	}
 	doc := string(design)
-	if !strings.Contains(doc, "**Touch ID approver: S1, S2a and S2b landed; S3 open.**") {
-		t.Error("design.md does not say S2b landed and S3 open")
+	if !strings.Contains(doc, "**Touch ID approver: S1, S2a, S2b and S3a landed; S3b open.**") {
+		t.Error("design.md does not say S3a landed and S3b open")
 	}
-	if strings.Contains(doc, "**Touch ID approver: S1 and S2a landed; S2b and S3 open.**") {
-		t.Error("design.md still says S2b is open")
+	if strings.Contains(doc, "**Touch ID approver: S1, S2a and S2b landed; S3 open.**") {
+		t.Error("design.md still says S3 is open as a whole")
 	}
 	threat, err := os.ReadFile("../../docs/threat-model.md")
 	if err != nil {
@@ -78,6 +78,9 @@ func TestTheDocsMarkSliceTwoB(t *testing.T) {
 		"- Touch ID approver: review popup, settings and Remove, setup, and the macOS app (owner-built; not yet wired into tailkeeper).") {
 		t.Error("CHANGELOG.md has no unreleased bullet for the slice 2b app")
 	}
+	if !strings.Contains(string(changelog), "- Touch ID approver, slice 3a: the Touch ID path works end to end on macOS.") {
+		t.Error("CHANGELOG.md has no unreleased bullet for slice 3a")
+	}
 }
 
 // TestTheRunbookCommandsWorkAsWritten holds the runbook's fix round
@@ -86,14 +89,12 @@ func TestTheDocsMarkSliceTwoB(t *testing.T) {
 // full universal build), the release check is named on both the build and
 // the notarise step, the build folders are the ones task 17 introduced, the
 // expected statuses are listed per Mac kind instead of contradicting the
-// rule that a failing probe stops the release, the rows that need Go's setup
-// side are marked S3, and the new rows — a real click into the popup, paste
-// in setup, and the two-tailnet Remove and epoch swap — are present. The
-// second fix round (review 4, D-I3 and D-I4) adds: the two-tailnet rows 4b
-// and 4c are among the S3 rows, because nothing in slice 2b can set up a
-// second tailnet (setup runs only from Go and refuses while configured); the
-// cancel-sheet probe is named with what it proves; and the failing probe's
-// line is described as `<probe>: fail (status N)`.
+// rule that a failing probe stops the release, and the new rows — a real
+// click into the popup, paste in setup, and the epoch swap — are present.
+// The second fix round (review 4, D-I3 and D-I4) adds: the cancel-sheet probe
+// is named with what it proves, and the failing probe's line is described as
+// `<probe>: fail (status N)`. Slice 3a made every row runnable, so no row is
+// marked S3 and the two-tailnet rows 4b and 4c are gone.
 func TestTheRunbookCommandsWorkAsWritten(t *testing.T) {
 	data, err := os.ReadFile("../../docs/approver-acceptance.md")
 	if err != nil {
@@ -120,8 +121,8 @@ func TestTheRunbookCommandsWorkAsWritten(t *testing.T) {
 			t.Errorf("the runbook does not say %q when listing the expected statuses per Mac kind", want)
 		}
 	}
-	if strings.Count(doc, "| S3") < 6 {
-		t.Error("the runbook does not mark the rows that need Go's setup side as S3, including the two-tailnet rows 4b and 4c")
+	if strings.Contains(doc, "| S3") {
+		t.Error("the runbook still marks a row as S3, although slice 3a made every row runnable")
 	}
 	if !strings.Contains(doc, "<probe>: fail (status N)") {
 		t.Error("the runbook does not describe the fail (status N) form a failing probe prints")
@@ -133,7 +134,6 @@ func TestTheRunbookCommandsWorkAsWritten(t *testing.T) {
 	for _, want := range []string{
 		"a real click",
 		"paste works in setup",
-		"two tailnets",
 		"epoch swap",
 	} {
 		if !strings.Contains(lower, want) {
@@ -143,20 +143,20 @@ func TestTheRunbookCommandsWorkAsWritten(t *testing.T) {
 }
 
 // TestTheRemoveRunbookRowWaitsForAConfiguredHelper holds review 5's last
-// runbook finding (D-I4 row 4): the Remove row is marked S3 like rows 4b and
-// 4c, because Remove needs a configured helper and only Go's setup configures
-// one — slice 2b has no way to reach a configured helper to Remove from.
+// runbook finding (D-I4 row 4): the Remove row says that Remove needs a
+// configured helper and that row 1 makes one. Since slice 3a it is no longer
+// marked S3, because Go's setup can configure the helper.
 func TestTheRemoveRunbookRowWaitsForAConfiguredHelper(t *testing.T) {
 	data, err := os.ReadFile("../../docs/approver-acceptance.md")
 	if err != nil {
 		t.Fatal(err)
 	}
 	doc := string(data)
-	if !strings.Contains(doc, "Remove keeps the tombstone | S3") {
-		t.Error("the runbook's Remove row (item 4) is not marked S3")
+	if strings.Contains(doc, "Remove keeps the tombstone | S3") {
+		t.Error("the runbook's Remove row (item 4) is still marked S3")
 	}
 	if !strings.Contains(doc, "needs a configured helper") {
-		t.Error("the runbook's Remove row does not say why it waits for S3: only Go's setup makes a configured helper")
+		t.Error("the runbook's Remove row does not say why it waits for row 1: Remove needs a configured helper")
 	}
 }
 
@@ -267,39 +267,24 @@ func TestTheDesignNamesTheHelperTargetsAsTheyAre(t *testing.T) {
 	}
 }
 
-// TestTheRunbookStatesOneTailnetPerMacInSliceTwoB holds agy review M-3: in
-// slice 2b SetupSession refuses while configured and Remove deletes every
-// stored tailnet secret, so the helper holds one tailnet per Mac and rows 4b
-// and 4c must say so instead of claiming Go's setup session alone enrols a
-// second tailnet against the 2b helper; whether S3 enrols a second tailnet is
-// S3's decision.
+// TestTheRunbookStatesOneTailnetPerMacInSliceTwoB holds agy review M-3: the
+// helper holds one tailnet per Mac, because SetupSession refuses while
+// configured and Remove deletes every stored tailnet secret, so the runbook
+// says so and carries none of the stale claims that Go's setup session alone
+// enrols a second tailnet. Rows 4b and 4c are gone (TestTheRunbookDropsTheTwoTailnetRows).
 func TestTheRunbookStatesOneTailnetPerMacInSliceTwoB(t *testing.T) {
 	data, err := os.ReadFile("../../docs/approver-acceptance.md")
 	if err != nil {
 		t.Fatal(err)
 	}
 	doc := string(data)
-	for _, rowPrefix := range []string{"| 4b |", "| 4c |"} {
-		var row string
-		for _, line := range strings.Split(doc, "\n") {
-			if strings.HasPrefix(line, rowPrefix) {
-				row = line
-				break
-			}
-		}
-		if row == "" {
-			t.Fatalf("the runbook has no %s row", rowPrefix)
-		}
-		for _, want := range []string{
-			"| S3:",
-			"one tailnet per Mac",
-			"setup refuses while configured",
-			"Remove removes every tailnet",
-			"whether S3 enrols a second tailnet is S3's decision",
-		} {
-			if !strings.Contains(row, want) {
-				t.Errorf("row %s does not state %q", rowPrefix, want)
-			}
+	for _, want := range []string{
+		"one tailnet per Mac",
+		"setup refuses while configured",
+		"Remove removes every tailnet",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("the runbook does not state %q", want)
 		}
 	}
 	for _, stale := range []string{
@@ -308,6 +293,172 @@ func TestTheRunbookStatesOneTailnetPerMacInSliceTwoB(t *testing.T) {
 	} {
 		if strings.Contains(doc, stale) {
 			t.Errorf("the runbook still carries the stale two-tailnet claim %q", stale)
+		}
+	}
+}
+
+// runbookRow is the line of the runbook's manual table that starts with the item
+// number, or "" when there is none.
+func runbookRow(doc, item string) string {
+	for _, line := range strings.Split(doc, "\n") {
+		if strings.HasPrefix(line, "| "+item+" |") {
+			return line
+		}
+	}
+	return ""
+}
+
+// TestTheRunbookDropsTheTwoTailnetRows holds the owner's ruling of 2026-12-05: one
+// tailnet per Mac stays, so rows 4b and 4c are dropped, not deferred, and the runbook says so.
+func TestTheRunbookDropsTheTwoTailnetRows(t *testing.T) {
+	data, err := os.ReadFile("../../docs/approver-acceptance.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, item := range []string{"4b", "4c"} {
+		if row := runbookRow(doc, item); row != "" {
+			t.Errorf("the runbook still has row %s: %.80s", item, row)
+		}
+	}
+	if strings.Contains(strings.ToLower(doc), "two tailnets, then") {
+		t.Error("the runbook still has a step that sets up two tailnets")
+	}
+	if !strings.Contains(doc, "dropped, not deferred") {
+		t.Error("the runbook does not say that the two-tailnet rows are dropped, not deferred")
+	}
+}
+
+// TestTheRunbookRowsAreRunnableAndNameWhatThisMacCannotShow holds slice 3a's runbook:
+// rows 1, 3c, 4, 5, 6 and 7 are runnable and carry no S3 mark, the rows that need a
+// fingerprint say that the Touch ID half is not available on this Mac, and the new rows
+// (5b, 8, 9, 10 and 11) say what they check.
+func TestTheRunbookRowsAreRunnableAndNameWhatThisMacCannotShow(t *testing.T) {
+	data, err := os.ReadFile("../../docs/approver-acceptance.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, item := range []string{"1", "3c", "4", "5", "6", "7"} {
+		row := runbookRow(doc, item)
+		if row == "" {
+			t.Errorf("the runbook has no row %s", item)
+			continue
+		}
+		status := row[strings.LastIndex(row, " | ")+3:]
+		if strings.HasPrefix(status, "S3") || !strings.Contains(status, "Runnable") {
+			t.Errorf("row %s is not marked runnable: %.100s", item, status)
+		}
+	}
+	for _, item := range []string{"1", "5b", "7", "9"} {
+		if row := runbookRow(doc, item); !strings.Contains(row, "not available on this Mac") {
+			t.Errorf("row %s does not say that its Touch ID half is not available on this Mac", item)
+		}
+	}
+	if !strings.Contains(doc, "Touch ID rows stay not available on this Mac") {
+		t.Error("the runbook does not say that the Touch ID rows stay not available on this Mac")
+	}
+	for item, wants := range map[string][]string{
+		"5b": {"`approval_pending`", "cancel"},
+		"8":  {"not_configured", "public keys"},
+		"9":  {"passwordAsPresence", "presence_unavailable"},
+		"10": {"ad-hoc", "approval_denied"},
+		"11": {"behind other windows"},
+	} {
+		row := runbookRow(doc, item)
+		if row == "" {
+			t.Errorf("the runbook has no row %s", item)
+		}
+		for _, want := range wants {
+			if !strings.Contains(row, want) {
+				t.Errorf("row %s does not say %q", item, want)
+			}
+		}
+	}
+}
+
+// TestDesignStatesTheCorrectedHandshake holds the handshake S3a ruled (C4): Go writes its
+// hello and tolerates a peer that has already closed, then reads one frame that is the
+// helper's hello or its busy result, and the helper's keys follow its hello answer. The
+// sentence that S3 reads the first frame before it writes its hello is gone.
+func TestDesignStatesTheCorrectedHandshake(t *testing.T) {
+	data, err := os.ReadFile("../../docs/design.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, want := range []string{
+		"Go writes its hello, tolerating a peer that has already closed, then reads one frame that is the helper's hello or its busy result; reading first would deadlock a helper that is not busy",
+		"After its hello answer the helper sends its public keys from its saved state, and Go compares their hash with the pinned `keySetHash` before it sends the plan",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("design.md does not say %q", want)
+		}
+	}
+	if strings.Contains(doc, "so S3 reads the first frame before it writes its hello") {
+		t.Error("design.md still says that Go reads the first frame before it writes its hello")
+	}
+}
+
+// TestTheDesignHasTheTouchIDRowAndTheApprovalPendingBullet holds the design's approver table
+// and its asynchronous-approval section after S3a: the touchid row, the approval_pending
+// bullet with the final deny, the cancel rules and the setup tool beside plan control.
+func TestTheDesignHasTheTouchIDRowAndTheApprovalPendingBullet(t *testing.T) {
+	data, err := os.ReadFile("../../docs/design.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, want := range []string{
+		"| `touchid` | macOS only.",
+		"`plan_apply` over MCP returns `{planId, status: \"approval_pending\", results: [], message}` after at most 30 s",
+		"A person's deny is final (§8.1): the plan is marked `denied`",
+		"A cancel after `approval_pending` was returned has no request to cancel",
+		"`setup_writes` (macOS only, `core` and `full`",
+		"Slice S3a adds the `approver` row",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("design.md does not say %q", want)
+		}
+	}
+}
+
+// TestTheThreatModelNamesThePinAndTheOrphanWindow holds what S3a adds to the threat model:
+// the pin lives in the configuration and the helper's keys are compared on every approval, the
+// Team ID is trusted on first use, an agent that never polls leaves a window open until the
+// helper's bound, a cancel after approval_pending has nothing to cancel, and a denial is
+// final. The three statements that were true before S3a are gone.
+func TestTheThreatModelNamesThePinAndTheOrphanWindow(t *testing.T) {
+	data, err := os.ReadFile("../../docs/threat-model.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, want := range []string{
+		"The pin lives in the configuration",
+		"Same-user code can edit it",
+		"The helper's keys are compared on every approval",
+		"The Team ID is trusted on first use",
+		"An agent that never polls leaves a popup open until the helper's 15-minute bound",
+		"An MCP cancel after `approval_pending` has no request to cancel",
+		"A denial is final for the plan",
+		"`approval_denied`",
+		"capped at 64 characters",
+		"before it writes a byte",
+		"travel under their own names",
+		"until the owner runs Remove in its settings window",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("threat-model.md does not say %q", want)
+		}
+	}
+	for _, stale := range []string{
+		"Go's plan tags have no length cap until S3",
+		"all three travel as `not_configured`",
+		"once S3 wires the launcher",
+	} {
+		if strings.Contains(doc, stale) {
+			t.Errorf("threat-model.md still says %q", stale)
 		}
 	}
 }

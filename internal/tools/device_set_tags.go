@@ -171,8 +171,8 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 	}
 	if !writeConfigured(env, ctxName) {
 		return registry.PlanReceipt{}, tkerr.New(tkerr.CredentialClassDisabled,
-			"the selected context has no write credential, so it cannot build a plan that will run",
-			"configure the context's write provider as exec or oidc")
+			"the selected context has no write credential and no Touch ID approver, so it cannot build a plan that will run",
+			"configure the context's write provider as exec or oidc, or on a Mac set up the Touch ID approver with setup_writes")
 	}
 	desired, err := normalizeTags(in.Tags)
 	if err != nil {

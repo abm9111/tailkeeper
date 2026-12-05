@@ -218,7 +218,7 @@ Set a device's tags; returns a plan that needs approval before it runs.
 - CLI: `tailkeeper devices set-tags`
 - Tier: reversible; stage: ga
 - Credential: write; resolved only in the per-plan child
-- Returns a plan receipt: approve the plan with `tailkeeper plan sign`, then run it with `tailkeeper plan apply`
+- Returns a plan receipt: approve the plan with `tailkeeper plan sign`, then run it with `tailkeeper plan apply`; with the Touch ID approver set up, run it with `plan_apply` or `tailkeeper plan apply` and answer the helper's window instead
 - OAuth scopes: `devices:core`
 - API operations: `POST /device/{deviceId}/tags`
 
@@ -611,7 +611,7 @@ Run an approved plan after re-checking the gate; returns the plan's status (appl
 - CLI: `tailkeeper plan apply`
 - Tier: escalation; stage: ga
 - Credential: write; resolved only in the per-plan child
-- Returns a plan receipt: approve the plan with `tailkeeper plan sign`, then run it with `tailkeeper plan apply`
+- Returns a plan receipt: approve the plan with `tailkeeper plan sign`, then run it with `tailkeeper plan apply`; with the Touch ID approver set up, run it with `plan_apply` or `tailkeeper plan apply` and answer the helper's window instead
 - OAuth scopes: `devices:core`
 - API operations: `POST /device/{deviceId}/tags`
 
