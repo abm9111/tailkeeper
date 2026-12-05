@@ -40,10 +40,22 @@ func (in DeviceSetTagsInput) Check() error {
 	return err
 }
 
-// normalizeTags sorts and dedupes tags, and refuses one of the wrong shape, one
-// longer than the helper's parser accepts (plan.MaxTagName) or a set over the
-// limit (plan.MaxTags).
+// normalizeTags is cleanTags and the limit of a plan: at most plan.MaxTags tags.
 func normalizeTags(tags []string) ([]string, error) {
+	out, err := cleanTags(tags)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > plan.MaxTags {
+		return nil, validationf(fmt.Sprintf("a device may carry at most %d tags", plan.MaxTags))
+	}
+	return out, nil
+}
+
+// cleanTags sorts and dedupes tags, and refuses one of the wrong shape or one longer than
+// the helper's parser accepts (plan.MaxTagName). It sets no limit on how many there are:
+// a plan and a setup each have their own.
+func cleanTags(tags []string) ([]string, error) {
 	// The command line's --tags takes a comma-separated list as well as being
 	// repeatable; no valid tag holds a comma or a space.
 	var out []string
@@ -60,11 +72,7 @@ func normalizeTags(tags []string) ([]string, error) {
 		}
 	}
 	sort.Strings(out)
-	out = slices.Compact(out)
-	if len(out) > plan.MaxTags {
-		return nil, validationf(fmt.Sprintf("a device may carry at most %d tags", plan.MaxTags))
-	}
-	return out, nil
+	return slices.Compact(out), nil
 }
 
 // tagProjection is the precondition's hash: SHA-256 of the canonical sorted tag

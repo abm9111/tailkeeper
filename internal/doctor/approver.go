@@ -6,18 +6,18 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"runtime"
 	"strings"
 
 	"github.com/abm9111/tailkeeper/internal/app"
 	"github.com/abm9111/tailkeeper/internal/approver"
 	"github.com/abm9111/tailkeeper/internal/audit"
 	"github.com/abm9111/tailkeeper/internal/config"
+	"github.com/abm9111/tailkeeper/internal/platform"
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
 // touchIDSupported is whether this system can run the Touch ID helper. Tests replace it.
-var touchIDSupported = runtime.GOOS == "darwin"
+var touchIDSupported = platform.TouchID
 
 // bundleCheck verifies the helper app on disk without running it. Tests replace it, so
 // that none of them runs codesign.

@@ -196,6 +196,9 @@ func writeCredentialConfigured(a *app.App) bool {
 
 // hiddenReason says why a registered tool is not advertised, and what shows it.
 func hiddenReason(m registry.Meta, o Options, writeEnabled bool) string {
+	if m.Setup && !platform.TouchID {
+		return "the Touch ID helper works on macOS only"
+	}
 	if !platform.Plans && (registry.IsWriteTier(m.Tier) || m.CoreOnly) {
 		return platform.PlansReason
 	}
@@ -240,6 +243,9 @@ func Describe(t registry.Tool) (*mcp.Tool, error) {
 		return nil, err
 	}
 	write := registry.IsWriteTier(t.Meta.Tier)
+	// A setup tool reads the policy but changes this machine's configuration, so it is
+	// annotated as neither a read nor idempotent, and it destroys nothing.
+	readOnly := !write && !t.Meta.Setup
 	destructive := t.Meta.Tier == registry.TierEscalation || t.Meta.Tier == registry.TierIrreversible
 	open := t.Meta.OpenWorld
 	tool := &mcp.Tool{
@@ -249,8 +255,8 @@ func Describe(t registry.Tool) (*mcp.Tool, error) {
 		InputSchema:  t.InputSchema,
 		OutputSchema: out,
 		Annotations: &mcp.ToolAnnotations{
-			ReadOnlyHint:    !write,
-			IdempotentHint:  !write,
+			ReadOnlyHint:    readOnly,
+			IdempotentHint:  readOnly,
 			DestructiveHint: &destructive,
 			OpenWorldHint:   &open,
 		},

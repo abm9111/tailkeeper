@@ -92,7 +92,13 @@ type Meta struct {
 	// otherwise be in it: plan control belongs to core and full, so the reads
 	// profile stays within its byte budget (design §5.4).
 	CoreOnly bool
-	Scopes   []string // minimal OAuth scopes, companions included
+	// Setup says the tool changes this machine's configuration and not the tailnet: it sets
+	// up the Touch ID helper. A setup tool is a read tool (it reads the policy with the read
+	// credential, and the first write route does not exist yet) that only core and full
+	// list, and only where the helper can run (platform.TouchID). checkTier requires Tier
+	// read and CoreOnly of it, so it never enters the reads profile or its byte budget.
+	Setup  bool
+	Scopes []string // minimal OAuth scopes, companions included
 	// PartialScopes means each scope reads part of the result (settings fields,
 	// key types): a missing one narrows the result instead of failing the tool.
 	PartialScopes bool
@@ -186,6 +192,28 @@ type Env struct {
 	// window is open, or its last attempt failed. The second result is false when it
 	// knows nothing of the plan. nil means the surface has no approval service.
 	ApprovalStatus func(planID string) (ApprovalStatus, bool)
+	// SetupWrites starts or polls the setup of the Touch ID approver (ruling C8); the surface
+	// wires it to the application so that a setup tool never imports it. nil means this
+	// surface cannot set up writes.
+	SetupWrites func(context.Context, SetupWritesRequest) (SetupWritesResult, error)
+}
+
+// SetupWritesRequest is a setup_writes call as the surface sees it: the tags tailkeeper may
+// manage (sorted, unique and valid, unless Check is set), or Check to report on a setup that
+// is running or has finished and start nothing.
+type SetupWritesRequest struct {
+	Tags  []string
+	Check bool
+}
+
+// SetupWritesResult is how a setup stands: Status is setup_pending while the helper's window
+// is open and configured when the helper's keys are pinned. RestartRequired says the MCP
+// server lists its tools at start, so the write tools appear after a restart.
+type SetupWritesResult struct {
+	Status          string
+	Tags            []string
+	Message         string
+	RestartRequired bool
 }
 
 // ResultStringMax is the byte cap on one untrusted string in a result. Pseudonym
@@ -483,6 +511,9 @@ func (r *Registry) Add(t Tool) error {
 // what it means. A write tier is accepted only with the write credential, a plan
 // receipt and the operations the child may send (design §5.3, §7.1, §9).
 func checkTier(m Meta) error {
+	if err := checkSetup(m); err != nil {
+		return err
+	}
 	switch m.Tier {
 	case TierRead:
 		if (m.Credential != CredRead && m.Credential != CredOptional) || len(m.Scopes) == 0 {
@@ -502,6 +533,16 @@ func checkTier(m Meta) error {
 		}
 	default:
 		return fmt.Errorf("tool %s: unknown tier %q", m.Name, m.Tier)
+	}
+	return nil
+}
+
+// checkSetup refuses a setup tool that is not a read tool of the core and full profiles: one
+// of another tier, or one the reads profile could list, would spend its byte budget or take
+// the write credential.
+func checkSetup(m Meta) error {
+	if m.Setup && (m.Tier != TierRead || !m.CoreOnly) {
+		return fmt.Errorf("tool %s: a setup tool is a read tool of the core and full profiles, so it takes tier read and CoreOnly", m.Name)
 	}
 	return nil
 }
@@ -660,18 +701,28 @@ func (r *Registry) ProfileWith(profile string, enableAlpha, writeEnabled bool) (
 	return out, nil
 }
 
-// advertised reports whether a profile on this platform advertises t. Plans need
-// private files and ssh-keygen, which this slice does not support everywhere: on
-// such a platform no write tool and no plan-control tool is advertised, whatever
-// the profile and the credential configuration say.
+// onThisPlatform reports whether the tool can run here at all. Plans need private files
+// and ssh-keygen, which this slice does not support everywhere: on such a platform no write
+// tool and no plan-control tool is advertised, whatever the profile and the credential
+// configuration say. A setup tool needs the Touch ID helper, which only macOS has.
+func onThisPlatform(m Meta) bool {
+	if m.Setup && !platform.TouchID {
+		return false
+	}
+	return platform.Plans || (!IsWriteTier(m.Tier) && !m.CoreOnly)
+}
+
+// advertised reports whether a profile on this platform advertises t. A setup tool is
+// advertised on a Mac whether or not a write route exists yet: setup is what makes the
+// first one.
 func advertised(t Tool, profile string, enableAlpha, writeEnabled bool) bool {
 	if t.Meta.Stage == StageAlpha && !enableAlpha {
 		return false
 	}
-	write := IsWriteTier(t.Meta.Tier)
-	if !platform.Plans && (write || t.Meta.CoreOnly) {
+	if !onThisPlatform(t.Meta) {
 		return false
 	}
+	write := IsWriteTier(t.Meta.Tier)
 	if write && !writeEnabled {
 		return false
 	}

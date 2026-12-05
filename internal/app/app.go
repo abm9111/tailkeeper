@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -22,6 +21,7 @@ import (
 	"github.com/abm9111/tailkeeper/internal/creds"
 	"github.com/abm9111/tailkeeper/internal/local"
 	"github.com/abm9111/tailkeeper/internal/plan"
+	"github.com/abm9111/tailkeeper/internal/platform"
 	"github.com/abm9111/tailkeeper/internal/privacy"
 	"github.com/abm9111/tailkeeper/internal/registry"
 	"github.com/abm9111/tailkeeper/internal/sanitize"
@@ -52,7 +52,7 @@ type Options struct {
 
 // touchIDSupported says whether this system can run the Touch ID helper. Build makes the
 // approval service only where it can. It is a variable so that a test can say yes or no.
-var touchIDSupported = runtime.GOOS == "darwin"
+var touchIDSupported = platform.TouchID
 
 // App is everything a surface needs.
 type App struct {
