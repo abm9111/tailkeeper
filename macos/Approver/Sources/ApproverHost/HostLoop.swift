@@ -1,9 +1,10 @@
 // The host loop (ruling B5): one session per launch over the inherited socket.
-// Approve answers hello, reads one approve frame and runs it while watching for
-// cancel or EOF; setup reads one setup frame and answers public_keys or a
-// refused result, under the same cancel reader and a fifteen-minute bound. A
-// cancel or an EOF cancels the session task, whose reviewer answers
-// .cancelled, and exactly one result frame goes back.
+// Approve answers hello, writes public_keys (decision D1, ruling C3) or a
+// not_configured refusal when it holds none, reads one approve frame and runs
+// it while watching for cancel or EOF; setup reads one setup frame and answers
+// public_keys or a refused result, under the same cancel reader and a
+// fifteen-minute bound. A cancel or an EOF cancels the session task, whose
+// reviewer answers .cancelled, and exactly one result frame goes back.
 
 import ApproverCore
 import Foundation
@@ -19,6 +20,14 @@ public protocol ApprovalRunner: Sendable {
 }
 
 extension ApprovalSession: ApprovalRunner {}
+
+/// What the helper holds to hand Go before it reads a plan (decision D1): the
+/// approval public keys setup created, each with its class and 65-byte X9.63
+/// point. Empty means the helper has no keys to offer. The executable gives it
+/// the saved state; tests give it a fixed list.
+public protocol PublicKeysProvider: Sendable {
+    func publicKeys() async -> [(KeyClass, [UInt8])]
+}
 
 /// What runs one setup: the executable's window-driven session, a fake in
 /// tests. The window collects the paste; the host never sees it.
@@ -64,12 +73,24 @@ public struct HostLoop: Sendable {
         self.bound = setupBound
     }
 
-    /// approve runs B5's approval shape: hello in and out, one approve frame,
-    /// one session, one result. A second approve frame, any other frame while
-    /// the session runs, a timeout or an EOF is a wire error.
-    public func approve(with runner: ApprovalRunner) async -> Int32 {
+    /// approve runs B5's approval shape: hello in and out, public_keys, one
+    /// approve frame, one session, one result. Right after the hello answer
+    /// the helper writes its public keys, so Go can compare them with its pin
+    /// before any plan byte leaves it (decision D1, ruling C3). A helper that
+    /// holds none writes one refused not_configured result instead and reads no
+    /// approve frame; the launch still exits 0, because a refusal is a result
+    /// the peer reads. A public_keys frame that cannot be written, a second
+    /// approve frame, any other frame while the session runs, a timeout or an
+    /// EOF is a wire error.
+    public func approve(with runner: ApprovalRunner, keys: PublicKeysProvider) async -> Int32 {
         do {
             try handshake()
+            let held = await keys.publicKeys()
+            guard !held.isEmpty else {
+                try writeResult(Self.notConfiguredResult)
+                return 0
+            }
+            try channel.write(Messages.publicKeys(held), timeout: timeout)
             let frame = try channel.read(timeout: timeout)
             let body = try Messages.decodeApprove(frame)
             switch await runApproval(body, with: runner, bound: approveBound) {
@@ -271,6 +292,14 @@ public struct HostLoop: Sendable {
     private func writeResult(_ result: ApprovalResult) throws {
         try channel.write(Messages.result(result, now: Date()), timeout: timeout)
     }
+
+    /// notConfiguredResult is the one frame an approve launch writes when the
+    /// helper holds no public keys: the refusal Go already knows by this name.
+    private static let notConfiguredResult = ApprovalResult(
+        outcome: .refused(.notConfigured),
+        keyClass: nil,
+        signature: nil
+    )
 
     /// setupResult turns a setup refusal into the one result frame B5 allows.
     /// Every setup step travels under its own name (ruling C9): Go's closed set
