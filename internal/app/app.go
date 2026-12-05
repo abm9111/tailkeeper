@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/api"
@@ -77,6 +78,12 @@ type App struct {
 	// helper session an approval or a setup starts belongs to it. nil where the helper
 	// cannot run.
 	Approval *approval.Service
+
+	// setupMu guards the start of a setup, and setupTags holds the tags of the setup that
+	// is running or ran last for each tailnet: the service does not keep them, and a second
+	// call for other tags is a conflict (SetupWrites).
+	setupMu   sync.Mutex
+	setupTags map[string][]string
 }
 
 // NoPrivacyKey is what a missing privacy key costs, in the words `doctor` and the start-up
@@ -188,7 +195,7 @@ func Build(ctx context.Context, o Options) (*App, error) {
 	a := &App{Registry: registry.New(), AuditReads: "metadata"}
 	tools.Register(a.Registry)
 	a.Env = &registry.Env{Now: o.Now, RecordObservation: a.RecordObservation, RecordPack: a.RecordPack, ApplyPlan: a.ApplyPlan,
-		ApprovalStatus: a.ApprovalStatusOf}
+		ApprovalStatus: a.ApprovalStatusOf, SetupWrites: a.SetupWrites}
 	if touchIDSupported {
 		a.Approval = approval.New(approval.Options{NewLauncher: o.NewLauncher})
 	}

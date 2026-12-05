@@ -615,4 +615,26 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestPlanStatusReportsApprovalPendingThenTheOutcome` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestPlanApplyOfADeniedPlanIsApprovalDenied` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestWriteToolsAreAdvertisedWithOnlyAnApprover` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestSetupWritesRefusesATagWithoutAnOwnerEntry` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesRefusesWhenTailkeeperHasNoOwnerEntryItself` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesRefusesWhenTailkeeperOwnsMoreThanChosen` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestCheckSetupPolicyNamesEachProblemAndTheLinesToAdd` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesSendsTheSetupFrameWithTheSelectedTailnet` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesPinsTheKeysAndTheTeamID` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesKeepsACustomHelperPath` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesTeamIDComesFromTheBundleOnce` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesNamesEachRefusal` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesPendingThenCheck` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesWithOtherTagsWhileRunningIsAConflict` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesCheckWithNothingRunning` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesCheckAfterSuccessSaysConfiguredAgain` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesRefusesASystemConfiguration` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesRefusesOffMac` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesNeedsAServiceAndAConfiguration` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesLeavesTheConfigurationWhenTheHelperRefuses` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesConfigWriteFailureShowsTheBlock` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesBlocksForTheCommandLine` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesCancelOverMCPSendsCancel` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupFailureMapsEachEndOfASetup` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestBuildWiresSetupWrites` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
 <!-- windows-excluded:end -->
