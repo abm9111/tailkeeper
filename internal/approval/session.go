@@ -23,6 +23,7 @@ type Session[T any] struct {
 	err      error
 	finished time.Time
 	proc     *approver.Process
+	waited   bool
 }
 
 // newSession makes a session that has not started.
@@ -89,15 +90,33 @@ func (x *Session[T]) kill() {
 	}
 }
 
+// startedByCaller reports whether the caller of this Wait is the call that started the
+// session. The call that starts a session asks the service for it and then waits, so the
+// first Wait a session gets is the starter's; every later Wait, from a plan_apply that
+// joined the open window or from a lookup, belongs to a call that did not start it.
+func (x *Session[T]) startedByCaller() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	first := !x.waited
+	x.waited = true
+	return first
+}
+
 // Wait waits for the session to end and returns what Finalize returned. With
-// pendingAfter zero it waits for as long as it takes. With pendingAfter set, a
-// session still running when that time has passed makes Wait return ErrPending, and
-// the session goes on: a later Wait, or a lookup, finds its outcome. When ctx ends
-// first, Wait cancels the session and returns what Finalize returns once the helper
-// has answered; a helper that has not answered within Timing.CancelWait leaves the
-// session running and Wait returns ctx's error. Any number of goroutines may wait.
+// pendingAfter zero it waits for as long as it takes. With pendingAfter set, a session
+// still running when that time has passed makes Wait return ErrPending, and the session
+// goes on: a later Wait, or a lookup, finds its outcome. Any number of goroutines may
+// wait.
+//
+// The window belongs to the call that started the session. When that call's ctx ends
+// first, Wait cancels the session and returns what Finalize returns once the helper has
+// answered; a helper that has not answered within Timing.CancelWait leaves the session
+// running and Wait returns ctx's error. When the ctx of a call that joined the session
+// ends first, Wait stops waiting and returns ErrPending: it cancels nothing, because it
+// did not open the window and the owner may be reading it.
 func (x *Session[T]) Wait(ctx context.Context, pendingAfter time.Duration) (T, error) {
 	var zero T
+	starter := x.startedByCaller()
 	select {
 	case <-x.done:
 		return x.outcome()
@@ -113,6 +132,9 @@ func (x *Session[T]) Wait(ctx context.Context, pendingAfter time.Duration) (T, e
 	case <-pending:
 		return zero, ErrPending
 	case <-ctx.Done():
+	}
+	if !starter {
+		return zero, ErrPending
 	}
 	x.Cancel()
 	select {

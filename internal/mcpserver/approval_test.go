@@ -101,6 +101,55 @@ func TestMCPCancelledPlanApplySendsCancelAndLeavesThePlanPending(t *testing.T) {
 	settled(t, a, pendingPlanID)
 }
 
+// waitForWaits waits until n calls are waiting out approval.DefaultPending on clock. Each call
+// that waits on a session starts one such wait, so n of them means n calls are inside Wait.
+func waitForWaits(t *testing.T, clock *thirtySeconds, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for clock.asks(approval.DefaultPending) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d calls are waiting out the pending time, want %d", clock.asks(approval.DefaultPending), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A second plan_apply that joins the open window and is then cancelled by its host closes
+// nothing: the helper reads no cancel frame, plan_status still says approval_pending, and the
+// window stays the first call's, which closes it when its own host cancels it (R3-01).
+func TestMCPCancelledJoinedPlanApplyLeavesTheWindowOpen(t *testing.T) {
+	f := helpertest.New(t, helpertest.Holds)
+	clock := &thirtySeconds{hold: true}
+	a, st := touchIDApp(t, f, clock)
+	cs := connect(t, a, Options{Profile: "core"})
+	cancelFirst, first := startCall(cs, "plan_apply", map[string]any{"planId": pendingPlanID})
+	defer cancelFirst()
+	reached(t, "the helper to hold the plan", f.ApproveReceived())
+	waitForWaits(t, clock, 1)
+	cancelSecond, second := startCall(cs, "plan_apply", map[string]any{"planId": pendingPlanID})
+	defer cancelSecond()
+	waitForWaits(t, clock, 2)
+	cancelSecond()
+	if out := answered(t, second); !errors.Is(out.err, context.Canceled) {
+		t.Errorf("the cancelled joined call returned %v, want the client's own cancellation", out.err)
+	}
+	select {
+	case <-f.CancelReceived():
+		t.Fatal("the helper read a cancel frame for a call that only joined the window")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if got := structured(t, callTool(t, cs, "plan_status", map[string]any{"planId": pendingPlanID})); got["status"] != "approval_pending" {
+		t.Errorf("plan_status after the joined call left = %v, want approval_pending", got)
+	}
+	cancelFirst()
+	answered(t, first)
+	reached(t, "the helper to read the cancel frame of the opening call", f.CancelReceived())
+	settled(t, a, pendingPlanID)
+	if st.Used(pendingPlanID) {
+		t.Error("the plan is used after the opening call cancelled: the claim was not released")
+	}
+}
+
 // plan_apply holds the call for approval.DefaultPending and answers approval_pending; a second
 // plan_apply while the window is open joins it and starts no second helper; plan_status then
 // reports the outcome when the person has answered. The pending answer says that cancelling

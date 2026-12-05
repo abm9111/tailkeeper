@@ -185,3 +185,116 @@ func TestCancelIsSafeAfterTheSessionEnded(t *testing.T) {
 		t.Fatalf("Wait = %+v, %v, want the outcome of the ended session", got, err)
 	}
 }
+
+// waitResult is what one Wait returned.
+type waitResult struct {
+	got plan.Plan
+	err error
+}
+
+// opening is an approval the fake helper holds, with the call that opened it already
+// inside Wait. The first Wait a session gets is its opener's, so openHeldApproval waits
+// until that Wait is armed on the pending time before it returns.
+type opening struct {
+	f        *helpertest.Fake
+	svc      *approval.Service
+	sess     *approval.Session[plan.Plan]
+	rec      *finRecord
+	endOpen  context.CancelFunc
+	returned <-chan waitResult
+}
+
+// openHeldApproval starts an approval for the shared test plan and has its opening call
+// wait for it under a context the test can end.
+func openHeldApproval(t *testing.T, f *helpertest.Fake) opening {
+	t.Helper()
+	svc, after := newService(t, f, nil)
+	rec := &finRecord{}
+	sess, err := svc.Approve(request(f, testPlanID), rec.finalize)
+	if err != nil {
+		t.Fatalf("Approve = %v", err)
+	}
+	ctx, end := context.WithCancel(background(t))
+	returned := make(chan waitResult, 1)
+	go func() {
+		got, err := sess.Wait(ctx, approval.DefaultPending)
+		returned <- waitResult{got, err}
+	}()
+	after.armed(t, approval.DefaultPending)
+	<-f.ApproveReceived()
+	return opening{f: f, svc: svc, sess: sess, rec: rec, endOpen: end, returned: returned}
+}
+
+// joinAndLeave has a second call join the open session, wait on it and end its own
+// context, and returns what that call's Wait returned.
+func (o opening) joinAndLeave(t *testing.T) waitResult {
+	t.Helper()
+	joined, err := o.svc.Approve(request(o.f, testPlanID), o.rec.finalize)
+	if err != nil || joined != o.sess {
+		t.Fatalf("a second Approve = %v, %v, want the open session", joined, err)
+	}
+	ctx, leave := context.WithCancel(background(t))
+	returned := make(chan waitResult, 1)
+	go func() {
+		got, err := joined.Wait(ctx, 0)
+		returned <- waitResult{got, err}
+	}()
+	leave()
+	select {
+	case r := <-returned:
+		return r
+	case <-time.After(10 * time.Second):
+		t.Fatal("the joined call's Wait did not return after its context ended")
+		return waitResult{}
+	}
+}
+
+// noCancelFrame fails the test when the fake reads a cancel frame within a short time.
+// A cancel that was sent reaches the fake within milliseconds, so the bounded wait is
+// what a test has to observe that none was.
+func noCancelFrame(t *testing.T, f *helpertest.Fake) {
+	t.Helper()
+	select {
+	case <-f.CancelReceived():
+		t.Fatal("the helper read a cancel frame, but only the call that opened the window may send one")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// R1-6 and R3-01: a plan_apply that joined an open window and is then cancelled stops
+// waiting and says the approval is still pending. The window is the opening call's, so
+// the helper hears nothing and the session goes on.
+func TestJoinedWaiterCancelLeavesTheWindowOpen(t *testing.T) {
+	f := helpertest.New(t, helpertest.Holds)
+	o := openHeldApproval(t, f)
+	if left := o.joinAndLeave(t); !errors.Is(left.err, approval.ErrPending) {
+		t.Fatalf("the joined Wait = %+v, %v, want ErrPending", left.got, left.err)
+	}
+	noCancelFrame(t, f)
+	if !o.sess.Running() || o.rec.calls() != 0 {
+		t.Fatalf("running = %v with %d finalizes, want the session still running", o.sess.Running(), o.rec.calls())
+	}
+}
+
+// The call that opened the window still closes it: when its context ends the helper
+// reads one cancel frame and answers not_run, also after a joined call came and went.
+func TestOpeningCallCancelClosesTheWindow(t *testing.T) {
+	f := helpertest.New(t, helpertest.Holds)
+	o := openHeldApproval(t, f)
+	o.joinAndLeave(t)
+	noCancelFrame(t, f)
+	o.endOpen()
+	select {
+	case <-f.CancelReceived():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the helper did not read a cancel frame after the opening call's context ended")
+	}
+	r := <-o.returned
+	if r.err != nil || r.got.Context != "not_run" {
+		t.Fatalf("the opening Wait = %+v, %v, want the not_run plan Finalize made", r.got, r.err)
+	}
+	rep, runErr := o.rec.report(0)
+	if runErr != nil || !rep.CancelSent || rep.Result.Outcome != "not_run" {
+		t.Fatalf("Finalize saw %+v, %v, want one cancel answered with not_run", rep, runErr)
+	}
+}

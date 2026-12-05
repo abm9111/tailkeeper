@@ -215,3 +215,35 @@ func TestPlanApplyAnswersApprovalPendingForAnErrPending(t *testing.T) {
 		t.Errorf("err = %v, want approval_denied", err)
 	}
 }
+
+// The pending answer tells the agent that no plan_apply call closes the window it has been
+// told about: not this one, which has answered, and not a later one for the same plan, which
+// only joins the window the first call opened. The owner answers it, the helper closes it
+// after 15 minutes, or the server's shutdown does.
+func TestApprovalPendingMessageSaysNoLaterCallClosesTheWindow(t *testing.T) {
+	const id = "0123456789ab"
+	_, env, _ := planEnv(t, "tagged-devices", []string{"tag:a"})
+	env.ApplyPlan = func(_ context.Context, id string) (plan.Plan, error) {
+		return plan.Plan{ID: id}, approval.ErrPending
+	}
+	out, err := call(t, newRegistry(t), env, "plan_apply", `{"planId":"`+id+`"}`)
+	if err != nil {
+		t.Fatalf("plan_apply: %v", err)
+	}
+	var got struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Cancelling this call does not close the window",
+		"neither does cancelling a later plan_apply call for the same plan",
+		"closes when this server shuts down",
+		"after 15 minutes",
+	} {
+		if !strings.Contains(got.Message, want) {
+			t.Errorf("message = %q, want it to say %q", got.Message, want)
+		}
+	}
+}

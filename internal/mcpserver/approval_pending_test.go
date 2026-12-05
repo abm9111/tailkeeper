@@ -38,18 +38,34 @@ var pendingTiming = approver.Timing{Hello: 5 * time.Second, ResultBound: 30 * ti
 type thirtySeconds struct {
 	mu    sync.Mutex
 	asked []time.Duration
+	// hold makes the pending wait last, as the real one does: the ask is recorded and
+	// the wait is not fired.
+	hold bool
 }
 
 func (c *thirtySeconds) after(d time.Duration) <-chan time.Time {
 	c.mu.Lock()
 	c.asked = append(c.asked, d)
 	c.mu.Unlock()
-	if d == approval.DefaultPending {
+	if d == approval.DefaultPending && !c.hold {
 		fired := make(chan time.Time, 1)
 		fired <- time.Now()
 		return fired
 	}
 	return time.After(d)
+}
+
+// asks counts the waits of exactly d that were started.
+func (c *thirtySeconds) asks(d time.Duration) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, a := range c.asked {
+		if a == d {
+			n++
+		}
+	}
+	return n
 }
 
 // askedFor reports whether a wait of exactly d was started.

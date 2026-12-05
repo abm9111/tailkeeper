@@ -73,6 +73,17 @@ func (m *manualAfter) fire(t *testing.T, d time.Duration) {
 	m.waiting[d] = nil
 }
 
+// armed waits until something is waiting on d, and fires nothing. A test uses it to
+// know that a call has reached the wait it makes on the pending time.
+func (m *manualAfter) armed(t *testing.T, d time.Duration) {
+	t.Helper()
+	waitFor(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.waiting[d]) > 0
+	})
+}
+
 // waitFor polls cond for five seconds. It waits for something the test cannot
 // block on: a frame the fake helper has read.
 func waitFor(t *testing.T, cond func() bool) {

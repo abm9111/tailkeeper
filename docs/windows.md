@@ -614,6 +614,7 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestPlanStatusDescribesAPlanWhoseWindowIsOpen` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestPlanStatusReportsADeniedPlanAsDenied` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestPlanApplyAnswersApprovalPendingForAnErrPending` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestApprovalPendingMessageSaysNoLaterCallClosesTheWindow` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestApprovalStatusOfUnknownPlan` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestApplyPlanTwiceWhileLiveIsStillPending` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestApprovalStatusOfReportsTheOpenWindowThenTheLastAttempt` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
@@ -646,6 +647,7 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestSetupResultCopiesTheTagsItReports` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
 - `TestSetupWritesAnswerOfAFinishedSetupSharesNoTagsWithALaterCheck` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
 - `TestMCPCancelledPlanApplySendsCancelAndLeavesThePlanPending` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPCancelledJoinedPlanApplyLeavesTheWindowOpen` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestMCPPlanApplyAnswersApprovalPendingThenPlanStatusReportsTheOutcome` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestMCPPlanApplyDeniedIsApprovalDeniedAndPlanStatusSaysDenied` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
 - `TestMCPShutdownCancelsALiveSession` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
