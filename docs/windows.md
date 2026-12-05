@@ -637,4 +637,12 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestSetupWritesCancelOverMCPSendsCancel` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
 - `TestSetupFailureMapsEachEndOfASetup` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
 - `TestBuildWiresSetupWrites` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupResultCopiesTheTagsItReports` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesAnswerOfAFinishedSetupSharesNoTagsWithALaterCheck` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestMCPCancelledPlanApplySendsCancelAndLeavesThePlanPending` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPPlanApplyAnswersApprovalPendingThenPlanStatusReportsTheOutcome` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPPlanApplyDeniedIsApprovalDeniedAndPlanStatusSaysDenied` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPShutdownCancelsALiveSession` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPApprovalPendingResultHasNoSecret` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPSetupWritesPendingThenCheck` (`internal/mcpserver`): the setup_writes tool is advertised on macOS only, and the test runs a setup against the owner's user configuration, which needs private POSIX files that Windows does not report.
 <!-- windows-excluded:end -->

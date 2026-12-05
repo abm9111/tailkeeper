@@ -386,10 +386,12 @@ type PlanApplyOutput struct {
 }
 
 // approvalPendingMessage is what an agent that is told approval_pending needs to hear: the
-// window is open, plan_status tells the outcome, and a second plan_apply is for a plan whose
-// status is plain pending again.
+// window is open, plan_status tells the outcome, a second plan_apply is for a plan whose
+// status is plain pending again, and cancelling the call now closes nothing, because the call
+// has answered and by MCP's rules a cancel for it is ignored.
 const approvalPendingMessage = "The approval window is open on the owner's Mac. Call plan_status to see the outcome; " +
-	"do not call plan_apply again unless the status is pending."
+	"do not call plan_apply again unless the status is pending. " +
+	"Cancelling this call does not close the window: the owner answers it, or the helper closes it after 15 minutes."
 
 func planApply(ctx context.Context, env *registry.Env, in PlanApplyInput) (PlanApplyOutput, error) {
 	if env.ApplyPlan == nil {

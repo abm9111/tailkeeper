@@ -324,13 +324,15 @@ func (a *App) checkSetup(ctx context.Context, svc *approval.Service) (registry.S
 }
 
 // setupResult is how a setup stands: pending while its window is open, the error it ended
-// in, or configured with the restart notice.
+// in, or configured with the restart notice. The tags in the answer are a copy: the tool's
+// display step rewrites an answer in place, and the session, a later check and the
+// finished setup's remembered outcome all hold the slices these came from.
 func setupResult(out approval.SetupOutcome, tags []string, err error) (registry.SetupWritesResult, error) {
 	switch {
 	case errors.Is(err, approval.ErrPending):
-		return registry.SetupWritesResult{Status: "setup_pending", Tags: tags, Message: setupPendingMessage}, nil
+		return registry.SetupWritesResult{Status: "setup_pending", Tags: slices.Clone(tags), Message: setupPendingMessage}, nil
 	case err != nil:
 		return registry.SetupWritesResult{}, err
 	}
-	return registry.SetupWritesResult{Status: "configured", Tags: out.Tags, Message: setupDoneMessage, RestartRequired: true}, nil
+	return registry.SetupWritesResult{Status: "configured", Tags: slices.Clone(out.Tags), Message: setupDoneMessage, RestartRequired: true}, nil
 }

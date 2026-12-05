@@ -208,6 +208,26 @@ func TestFakeHoldsUntilCancelThenNotRun(t *testing.T) {
 	}
 }
 
+// CancelReceived stays open until the fake has read Go's cancel frame, and is closed after,
+// so a test can wait for the cancel without sleeping.
+func TestFakeCancelReceivedClosesWhenGoCancels(t *testing.T) {
+	f := helpertest.New(t, helpertest.Holds)
+	select {
+	case <-f.CancelReceived():
+		t.Fatal("CancelReceived is closed before any session ran")
+	default:
+	}
+	got := approveOver(t, f, cancelOnApprove(t, f), fakeTiming, "")
+	if got.err != nil || !got.report.CancelSent {
+		t.Fatalf("run = %+v, %v, want one cancel sent", got.report, got.err)
+	}
+	select {
+	case <-f.CancelReceived():
+	case <-time.After(2 * time.Second):
+		t.Fatal("CancelReceived is still open after the fake answered a cancel")
+	}
+}
+
 // IgnoresCancel never answers: the wait after the cancel runs out.
 func TestFakeIgnoringCancelNeverAnswers(t *testing.T) {
 	f := helpertest.New(t, helpertest.IgnoresCancel)

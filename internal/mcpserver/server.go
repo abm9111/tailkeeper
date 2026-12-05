@@ -81,7 +81,9 @@ type Options struct {
 	Warn        func(string) // one-line warnings, for example to stderr; may run more than once and concurrently; nil discards them
 	// Shutdown ends every in-flight call when it ends (the serving context, which a
 	// signal cancels); nil never does. The SDK leaves a running handler's context
-	// alone, so without it a hung local CLI would outlive the server.
+	// alone, so without it a hung local CLI would outlive the server. It also closes the
+	// approval service: a window whose plan_apply call already answered approval_pending
+	// has no call to end, so only this closes it (ruling C6).
 	Shutdown context.Context
 }
 
@@ -130,6 +132,7 @@ func New(a *app.App, o Options) (*mcp.Server, error) {
 		env.API = env.API.WithMaxBody(maxBody)
 	}
 	h := &handler{app: a, env: &env, warn: o.Warn, shutdown: o.Shutdown, slots: make(chan struct{}, maxInFlight)}
+	closeApprovalWhenDone(o.Shutdown, a)
 	// A key that is set but malformed or unreadable, or that looks set and did not load,
 	// leaves masking on without pseudonyms or digests; say so once, since nothing in a
 	// result would. The command line says the same before each tool command.
@@ -182,6 +185,17 @@ func New(a *app.App, o Options) (*mcp.Server, error) {
 		}
 	}
 	return s, nil
+}
+
+// closeApprovalWhenDone closes the approval service when ctx ends, which cancels every window
+// that is open: a plan_apply call that already answered approval_pending has nothing to end, so
+// the shutdown is the only thing that reaches its session (ruling C6). A nil ctx never ends, and
+// an App with no service has no window to close.
+func closeApprovalWhenDone(ctx context.Context, a *app.App) {
+	if ctx == nil || a.Approval == nil {
+		return
+	}
+	context.AfterFunc(ctx, a.Approval.Close)
 }
 
 // writeCredentialConfigured reports whether the selected context can reach a write: it has

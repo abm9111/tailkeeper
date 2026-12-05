@@ -100,21 +100,23 @@ type Fake struct {
 	biometry *ecdsa.PrivateKey
 	other    *ecdsa.PrivateKey
 
-	mu       sync.Mutex
-	received []approver.Frame
-	launches []approver.Mode
-	approved chan struct{}
-	finished chan struct{}
-	once     sync.Once
-	approve  sync.Once
-	sessions sync.WaitGroup
+	mu        sync.Mutex
+	received  []approver.Frame
+	launches  []approver.Mode
+	approved  chan struct{}
+	finished  chan struct{}
+	cancelled chan struct{}
+	once      sync.Once
+	approve   sync.Once
+	cancel    sync.Once
+	sessions  sync.WaitGroup
 }
 
 // New returns a fake with the given script and fresh software keys. The test
 // fails if a session it started is still running when the test ends.
 func New(t testing.TB, b Behaviour) *Fake {
 	t.Helper()
-	f := &Fake{Behaviour: b, t: t, approved: make(chan struct{}), finished: make(chan struct{})}
+	f := &Fake{Behaviour: b, t: t, approved: make(chan struct{}), finished: make(chan struct{}), cancelled: make(chan struct{})}
 	for _, key := range []**ecdsa.PrivateKey{&f.passcode, &f.biometry, &f.other} {
 		generated, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -198,6 +200,11 @@ func (f *Fake) Finished() <-chan struct{} { return f.finished }
 // without sleeping. It does not reopen for a second session.
 func (f *Fake) ApproveReceived() <-chan struct{} { return f.approved }
 
+// CancelReceived is closed when the fake has read its first cancel frame, so a test
+// of a cancelled call can wait for Go's cancel without sleeping. It does not reopen
+// for a second session.
+func (f *Fake) CancelReceived() <-chan struct{} { return f.cancelled }
+
 // Factory returns the launcher factory the app takes. It ignores the helper path
 // and the Team ID: every Start makes a fresh loopback pair and runs one session of
 // the script on its helper end.
@@ -241,6 +248,9 @@ func (f *Fake) record(frame approver.Frame) {
 	f.mu.Lock()
 	f.received = append(f.received, frame)
 	f.mu.Unlock()
+	if frame.Kind == approver.KindCancel {
+		f.cancel.Do(func() { close(f.cancelled) })
+	}
 }
 
 // Serve runs one session of the script on conn, the helper's end of a connection,
