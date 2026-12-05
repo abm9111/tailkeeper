@@ -13,10 +13,17 @@ import (
 // limits.
 const planTagsHint = "make a new plan; a tag is tag: and 1 to 64 characters of a-z, 0-9 or -, and a plan sets 32 tags at most"
 
+// preImageTagsHint says what to do about a stored plan whose pre-image, the tags the
+// device carries, holds a tag the helper's parser would refuse: a new plan would hold
+// the same tag, so the change is made in the admin console.
+const preImageTagsHint = "the device carries a tag the helper cannot read, so tailkeeper cannot approve a change to it; make the change in the admin console"
+
 // CheckPlanTags refuses a stored device_set_tags plan whose tags the helper's
 // parser would refuse (ruling C10): more than plan.MaxTags of them, or one that
-// is not plan.ValidTag. It runs before the helper is launched, so the person is
-// not asked to approve a plan the helper cannot read.
+// is not plan.ValidTag. The helper's parser reads two lists with these rules, the
+// tags the step sets (args.tags) and the tags the device carries (pre_image), and
+// both are checked (plan review R2-1). It runs before the helper is launched, so
+// the person is not asked to approve a plan the helper cannot read.
 //
 // Only a plan whose first step is device_set_tags has tags to check; any other
 // plan passes, because its arguments belong to its own tool. A plan stored
@@ -44,6 +51,30 @@ func CheckPlanTags(p plan.Plan) error {
 			return tkerr.New(tkerr.PlanInvalid,
 				"entry "+strconv.Itoa(i+1)+" of the plan's tags is not a tag name the helper accepts",
 				planTagsHint)
+		}
+	}
+	return checkPreImageTags(p.Steps[0].PreImage)
+}
+
+// checkPreImageTags is the same check for the step's pre-image: the tags the device
+// carries today, which the planner takes from Tailscale and the helper's parser
+// reads as a tag list. A pre-image that is not a list of strings, or that is missing,
+// is refused too, as the parser refuses a plan with no pre_image.
+func checkPreImageTags(preImage json.RawMessage) error {
+	var tags []string
+	if err := json.Unmarshal(preImage, &tags); err != nil {
+		return tkerr.Wrap(tkerr.PlanInvalid, err, "the plan's pre-image tags cannot be read", preImageTagsHint)
+	}
+	if len(tags) > plan.MaxTags {
+		return tkerr.New(tkerr.PlanInvalid,
+			"the plan's pre-image holds "+strconv.Itoa(len(tags))+" tags, and the most the helper reads is "+strconv.Itoa(plan.MaxTags),
+			preImageTagsHint)
+	}
+	for i, tag := range tags {
+		if !plan.ValidTag(tag) {
+			return tkerr.New(tkerr.PlanInvalid,
+				"entry "+strconv.Itoa(i+1)+" of the plan's pre-image is not a tag name the helper accepts",
+				preImageTagsHint)
 		}
 	}
 	return nil

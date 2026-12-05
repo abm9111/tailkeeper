@@ -283,6 +283,32 @@ func TestHostileTagStringsAreRefusedBeforeAPlan(t *testing.T) {
 	}
 }
 
+// A device that carries a tag longer than the helper's parser accepts has no change the
+// helper could approve: the tag sits in the plan's pre-image, and the parser would refuse
+// the whole plan. The planner says so before it seals anything, names the limit and
+// never repeats the tag; a tag of exactly the cap is still a device it can plan for.
+func TestDeviceSetTagsRefusesADeviceWithALongTag(t *testing.T) {
+	long := "tag:" + strings.Repeat("a", plan.MaxTagName+1)
+	_, env, st := planEnv(t, "tagged-devices", []string{"tag:a", long})
+	_, err := call(t, newRegistry(t), env, "device_set_tags", `{"device":"`+planDevice+`","tags":["tag:a"]}`)
+	if code(err) != tkerr.ValidationFailed {
+		t.Fatalf("err = %v, want validation_failed", err)
+	}
+	const want = "the device carries a tag longer than 64 characters; tailkeeper cannot approve a change to it"
+	if got := tkerr.From(err).Message; got != want {
+		t.Errorf("message = %q, want %q", got, want)
+	}
+	if entries, _ := os.ReadDir(st.Dir); len(entries) != 0 {
+		t.Errorf("plans directory holds %d entries, want none: a refused request makes no plan", len(entries))
+	}
+	edge := "tag:" + strings.Repeat("a", plan.MaxTagName)
+	_, env, st = planEnv(t, "tagged-devices", []string{"tag:a", edge})
+	r := setTags(t, env, "tag:a")
+	if got := mustPlan(t, st, r.PlanID).Steps[0].PreImage; !strings.Contains(string(got), edge) {
+		t.Errorf("pre-image = %s, want it to hold the tag of exactly 64 characters", got)
+	}
+}
+
 // A plan whose context has no write credential could never run, so the planner
 // answers credential_class_disabled instead of making one.
 func TestPlannerRefusesWithoutAWriteCredential(t *testing.T) {

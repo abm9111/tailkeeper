@@ -43,7 +43,7 @@ var corpusDir = filepath.Join("testdata", "conformance")
 const (
 	corpusDevice    = "nAAAA11CNTRL"
 	corpusTailnet   = "T1234CNTRL"
-	corpusVersion   = 8
+	corpusVersion   = 9
 	minCorpusFiles  = 80
 	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
 	hostileCaseName = "plans/valid-hostile-controls.json"
@@ -321,6 +321,14 @@ func planCases(t *testing.T) map[string]corpusCase {
 		"Set tags on device "+corpusDevice+" to a tag of 65 characters", "restore_pre_image", "escalation",
 		[]string{"access_grant"}, []string{"tag:a"}, []string{"tag:" + strings.Repeat("a", plan.MaxTagName+1)}, nil)
 	cases["plans/bad-tag-65.json"] = corpusCase{accept: false, data: sealed(t, tooLong), reason: "bad_field"}
+	// The helper's parser reads the pre-image, the tags the device carries, with the
+	// rules it reads the tags the plan sets (plan review R2-1): a plan that removes a
+	// tag of 65 characters is refused as bad_field by the stored-plan check and by the
+	// parser, though every tag it sets is valid.
+	longPreImage := corpusPlan(t, "00000000000e", "prod",
+		"Set tags on device "+corpusDevice+" to tag:a", "restore_pre_image", "reversible",
+		[]string{"access_revoke"}, []string{"tag:a", "tag:" + strings.Repeat("a", plan.MaxTagName+1)}, []string{"tag:a"}, nil)
+	cases["plans/pre-image-tag-65.json"] = corpusCase{accept: false, data: sealed(t, longPreImage), reason: "bad_field"}
 	return cases
 }
 
@@ -1122,6 +1130,47 @@ func TestCorpusHoldsTheTagEdges(t *testing.T) {
 		if len(args.Tags) != 1 || len(args.Tags[0]) != len("tag:")+c.length {
 			t.Errorf("%s sets %v, want one tag of exactly %d name characters", c.file, args.Tags, c.length)
 		}
+	}
+}
+
+// TestCorpusHoldsThePreImageTagEdge proves the pre-image plan is refused for the tag
+// it removes and for nothing else: the tags it sets are valid, and exactly one tag of
+// its pre-image is 65 name characters. A regeneration that moved the long tag into
+// the arguments would leave the file refused and the pre-image unchecked.
+func TestCorpusHoldsThePreImageTagEdge(t *testing.T) {
+	const file = "plans/pre-image-tag-65.json"
+	var p plan.Plan
+	if err := json.Unmarshal(readCorpusFile(t, file), &p); err != nil {
+		t.Fatalf("decode %s: %v", file, err)
+	}
+	if len(p.Steps) != 1 {
+		t.Fatalf("%s has %d steps, want one", file, len(p.Steps))
+	}
+	var args struct {
+		Tags []string `json:"tags"`
+	}
+	if err := json.Unmarshal(p.Steps[0].Args, &args); err != nil {
+		t.Fatalf("decode the arguments of %s: %v", file, err)
+	}
+	for _, tag := range args.Tags {
+		if !plan.ValidTag(tag) {
+			t.Errorf("%s sets a tag that is not valid: the file must be refused for its pre-image alone", file)
+		}
+	}
+	var preImage []string
+	if err := json.Unmarshal(p.Steps[0].PreImage, &preImage); err != nil {
+		t.Fatalf("decode the pre-image of %s: %v", file, err)
+	}
+	long := 0
+	for _, tag := range preImage {
+		if len(tag) == len("tag:")+plan.MaxTagName+1 {
+			long++
+		} else if !plan.ValidTag(tag) {
+			t.Errorf("the pre-image of %s holds a tag that is not valid for another reason", file)
+		}
+	}
+	if long != 1 {
+		t.Errorf("the pre-image of %s holds %d tags of 65 name characters, want exactly one", file, long)
 	}
 }
 
