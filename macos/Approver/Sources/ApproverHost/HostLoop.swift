@@ -273,24 +273,11 @@ public struct HostLoop: Sendable {
     }
 
     /// setupResult turns a setup refusal into the one result frame B5 allows.
-    /// The refusal names are Go's closed set: an epoch refusal keeps its own
-    /// name, a state failure is state_unsaved, and every other step — including
-    /// the fix round's alreadyConfigured, proofFailed and inProgress — leaves
-    /// the helper not configured.
+    /// Every setup step travels under its own name (ruling C9): Go's closed set
+    /// holds one name for each SetupRefusal, so the person is told which step
+    /// failed and not only that the helper is not configured.
     private static func setupResult(_ refusal: SetupRefusal) -> ApprovalResult {
-        ApprovalResult(outcome: .refused(wireRefusal(refusal)), keyClass: nil, signature: nil)
-    }
-
-    private static func wireRefusal(_ refusal: SetupRefusal) -> Refusal {
-        switch refusal {
-        case .epochTooOld:
-            return .epochTooOld
-        case .storeFailed, .stateUnsaved, .undoIncomplete:
-            return .stateUnsaved
-        case .badPaste, .notAuthenticated, .overScoped, .scopeMissing, .wrongScope, .tokenFailed,
-             .keysFailed, .testDenied, .proofFailed, .alreadyConfigured, .inProgress, .cancelled:
-            return .notConfigured
-        }
+        ApprovalResult(outcome: .refused(.setup(refusal)), keyClass: nil, signature: nil)
     }
 
     /// monotonic is the clock the setup bound runs on: it never steps with

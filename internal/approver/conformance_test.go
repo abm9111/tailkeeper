@@ -43,7 +43,7 @@ var corpusDir = filepath.Join("testdata", "conformance")
 const (
 	corpusDevice    = "nAAAA11CNTRL"
 	corpusTailnet   = "T1234CNTRL"
-	corpusVersion   = 6
+	corpusVersion   = 7
 	minCorpusFiles  = 80
 	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
 	hostileCaseName = "plans/valid-hostile-controls.json"
@@ -68,6 +68,23 @@ var corpusReasons = map[string]bool{
 	"unknown_kind":     true,
 	"unsupported_tool": true,
 	"wrong_kind":       true,
+}
+
+// setupRefusals are the fourteen refusal names that joined the closed set in
+// corpus version 7 (ruling C9), in the order approver.Refusals lists them after
+// presence_unavailable. Each has an accepted result body, so a build that drops
+// a name from either side's closed set fails a named file.
+var setupRefusals = []string{
+	"bad_paste", "not_authenticated", "over_scoped", "scope_missing",
+	"wrong_scope", "token_failed", "store_failed", "keys_failed",
+	"test_denied", "proof_failed", "already_configured", "in_progress",
+	"cancelled", "undo_incomplete",
+}
+
+// refusalBodyName is the corpus name of the accepted result body that refuses
+// under name: the name in kebab case after result-valid-refused.
+func refusalBodyName(name string) string {
+	return "result-valid-refused-" + strings.ReplaceAll(name, "_", "-")
 }
 
 // corpusCase is one file of the corpus and what both parsers must do with it.
@@ -529,6 +546,10 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 	addBody(t, cases, "result-valid", approver.KindResult, validResult, true, "")
 	addBody(t, cases, "result-valid-refused", approver.KindResult,
 		approver.ResultBody{Outcome: "refused", Refusal: "busy"}, true, "")
+	for _, name := range setupRefusals {
+		addBody(t, cases, refusalBodyName(name), approver.KindResult,
+			approver.ResultBody{Outcome: "refused", Refusal: name}, true, "")
+	}
 	addBody(t, cases, "result-not-run-signed", approver.KindResult,
 		approver.ResultBody{KeyClass: keyClassPointer(approver.Biometric), Outcome: "not_run", Signature: []byte("sig")},
 		true, "")
@@ -1160,6 +1181,9 @@ func TestConformanceBodies(t *testing.T) {
 		"bodies/setup-valid.bin":                        false,
 		"bodies/setup-wrong-kind.bin":                   false,
 		"bodies/setup-zero-epoch.bin":                   false,
+	}
+	for _, name := range setupRefusals {
+		required["bodies/"+refusalBodyName(name)+".bin"] = false
 	}
 	checked := 0
 	for _, entry := range manifest.Files {

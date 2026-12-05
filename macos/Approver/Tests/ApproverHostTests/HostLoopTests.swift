@@ -347,62 +347,91 @@ final class HostLoopTests: XCTestCase {
         XCTAssertEqual(exitCode, 0)
     }
 
-    /// The refusals the fix round added (review 2, I3 and I5, M2) leave the
-    /// helper not configured, so each travels as not_configured.
-    func testNewSetupRefusalsMapToNotConfigured() async throws {
-        for refusal in [SetupRefusal.alreadyConfigured, .proofFailed, .inProgress] {
-            let (host, peer) = try hostPair()
-            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
-            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
-
-            try handshake(peer)
-            try peer.write(Messages.setup(setupBody()), timeout: 1)
-            let reply = try peer.read(timeout: 1)
-            let decoded = try Messages.decodeResult(reply)
+    /// The refusals the fix round added (review 2, I3 and I5, M2) each travel
+    /// under their own name (ruling C9), not folded into not_configured.
+    func testNewSetupRefusalsTravelUnderTheirOwnNames() async throws {
+        let rows: [(SetupRefusal, String)] = [
+            (.alreadyConfigured, "already_configured"),
+            (.proofFailed, "proof_failed"),
+            (.inProgress, "in_progress"),
+        ]
+        for (refusal, name) in rows {
+            let decoded = try await setupReply(for: refusal)
             XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
-            XCTAssertEqual(decoded.refusal, "not_configured", "\(refusal) did not map to not_configured")
-            let exitCode = await code
-            XCTAssertEqual(exitCode, 0)
+            XCTAssertEqual(decoded.refusal, name, "\(refusal) did not travel as \(name)")
         }
     }
 
-    /// API-001: the two scope refusals that split off overScoped travel under
-    /// the name overScoped already uses, so Go and the conformance corpus see
-    /// no new wire name.
+    /// API-001: the three scope refusals that split off overScoped each travel
+    /// under their own name since ruling C9, so Go can say what the client's
+    /// scope was.
     func testScopeRefusalsMapToTheNameOverScopedUses() async throws {
-        for refusal in [SetupRefusal.overScoped, .scopeMissing, .wrongScope] {
-            let (host, peer) = try hostPair()
-            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
-            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
-
-            try handshake(peer)
-            try peer.write(Messages.setup(setupBody()), timeout: 1)
-            let reply = try peer.read(timeout: 1)
-            let decoded = try Messages.decodeResult(reply)
+        let rows: [(SetupRefusal, String)] = [
+            (.overScoped, "over_scoped"),
+            (.scopeMissing, "scope_missing"),
+            (.wrongScope, "wrong_scope"),
+        ]
+        for (refusal, name) in rows {
+            let decoded = try await setupReply(for: refusal)
             XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
-            XCTAssertEqual(decoded.refusal, "not_configured", "\(refusal) did not map to not_configured")
-            let exitCode = await code
-            XCTAssertEqual(exitCode, 0)
+            XCTAssertEqual(decoded.refusal, name, "\(refusal) did not travel as \(name)")
         }
     }
 
-    /// The wire names of the state failures (review 2, I4 host side): both a
-    /// store failure and an unsaved state travel as state_unsaved.
-    func testStoreFailedAndStateUnsavedMapToStateUnsaved() async throws {
-        for refusal in [SetupRefusal.storeFailed, .stateUnsaved] {
-            let (host, peer) = try hostPair()
-            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
-            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
-
-            try handshake(peer)
-            try peer.write(Messages.setup(setupBody()), timeout: 1)
-            let reply = try peer.read(timeout: 1)
-            let decoded = try Messages.decodeResult(reply)
+    /// The state failures keep two names (ruling C9): a store failure is
+    /// store_failed and an unsaved state is state_unsaved.
+    func testStoreFailedAndStateUnsavedTravelUnderTheirOwnNames() async throws {
+        let rows: [(SetupRefusal, String)] = [
+            (.storeFailed, "store_failed"),
+            (.stateUnsaved, "state_unsaved"),
+        ]
+        for (refusal, name) in rows {
+            let decoded = try await setupReply(for: refusal)
             XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
-            XCTAssertEqual(decoded.refusal, "state_unsaved", "\(refusal) did not map to state_unsaved")
-            let exitCode = await code
-            XCTAssertEqual(exitCode, 0)
+            XCTAssertEqual(decoded.refusal, name, "\(refusal) did not travel as \(name)")
         }
+    }
+
+    /// Every SetupRefusal travels under the name Messages.setupRefusalName
+    /// gives it, as a result frame Messages.decodeResult reads (ruling C9), and
+    /// no two cases share a name. A case that fell back to a shared name would
+    /// tell Go nothing about which step refused.
+    func testEverySetupRefusalTravelsUnderItsOwnName() async throws {
+        let rows: [(SetupRefusal, String)] = [
+            (.badPaste, "bad_paste"), (.notAuthenticated, "not_authenticated"),
+            (.overScoped, "over_scoped"), (.scopeMissing, "scope_missing"),
+            (.wrongScope, "wrong_scope"), (.tokenFailed, "token_failed"),
+            (.storeFailed, "store_failed"), (.keysFailed, "keys_failed"),
+            (.testDenied, "test_denied"), (.proofFailed, "proof_failed"),
+            (.stateUnsaved, "state_unsaved"), (.epochTooOld, "epoch_too_old"),
+            (.alreadyConfigured, "already_configured"), (.inProgress, "in_progress"),
+            (.cancelled, "cancelled"), (.undoIncomplete, "undo_incomplete"),
+        ]
+        XCTAssertEqual(rows.count, 16, "a SetupRefusal case has no row in this table")
+        var seen = Set<String>()
+        for (refusal, name) in rows {
+            let decoded = try await setupReply(for: refusal)
+            XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
+            XCTAssertEqual(decoded.refusal, name, "\(refusal) did not travel as \(name)")
+            XCTAssertNil(decoded.signature)
+            XCTAssertTrue(seen.insert(decoded.refusal).inserted, "\(decoded.refusal) names two setup refusals")
+        }
+    }
+
+    /// setupReply runs one setup that the runner refuses and returns the result
+    /// the peer reads, after the launch exits 0.
+    private func setupReply(for refusal: SetupRefusal) async throws -> ResultBody {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        let reply = try peer.read(timeout: 1)
+        let decoded = try Messages.decodeResult(reply)
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        return decoded
     }
 
     func testWireErrorExitCodeIsPinnedTo65() {
@@ -426,7 +455,7 @@ final class HostLoopTests: XCTestCase {
         let reply = try peer.read(timeout: 3)
         let decoded = try Messages.decodeResult(reply)
         XCTAssertEqual(decoded.outcome, "refused", "a cancelled setup did not travel as a refusal")
-        XCTAssertEqual(decoded.refusal, "not_configured", "the cancelled refusal did not map to not_configured")
+        XCTAssertEqual(decoded.refusal, "cancelled", "the cancelled refusal did not travel as cancelled")
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
         let cancelled = await waitUntilSetupCancelled(runner)
@@ -466,7 +495,7 @@ final class HostLoopTests: XCTestCase {
         let reply = try peer.read(timeout: 5)
         let decoded = try Messages.decodeResult(reply)
         XCTAssertEqual(decoded.outcome, "refused", "the setup bound did not answer refused")
-        XCTAssertEqual(decoded.refusal, "not_configured", "the bound refusal did not map to not_configured")
+        XCTAssertEqual(decoded.refusal, "cancelled", "the bound refusal did not travel as cancelled")
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
         let cancelled = await waitUntilSetupCancelled(runner)
@@ -580,7 +609,7 @@ final class HostLoopTests: XCTestCase {
 
     /// Agy review I-1: when Go sends cancel while markConfigured is finishing
     /// and the runner returns keys, HostLoop.setup must undo and report
-    /// refused (not_configured) rather than writing public_keys or leaving
+    /// refused (cancelled) rather than writing public_keys or leaving
     /// configured = true behind a refusal.
     func testSetupCancelDuringMarkConfiguredUndoesAndReportsRefused() async throws {
         let (host, peer) = try hostPair()
@@ -604,7 +633,7 @@ final class HostLoopTests: XCTestCase {
         let reply = try peer.read(timeout: 5)
         let decoded = try Messages.decodeResult(reply)
         XCTAssertEqual(decoded.outcome, "refused", "cancel during markConfigured did not report refused")
-        XCTAssertEqual(decoded.refusal, "not_configured", "cancel during markConfigured did not report not_configured")
+        XCTAssertEqual(decoded.refusal, "cancelled", "cancel during markConfigured did not report cancelled")
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
         let undone = await undo.undone
@@ -613,7 +642,7 @@ final class HostLoopTests: XCTestCase {
 
     /// Agy review I-1: when the setup bound expires while markConfigured is
     /// finishing and the runner returns keys, HostLoop.setup must undo and
-    /// report refused (not_configured).
+    /// report refused (cancelled).
     func testSetupBoundDuringMarkConfiguredUndoesAndReportsRefused() async throws {
         let (host, peer) = try hostPair()
         let loop = HostLoop(channel: host, epoch: 1, timeout: 1, setupBound: 0.1)
@@ -631,7 +660,7 @@ final class HostLoopTests: XCTestCase {
         let reply = try peer.read(timeout: 5)
         let decoded = try Messages.decodeResult(reply)
         XCTAssertEqual(decoded.outcome, "refused", "bound during markConfigured did not report refused")
-        XCTAssertEqual(decoded.refusal, "not_configured", "bound during markConfigured did not report not_configured")
+        XCTAssertEqual(decoded.refusal, "cancelled", "bound during markConfigured did not report cancelled")
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
         let undone = await undo.undone

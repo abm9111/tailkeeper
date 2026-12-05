@@ -669,18 +669,34 @@ func TestXDecodeHelloRefusesTrailingWhitespace(t *testing.T) {
 	}
 }
 
-// The outcome and refusal names are closed sets, matching the Swift Refusal
-// cases in snake_case plus presence_unavailable (R7).
+// The outcome names are a closed set, and no refusal name is listed twice.
 func TestOutcomesAndRefusalsAreClosedSets(t *testing.T) {
 	wantOutcomes := []string{"applied", "precondition_failed", "failed", "outcome_unknown", "not_run", "denied", "refused"}
 	if !reflect.DeepEqual(approver.Outcomes, wantOutcomes) {
 		t.Errorf("Outcomes = %v, want %v", approver.Outcomes, wantOutcomes)
 	}
+	seen := make(map[string]bool, len(approver.Refusals))
+	for _, name := range approver.Refusals {
+		if seen[name] {
+			t.Errorf("Refusals lists %s twice", name)
+		}
+		seen[name] = true
+	}
+}
+
+// The refusal names are a closed set, in the order of the Swift Messages.refusals
+// list (ruling C9): the Refusal cases in snake_case, presence_unavailable (R7),
+// and the fourteen setup refusals that travel under their own names.
+func TestRefusalsAreTheSwiftNames(t *testing.T) {
 	wantRefusals := []string{
 		"unsupported_tool", "lifetime_too_long", "expired", "precondition_drift",
 		"kill_switch_on", "rate_limited", "suppressed_after_deny", "daily_cap",
 		"busy", "already_used", "epoch_too_old", "not_configured",
 		"wrong_key_class", "state_unsaved", "presence_unavailable",
+		"bad_paste", "not_authenticated", "over_scoped", "scope_missing",
+		"wrong_scope", "token_failed", "store_failed", "keys_failed",
+		"test_denied", "proof_failed", "already_configured", "in_progress",
+		"cancelled", "undo_incomplete",
 	}
 	if !reflect.DeepEqual(approver.Refusals, wantRefusals) {
 		t.Errorf("Refusals = %v, want %v", approver.Refusals, wantRefusals)

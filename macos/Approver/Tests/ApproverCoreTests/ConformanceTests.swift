@@ -12,10 +12,11 @@ let corpusRoot = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("../internal/approver/testdata/conformance")
     .standardizedFileURL
 
-/// The manifest format this test reads; the Go generator writes version 6,
-/// whose fifth edition puts setup-null-tags in canonical key order with
-/// bad_field on both sides (agy review M-2).
-private let manifestVersion = 6
+/// The manifest format this test reads; the Go generator writes version 7,
+/// whose edition adds the fourteen accepted result bodies that refuse under
+/// the setup refusal names (ruling C9). Version 6 put setup-null-tags in
+/// canonical key order with bad_field on both sides (agy review M-2).
+private let manifestVersion = 7
 
 /// The corpus is only a conformance corpus if it is this large.
 private let minimumEntries = 80
@@ -108,6 +109,20 @@ private let requiredCaseNames: [String] = [
     "bodies/result-unknown-refusal.bin",
     "bodies/result-url-safe-base64.bin",
     "bodies/result-valid-refused.bin",
+    "bodies/result-valid-refused-bad-paste.bin",
+    "bodies/result-valid-refused-not-authenticated.bin",
+    "bodies/result-valid-refused-over-scoped.bin",
+    "bodies/result-valid-refused-scope-missing.bin",
+    "bodies/result-valid-refused-wrong-scope.bin",
+    "bodies/result-valid-refused-token-failed.bin",
+    "bodies/result-valid-refused-store-failed.bin",
+    "bodies/result-valid-refused-keys-failed.bin",
+    "bodies/result-valid-refused-test-denied.bin",
+    "bodies/result-valid-refused-proof-failed.bin",
+    "bodies/result-valid-refused-already-configured.bin",
+    "bodies/result-valid-refused-in-progress.bin",
+    "bodies/result-valid-refused-cancelled.bin",
+    "bodies/result-valid-refused-undo-incomplete.bin",
     "bodies/result-valid.bin",
     "bodies/result-wrong-kind.bin",
     "frames/approve.bin",
