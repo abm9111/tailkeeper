@@ -2315,6 +2315,47 @@ final class SessionTests: XCTestCase {
         }
     }
 
+    // Plan review R2-2: the test above no longer holds the single-tag cut case,
+    // because a tag name over 64 characters now fails in the plan parser
+    // (ruling C10), and a device tag the plan removes must sit in its pre_image
+    // and so passes the same cap. These rows pass the parser and still cannot be
+    // shown whole: four tags at the 64-character cap, added or removed, overflow
+    // the reason, so the sheet would have to cut or hide tags. Each refuses
+    // before the popup with the refusal the pre-S3a cut test expected.
+    func testReasonThatWouldCutTagsRefusesBeforeThePopup() async throws {
+        let cappedTags = (0..<4).map { "tag:" + String(repeating: "a", count: 63) + "\($0)" }.sorted()
+        let rows: [(before: [String], after: [String])] = [
+            (before: ["tag:ci"], after: (["tag:ci"] + cappedTags).sorted()),
+            (before: (["tag:ci"] + cappedTags).sorted(), after: ["tag:ci"]),
+        ]
+        for row in rows {
+            let sealed = sealedPlanBytes(before: row.before, after: row.after)
+            let stateStore = SessionStateStore()
+            let transport = SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: row.before),
+            ])
+            let reviewer = SessionReviewer(answer: .approve)
+            let session = makeSession(
+                transport: transport,
+                authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+                signer: SessionSigner(signature: [0x30]),
+                stateStore: stateStore,
+                reviewer: reviewer
+            )
+
+            let result = await session.run(sealed: sealed, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+
+            XCTAssertEqual(result.outcome, .refused(.unsupportedTool), "a reason that would cut a tag was accepted")
+            let reviews = await reviewer.reviewCount()
+            XCTAssertEqual(reviews, 0, "the popup was shown a change the reason cannot show")
+            let requests = await transport.recorded()
+            XCTAssertTrue(tagWriteRequests(requests).isEmpty, "a refused reason reached the write")
+            let snapshot = await stateStore.snapshot()
+            XCTAssertTrue(snapshot.ledger.isEmpty, "a refused reason wrote a ledger entry")
+        }
+    }
+
     // Final review F1, M6: the write-token request must carry the write scope
     // and the plan's tags — a token for narrower tags cannot make the write,
     // and a token for wider tags would exceed what was approved.
