@@ -276,3 +276,66 @@ func TestGateTouchIDPasswordAsPresenceAcceptedOnPresenceTier(t *testing.T) {
 		t.Fatalf("Check = %v, want nil", err)
 	}
 }
+
+// CheckPlan is the part of Check that needs no approval: the touchid route asks
+// it before the helper is asked, so the first refusal is the kill switch.
+func TestCheckPlanStopsOnTheKillSwitch(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(gate.KillSwitchPath(dir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := gate.CheckPlan(approved(), now, dir)
+	e := wantCode(t, err, tkerr.KillSwitch)
+	if !strings.Contains(e.Message, gate.KillSwitchPath(dir)) {
+		t.Errorf("message %q does not name the kill switch marker", e.Message)
+	}
+}
+
+func TestCheckPlanStopsAnExpiredPlan(t *testing.T) {
+	p := approved()
+	p.Expires = now.Add(-time.Second)
+	err := gate.CheckPlan(p, now, t.TempDir())
+	_ = wantCode(t, err, tkerr.PlanExpired)
+	p.Expires = now
+	err = gate.CheckPlan(p, now, t.TempDir())
+	_ = wantCode(t, err, tkerr.PlanExpired)
+}
+
+// A live plan with no approval passes CheckPlan, and the same plan still stops
+// in Check: CheckPlan must never stand in for Check before a write.
+func TestCheckPlanPassesALivePlanWithoutAnApproval(t *testing.T) {
+	dir := t.TempDir()
+	if err := gate.CheckPlan(approved(), now, dir); err != nil {
+		t.Fatalf("CheckPlan = %v, want nil", err)
+	}
+	err := gate.Check(approved(), plan.Approval{}, now, config.Gate{}, dir)
+	_ = wantCode(t, err, tkerr.SignatureRequired)
+}
+
+func TestCheckPlanFailsClosedWithoutAStateDirectory(t *testing.T) {
+	err := gate.CheckPlan(approved(), now, "")
+	_ = wantCode(t, err, tkerr.KillSwitch)
+}
+
+// Check runs CheckPlan first and returns its refusal unchanged, so a plan that
+// fails both the kill switch and the expiry reports the same code and message
+// from either, and an expired plan reports the expiry from either.
+func TestCheckAndCheckPlanReportTheSameRefusal(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(gate.KillSwitchPath(dir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := approved()
+	p.Expires = now.Add(-time.Second)
+	fromCheck := wantCode(t, gate.Check(p, approval(), now, config.Gate{}, dir), tkerr.KillSwitch)
+	fromPlan := wantCode(t, gate.CheckPlan(p, now, dir), tkerr.KillSwitch)
+	if fromCheck.Message != fromPlan.Message || fromCheck.Hint != fromPlan.Hint {
+		t.Errorf("Check says %q (%q), CheckPlan says %q (%q)", fromCheck.Message, fromCheck.Hint, fromPlan.Message, fromPlan.Hint)
+	}
+	noMarker := t.TempDir()
+	fromCheck = wantCode(t, gate.Check(p, approval(), now, config.Gate{}, noMarker), tkerr.PlanExpired)
+	fromPlan = wantCode(t, gate.CheckPlan(p, now, noMarker), tkerr.PlanExpired)
+	if fromCheck.Message != fromPlan.Message || fromCheck.Hint != fromPlan.Hint {
+		t.Errorf("Check says %q (%q), CheckPlan says %q (%q)", fromCheck.Message, fromCheck.Hint, fromPlan.Message, fromPlan.Hint)
+	}
+}

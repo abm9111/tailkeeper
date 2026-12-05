@@ -98,6 +98,7 @@ var wantExit = map[Code]int{
 	SignatureRequired: 3,
 	SignatureInvalid:  3,
 	ApprovalDenied:    3,
+	ApprovalTimeout:   3,
 
 	PlanExpired: 4,
 	PlanUsed:    4,
