@@ -184,14 +184,14 @@ func New(a *app.App, o Options) (*mcp.Server, error) {
 	return s, nil
 }
 
-// writeCredentialConfigured reports whether the selected context has a write
-// credential. Without one, the MCP server hides write tools (design §7.1).
+// writeCredentialConfigured reports whether the selected context can reach a write: it has
+// a write credential, or the gate names the Touch ID helper (ruling C2). Without either, the
+// MCP server hides write tools (design §7.1).
 func writeCredentialConfigured(a *app.App) bool {
 	if a == nil || a.Loaded == nil {
 		return false
 	}
-	ctx, ok := a.Loaded.Config.Contexts[a.Context]
-	return ok && ctx.Credentials.Write != nil
+	return a.Loaded.Config.WriteRoute(a.Context)
 }
 
 // hiddenReason says why a registered tool is not advertised, and what shows it.

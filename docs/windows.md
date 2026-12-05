@@ -602,4 +602,17 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestNotRunAndDeniedAreNeverResultStatuses` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
 - `TestMarkDeniedReportsAMarkerItCannotWrite` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
 - `TestPlanStatusAndApplyReportADeniedPlan` (`internal/cli`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestPlannerAcceptsATouchIDApproverAsAWriteRoute` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestReceiptOffersPlanApplyForTouchID` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanStatusShowsTheLastAttempt` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanStatusDescribesAPlanWhoseWindowIsOpen` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanStatusReportsADeniedPlanAsDenied` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanApplyAnswersApprovalPendingForAnErrPending` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestApprovalStatusOfUnknownPlan` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApplyPlanTwiceWhileLiveIsStillPending` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApprovalStatusOfReportsTheOpenWindowThenTheLastAttempt` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApplyPlanOverMCPReturnsApprovalPendingAfterThirtySeconds` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanStatusReportsApprovalPendingThenTheOutcome` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanApplyOfADeniedPlanIsApprovalDenied` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestWriteToolsAreAdvertisedWithOnlyAnApprover` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
 <!-- windows-excluded:end -->

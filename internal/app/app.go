@@ -10,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/api"
+	"github.com/abm9111/tailkeeper/internal/approval"
+	"github.com/abm9111/tailkeeper/internal/approver"
 	"github.com/abm9111/tailkeeper/internal/audit"
 	"github.com/abm9111/tailkeeper/internal/config"
 	"github.com/abm9111/tailkeeper/internal/creds"
@@ -42,7 +45,14 @@ type Options struct {
 	// default; with a Getenv of its own and no LookupEnv, a variable set to nothing reads as
 	// not set.
 	LookupEnv func(string) (string, bool)
+	// NewLauncher makes the launcher of the Touch ID helper for a path and a Team ID; nil is
+	// approver.NewExecLauncher. Tests give the fake helper's factory.
+	NewLauncher approver.LauncherFactory
 }
+
+// touchIDSupported says whether this system can run the Touch ID helper. Build makes the
+// approval service only where it can. It is a variable so that a test can say yes or no.
+var touchIDSupported = runtime.GOOS == "darwin"
 
 // App is everything a surface needs.
 type App struct {
@@ -63,6 +73,10 @@ type App struct {
 	// not load though nothing failed (creds.LoadPrivacyKey); empty when the key loaded,
 	// failed or was never set. PrivacyNotice turns it into the warning.
 	PrivacyNote string
+	// Approval is the one approval service of the process (ruling C5, decision D12): every
+	// helper session an approval or a setup starts belongs to it. nil where the helper
+	// cannot run.
+	Approval *approval.Service
 }
 
 // NoPrivacyKey is what a missing privacy key costs, in the words `doctor` and the start-up
@@ -173,7 +187,11 @@ func Build(ctx context.Context, o Options) (*App, error) {
 	}
 	a := &App{Registry: registry.New(), AuditReads: "metadata"}
 	tools.Register(a.Registry)
-	a.Env = &registry.Env{Now: o.Now, RecordObservation: a.RecordObservation, RecordPack: a.RecordPack, ApplyPlan: a.ApplyPlan}
+	a.Env = &registry.Env{Now: o.Now, RecordObservation: a.RecordObservation, RecordPack: a.RecordPack, ApplyPlan: a.ApplyPlan,
+		ApprovalStatus: a.ApprovalStatusOf}
+	if touchIDSupported {
+		a.Approval = approval.New(approval.Options{NewLauncher: o.NewLauncher})
+	}
 
 	loaded, err := config.Load(*dirs, o.Check)
 	switch {

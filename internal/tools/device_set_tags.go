@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/api"
+	"github.com/abm9111/tailkeeper/internal/approval"
 	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/platform"
@@ -103,14 +105,18 @@ func userOwned(d deviceForPlan) bool {
 	return d.User != "tagged-devices"
 }
 
-// writeConfigured reports whether the named context has a write credential. A plan
-// whose context has none could never run, so the planner refuses to make one.
+// statusApprovalPending is the status of a plan whose approval window is open on the owner's
+// Mac, in plan_apply's answer and in plan_status's.
+const statusApprovalPending = "approval_pending"
+
+// writeConfigured reports whether the named context can reach a write: it has a write
+// credential, or the gate names the Touch ID helper (ruling C2). A plan whose context has
+// neither could never run, so the planner refuses to make one.
 func writeConfigured(env *registry.Env, contextName string) bool {
 	if env == nil || env.Config == nil {
 		return false
 	}
-	cctx, ok := env.Config.Config.Contexts[contextName]
-	return ok && cctx.Credentials.Write != nil
+	return env.Config.Config.WriteRoute(contextName)
 }
 
 // planStore is the plans directory of the loaded configuration.
@@ -186,7 +192,7 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 		if err != nil {
 			return registry.PlanReceipt{}, err
 		}
-		return receipt(existing), nil
+		return receipt(env, existing), nil
 	}
 	// A concurrent identical call may have written the same plan between the check and
 	// the save: SaveOnce returns that plan, the idempotent answer a retry expects
@@ -195,7 +201,7 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 	if err != nil {
 		return registry.PlanReceipt{}, err
 	}
-	return receipt(saved), nil
+	return receipt(env, saved), nil
 }
 
 // checkTagChange refuses what cannot make a valid plan (design §5.2).
@@ -282,8 +288,21 @@ func tagPlan(ctx context.Context, env *registry.Env, device string, desired, cur
 	return p, nil
 }
 
+// approveVia says how the plan with this ID is approved. When the gate names the Touch ID
+// helper and no signer list is configured, plan_apply opens the helper's window and the
+// command line does the same; otherwise the owner signs on the command line and applies.
+func approveVia(env *registry.Env, id string) []string {
+	if env != nil && env.Config != nil {
+		g := env.Config.Config.Gate
+		if _, ok := g.TouchID(); ok && g.AllowedSigners == "" {
+			return []string{"plan_apply " + id, "tailkeeper plan apply " + id}
+		}
+	}
+	return []string{"tailkeeper plan sign " + id, "tailkeeper plan apply " + id}
+}
+
 // receipt is the plan-gated tool's answer: what to approve, and how.
-func receipt(p plan.Plan) registry.PlanReceipt {
+func receipt(env *registry.Env, p plan.Plan) registry.PlanReceipt {
 	return registry.PlanReceipt{
 		Status:        "approval_required",
 		PlanID:        p.ID,
@@ -291,7 +310,7 @@ func receipt(p plan.Plan) registry.PlanReceipt {
 		Expires:       p.Expires.UTC().Format(time.RFC3339),
 		EffectiveTier: p.EffectiveTier,
 		Summary:       p.Steps[0].Summary,
-		ApproveVia:    []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID},
+		ApproveVia:    approveVia(env, p.ID),
 	}
 }
 
@@ -325,7 +344,7 @@ func planTools() []registry.Tool {
 		}, deviceSetTags),
 		registry.Define(registry.Meta{
 			Name: "plan_status", Area: "plan", Verb: "status",
-			Summary:    "Show a plan's status without running it.",
+			Summary:    "Show a plan's status without running it; approval_pending means the approval window is open on the owner's Mac.",
 			Tier:       registry.TierLocal,
 			Stage:      registry.StageGA,
 			Credential: registry.CredNone,
@@ -333,7 +352,7 @@ func planTools() []registry.Tool {
 		}, planStatus),
 		registry.Define(registry.Meta{
 			Name: "plan_apply", Area: "plan", Verb: "apply",
-			Summary:    "Run an approved plan after re-checking the gate; returns the plan's status (applied, failed or outcome_unknown) and its results.",
+			Summary:    "Run an approved plan after re-checking the gate; returns the plan's status (applied, failed, outcome_unknown or approval_pending) and its results.",
 			Tier:       registry.TierEscalation,
 			Stage:      registry.StageGA,
 			Credential: registry.CredWrite,
@@ -350,18 +369,30 @@ type PlanApplyInput struct {
 	PlanID string `json:"planId" jsonschema:"the approved plan's ID"`
 }
 
-// PlanApplyOutput says what the plan's step did.
+// PlanApplyOutput says what the plan's step did, or that the approval window is still open.
 type PlanApplyOutput struct {
 	PlanID  string        `json:"planId"`
-	Status  string        `json:"status" jsonschema:"applied, failed or outcome_unknown"`
+	Status  string        `json:"status" jsonschema:"applied, failed, outcome_unknown or approval_pending"`
 	Results []plan.Result `json:"results"`
+	Message string        `json:"message,omitempty" jsonschema:"what to do next, when the status is approval_pending"`
 }
+
+// approvalPendingMessage is what an agent that is told approval_pending needs to hear: the
+// window is open, plan_status tells the outcome, and a second plan_apply is for a plan whose
+// status is plain pending again.
+const approvalPendingMessage = "The approval window is open on the owner's Mac. Call plan_status to see the outcome; " +
+	"do not call plan_apply again unless the status is pending."
 
 func planApply(ctx context.Context, env *registry.Env, in PlanApplyInput) (PlanApplyOutput, error) {
 	if env.ApplyPlan == nil {
 		return PlanApplyOutput{}, tkerr.New(tkerr.Internal, "this surface cannot apply plans", "run the plan with `tailkeeper plan apply`")
 	}
 	p, err := env.ApplyPlan(ctx, in.PlanID)
+	if errors.Is(err, approval.ErrPending) {
+		// The person has not answered yet. The window stays open and the session goes on:
+		// this is no failure, and plan_status says how it ends.
+		return PlanApplyOutput{PlanID: in.PlanID, Status: statusApprovalPending, Results: []plan.Result{}, Message: approvalPendingMessage}, nil
+	}
 	if err != nil {
 		// A result exists even when an error is joined (the result line could not be
 		// written), and it is what says whether the change landed.
@@ -382,18 +413,41 @@ type PlanStatusInput struct {
 // arguments.
 type PlanStatusOutput struct {
 	PlanID        string   `json:"planId"`
-	Status        string   `json:"status" jsonschema:"pending, applied, failed, outcome_unknown, expired or used"`
+	Status        string   `json:"status" jsonschema:"pending, approval_pending, applied, failed, outcome_unknown, denied, expired or used"`
 	EffectiveTier string   `json:"effectiveTier,omitempty"`
 	Summary       string   `json:"summary,omitempty" tk:"untrusted"`
 	Digest        string   `json:"digest,omitempty"`
 	Expires       string   `json:"expires,omitempty"`
 	ApproveVia    []string `json:"approveVia,omitempty"`
+	LastAttempt   string   `json:"lastAttempt,omitempty" jsonschema:"how the last approval of this plan failed, while the plan is pending again"`
+}
+
+// describePlan fills the fields that say which change a plan makes.
+func describePlan(out *PlanStatusOutput, p plan.Plan) {
+	out.EffectiveTier, out.Digest = p.EffectiveTier, p.Digest
+	out.Expires = p.Expires.UTC().Format(time.RFC3339)
+	if len(p.Steps) > 0 {
+		out.Summary = p.Steps[0].Summary
+	}
 }
 
 func planStatus(_ context.Context, env *registry.Env, in PlanStatusInput) (PlanStatusOutput, error) {
 	st, err := planStore(env)
 	if err != nil {
 		return PlanStatusOutput{}, err
+	}
+	var attempt registry.ApprovalStatus
+	if env.ApprovalStatus != nil {
+		attempt, _ = env.ApprovalStatus(in.PlanID)
+	}
+	if attempt.Pending {
+		// The window is open, so the store calls the plan used (it is claimed). The plan
+		// file says which change is waiting; a file that cannot be read leaves the status.
+		out := PlanStatusOutput{PlanID: in.PlanID, Status: statusApprovalPending}
+		if p, err := st.Load(in.PlanID); err == nil {
+			describePlan(&out, p)
+		}
+		return out, nil
 	}
 	state, err := st.State(in.PlanID)
 	if err != nil {
@@ -403,12 +457,8 @@ func planStatus(_ context.Context, env *registry.Env, in PlanStatusInput) (PlanS
 	if state.Status != plan.StatusPending {
 		return out, nil
 	}
-	p := state.Plan
-	out.EffectiveTier, out.Digest = p.EffectiveTier, p.Digest
-	out.Expires = p.Expires.UTC().Format(time.RFC3339)
-	if len(p.Steps) > 0 {
-		out.Summary = p.Steps[0].Summary
-	}
-	out.ApproveVia = []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID}
+	describePlan(&out, state.Plan)
+	out.ApproveVia = approveVia(env, state.Plan.ID)
+	out.LastAttempt = attempt.LastAttempt
 	return out, nil
 }

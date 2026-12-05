@@ -130,6 +130,17 @@ type PlanReceipt struct {
 	ApproveVia    []string `json:"approve_via"`
 }
 
+// ApprovalStatus is what the process remembers of the approval of one plan (ruling C5): the
+// helper's window is open on the owner's Mac, or the last try that failed. Neither is in the
+// plan's files, so plan_status asks the surface for it (Env.ApprovalStatus).
+type ApprovalStatus struct {
+	// Pending is true while the approval window is open.
+	Pending bool
+	// LastAttempt is "<code>: <message>" of the last approval of the plan that ended in an
+	// error, sanitized and at most 300 characters; empty when none did.
+	LastAttempt string
+}
+
 // IsWriteTier reports whether t is a plan-gated write tier: reversible, escalation
 // or irreversible.
 func IsWriteTier(t Tier) bool {
@@ -171,6 +182,10 @@ type Env struct {
 	// a plan-control tool never imports the application package. nil means this
 	// surface cannot apply plans.
 	ApplyPlan func(context.Context, string) (plan.Plan, error)
+	// ApprovalStatus says what the process's approval service remembers of a plan: its
+	// window is open, or its last attempt failed. The second result is false when it
+	// knows nothing of the plan. nil means the surface has no approval service.
+	ApprovalStatus func(planID string) (ApprovalStatus, bool)
 }
 
 // ResultStringMax is the byte cap on one untrusted string in a result. Pseudonym

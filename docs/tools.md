@@ -606,7 +606,7 @@ No parameters.
 
 ### `plan_apply`
 
-Run an approved plan after re-checking the gate; returns the plan's status (applied, failed or outcome_unknown) and its results.
+Run an approved plan after re-checking the gate; returns the plan's status (applied, failed, outcome_unknown or approval_pending) and its results.
 
 - CLI: `tailkeeper plan apply`
 - Tier: escalation; stage: ga
@@ -621,7 +621,7 @@ Run an approved plan after re-checking the gate; returns the plan's status (appl
 
 ### `plan_status`
 
-Show a plan's status without running it.
+Show a plan's status without running it; approval_pending means the approval window is open on the owner's Mac.
 
 - CLI: `tailkeeper plan status`
 - Tier: local; stage: ga
