@@ -103,6 +103,7 @@ type Fake struct {
 	mu        sync.Mutex
 	received  []approver.Frame
 	launches  []approver.Mode
+	factories []LauncherArgs
 	approved  chan struct{}
 	finished  chan struct{}
 	cancelled chan struct{}
@@ -205,11 +206,29 @@ func (f *Fake) ApproveReceived() <-chan struct{} { return f.approved }
 // for a second session.
 func (f *Fake) CancelReceived() <-chan struct{} { return f.cancelled }
 
-// Factory returns the launcher factory the app takes. It ignores the helper path
-// and the Team ID: every Start makes a fresh loopback pair and runs one session of
-// the script on its helper end.
+// LauncherArgs is what the app gave the launcher factory for one session: the helper
+// path and the Team ID it was configured with.
+type LauncherArgs struct{ HelperPath, TeamID string }
+
+// FactoryCalls returns the arguments of every call the app made to Factory's
+// function, in order, so a test can assert which helper path and Team ID the app
+// asked a launcher for. The slice is a copy.
+func (f *Fake) FactoryCalls() []LauncherArgs {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]LauncherArgs(nil), f.factories...)
+}
+
+// Factory returns the launcher factory the app takes. It records the helper path and
+// the Team ID it is given (FactoryCalls) and otherwise ignores them: every Start
+// makes a fresh loopback pair and runs one session of the script on its helper end.
 func (f *Fake) Factory() approver.LauncherFactory {
-	return func(string, string) approver.Launcher { return launcher{f} }
+	return func(helperPath, teamID string) approver.Launcher {
+		f.mu.Lock()
+		f.factories = append(f.factories, LauncherArgs{HelperPath: helperPath, TeamID: teamID})
+		f.mu.Unlock()
+		return launcher{f}
+	}
 }
 
 // launcher is the fake's approver.Launcher.

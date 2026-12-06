@@ -578,6 +578,7 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestTouchIDClosedServiceReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDStopsWhenTheClaimCannotBeTaken` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestTouchIDSecondApplyAfterAWriteIsPlanUsed` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDLaunchUsesThePinnedTeamIDAndPath` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestSignedPlanKeepsTheSSHRouteEvenWithAnApprover` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestApplyWithBlocksOnTheHelper` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
 - `TestApplyPendingWithReturnsErrPendingAndALaterCallWaits` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.

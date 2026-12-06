@@ -478,3 +478,24 @@ type recordingTB struct {
 }
 
 func (r *recordingTB) Errorf(string, ...any) { r.errors.Add(1) }
+
+// A test that asserts what the app gave the launcher factory needs the fake to say
+// it: one record per factory call, in order, and a copy the caller may change.
+func TestFakeRecordsWhatEachFactoryCallWasGiven(t *testing.T) {
+	f := helpertest.New(t, helpertest.Approves)
+	if got := f.FactoryCalls(); len(got) != 0 {
+		t.Fatalf("FactoryCalls = %v before any call, want none", got)
+	}
+	first := helpertest.LauncherArgs{HelperPath: "/Applications/first.app", TeamID: "ABCDE12345"}
+	second := helpertest.LauncherArgs{HelperPath: "/Applications/second.app", TeamID: "VWXYZ67890"}
+	_ = f.Factory()(first.HelperPath, first.TeamID)
+	_ = f.Factory()(second.HelperPath, second.TeamID)
+	got := f.FactoryCalls()
+	if want := []helpertest.LauncherArgs{first, second}; !slices.Equal(got, want) {
+		t.Fatalf("FactoryCalls = %v, want %v", got, want)
+	}
+	got[0].TeamID = "changed"
+	if f.FactoryCalls()[0] != first {
+		t.Error("changing the returned slice changed what the fake recorded")
+	}
+}

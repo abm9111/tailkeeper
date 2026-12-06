@@ -1581,3 +1581,71 @@ func TestTouchIDCancelBeforeThePlanIsSentSendsNothing(t *testing.T) {
 		}
 	}
 }
+
+// F1-1: the approve path asks the launcher for exactly the helper path and Team ID the
+// configuration pinned, whatever the bundle on disk carries (decision D2 forbids a
+// Team ID read at launch after the first setup), and a pin that has no Team ID or no
+// key-set hash is refused before any launcher is made. The pinned values are not the
+// ones the other tests use, so a route that blanks one, or puts a fixed one in its
+// place, hands the factory a different pair.
+func TestTouchIDLaunchUsesThePinnedTeamIDAndPath(t *testing.T) {
+	const (
+		pinnedPath = "/Applications/pinned approver.app"
+		pinnedTeam = "VWXYZ67890"
+	)
+	pin := func(c touchIDCase, path, team, hash string) {
+		c.app.stubApp.gate.Approver = &config.Approver{Kind: config.KindTouchID, HelperPath: path, TeamID: team, KeySetHash: hash}
+	}
+	t.Run("the pinned path and Team ID reach the launcher", func(t *testing.T) {
+		c := newTouchIDCase(t, helpertest.Approves, nil)
+		pin(c, pinnedPath, pinnedTeam, c.fake.PinnedHash())
+		if _, err := c.apply(); err != nil {
+			t.Fatalf("ApplyWith: %v", err)
+		}
+		got := c.fake.FactoryCalls()
+		if want := (helpertest.LauncherArgs{HelperPath: pinnedPath, TeamID: pinnedTeam}); len(got) != 1 || got[0] != want {
+			t.Fatalf("the launcher factory was given %v, want exactly %v", got, want)
+		}
+	})
+	t.Run("a block without a helper path asks for the default one", func(t *testing.T) {
+		c := newTouchIDCase(t, helpertest.Approves, nil)
+		pin(c, "", pinnedTeam, c.fake.PinnedHash())
+		if _, err := c.apply(); err != nil {
+			t.Fatalf("ApplyWith: %v", err)
+		}
+		got := c.fake.FactoryCalls()
+		if want := (helpertest.LauncherArgs{HelperPath: config.DefaultHelperPath, TeamID: pinnedTeam}); len(got) != 1 || got[0] != want {
+			t.Fatalf("the launcher factory was given %v, want exactly %v", got, want)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		team    string
+		hashing bool
+	}{
+		{"a pin without a Team ID", "", true},
+		{"a pin without a key-set hash", pinnedTeam, false},
+	} {
+		t.Run(tc.name+" is refused before any launcher is made", func(t *testing.T) {
+			c := newTouchIDCase(t, helpertest.Approves, nil)
+			hash := ""
+			if tc.hashing {
+				hash = c.fake.PinnedHash()
+			}
+			pin(c, pinnedPath, tc.team, hash)
+			_, err := c.apply()
+			if code := codeOf(err); code != tkerr.ConfigInvalid {
+				t.Fatalf("err = %v, want config_invalid", err)
+			}
+			if got := c.fake.FactoryCalls(); len(got) != 0 {
+				t.Errorf("the launcher factory was called with %v, want no call", got)
+			}
+			if got := c.fake.Launches(); len(got) != 0 {
+				t.Errorf("launches = %v, want none", got)
+			}
+			if c.st.Used(touchIDPlanID) || c.app.intents != 0 {
+				t.Errorf("used %v, intents %d, want an untouched plan", c.st.Used(touchIDPlanID), c.app.intents)
+			}
+		})
+	}
+}

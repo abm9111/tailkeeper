@@ -735,3 +735,46 @@ func TestNewDefaultsTheLauncherTheClockAndTheTimers(t *testing.T) {
 		t.Fatalf("Finalize ran %d times, want 1", rec.calls())
 	}
 }
+
+// F1-1: the service gives the launcher factory the helper path and the Team ID of the
+// request it was asked for, for an approval and for a setup. The values are not the
+// ones the other tests use, so a service that blanks one, or puts a fixed one in its
+// place, is seen.
+func TestServicePassesTheRequestTeamIDAndPathToTheLauncher(t *testing.T) {
+	const (
+		requestPath = "/Applications/requested approver.app"
+		requestTeam = "VWXYZ67890"
+	)
+	want := []helpertest.LauncherArgs{{HelperPath: requestPath, TeamID: requestTeam}}
+	t.Run("an approval", func(t *testing.T) {
+		f := helpertest.New(t, helpertest.Approves)
+		svc, _ := newService(t, f, nil)
+		req := request(f, testPlanID)
+		req.HelperPath, req.TeamID = requestPath, requestTeam
+		sess, err := svc.Approve(req, (&finRecord{}).finalize)
+		if err != nil {
+			t.Fatalf("Approve = %v", err)
+		}
+		if _, err := sess.Wait(background(t), 0); err != nil {
+			t.Fatalf("Wait = %v", err)
+		}
+		if got := f.FactoryCalls(); !slices.Equal(got, want) {
+			t.Fatalf("the launcher factory was given %v, want %v", got, want)
+		}
+	})
+	t.Run("a setup", func(t *testing.T) {
+		f := helpertest.New(t, helpertest.SetupKeys)
+		svc, _ := newService(t, f, nil)
+		req := approval.SetupRequest{Key: setupSession, HelperPath: requestPath, TeamID: requestTeam, Body: approver.SetupBody{Tags: []string{"tag:ci"}, TailnetID: "T1234CNTRL"}}
+		sess, err := svc.Setup(req, nil)
+		if err != nil {
+			t.Fatalf("Setup = %v", err)
+		}
+		if _, err := sess.Wait(background(t), 0); err != nil {
+			t.Fatalf("Wait = %v", err)
+		}
+		if got := f.FactoryCalls(); !slices.Equal(got, want) {
+			t.Fatalf("the launcher factory was given %v, want %v", got, want)
+		}
+	})
+}
