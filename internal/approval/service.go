@@ -65,8 +65,8 @@ type Service struct {
 
 	mu        sync.Mutex
 	closed    bool
-	approvals map[string]*Session[plan.Plan]
-	setups    map[string]*Session[SetupOutcome]
+	approvals map[string]*core[plan.Plan]
+	setups    map[string]*core[SetupOutcome]
 }
 
 // New makes a service. Its root context ends when Close is called.
@@ -89,8 +89,8 @@ func New(o Options) *Service {
 		timing:    o.Timing.Resolved(),
 		root:      root,
 		stop:      stop,
-		approvals: map[string]*Session[plan.Plan]{},
-		setups:    map[string]*Session[SetupOutcome]{},
+		approvals: map[string]*core[plan.Plan]{},
+		setups:    map[string]*core[SetupOutcome]{},
 	}
 }
 
@@ -132,7 +132,9 @@ func closedError() error {
 
 // Approve starts an approval session for req.Key, or joins the one still running:
 // then fin is not called, the first caller's is. A session that has ended is
-// replaced by a new one.
+// replaced by a new one. The call that starts a session is given its owning handle and
+// a call that joins one a joining handle, so only the starter's context closes the
+// window (Session.Wait).
 func (s *Service) Approve(req ApproveRequest, fin Finalize) (*Session[plan.Plan], error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -141,12 +143,12 @@ func (s *Service) Approve(req ApproveRequest, fin Finalize) (*Session[plan.Plan]
 	}
 	s.pruneLocked()
 	if x, ok := s.approvals[req.Key]; ok && x.Running() {
-		return x, nil
+		return x.handle(false), nil
 	}
 	if fin == nil {
 		fin = func(_ approver.ApproveReport, err error) (plan.Plan, error) { return plan.Plan{}, err }
 	}
-	x := newSession[plan.Plan](s)
+	x := newCore[plan.Plan](s)
 	s.approvals[req.Key] = x
 	s.live.Add(1)
 	go func() {
@@ -166,10 +168,11 @@ func (s *Service) Approve(req ApproveRequest, fin Finalize) (*Session[plan.Plan]
 		result, err := fin(rep, runErr)
 		x.finish(result, err)
 	}()
-	return x, nil
+	return x.handle(true), nil
 }
 
-// Setup starts a setup session for req.Key, or joins the one still running.
+// Setup starts a setup session for req.Key, or joins the one still running, and gives
+// the call the owning or the joining handle as Approve does.
 func (s *Service) Setup(req SetupRequest, fin SetupFinalize) (*Session[SetupOutcome], error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -178,12 +181,12 @@ func (s *Service) Setup(req SetupRequest, fin SetupFinalize) (*Session[SetupOutc
 	}
 	s.pruneLocked()
 	if x, ok := s.setups[req.Key]; ok && x.Running() {
-		return x, nil
+		return x.handle(false), nil
 	}
 	if fin == nil {
 		fin = func(_ approver.SetupReport, err error) (SetupOutcome, error) { return SetupOutcome{}, err }
 	}
-	x := newSession[SetupOutcome](s)
+	x := newCore[SetupOutcome](s)
 	s.setups[req.Key] = x
 	s.live.Add(1)
 	go func() {
@@ -197,7 +200,7 @@ func (s *Service) Setup(req SetupRequest, fin SetupFinalize) (*Session[SetupOutc
 		result, err := fin(rep, runErr)
 		x.finish(result, err)
 	}()
-	return x, nil
+	return x.handle(true), nil
 }
 
 // withHelper starts the helper, runs one session over its connection and reaps it.
@@ -275,23 +278,31 @@ func (s *Service) pruneLocked() {
 	}
 }
 
-// LookupApprove returns the approval session for key: the one running, or the last
-// to end within the retention.
+// LookupApprove returns a joining handle on the approval session for key: the one
+// running, or the last to end within the retention. A lookup never starts a session,
+// so it never returns the owning handle.
 func (s *Service) LookupApprove(key string) (*Session[plan.Plan], bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked()
 	x, ok := s.approvals[key]
-	return x, ok
+	if !ok {
+		return nil, false
+	}
+	return x.handle(false), true
 }
 
-// LookupSetup returns the setup session for key, as LookupApprove does.
+// LookupSetup returns a joining handle on the setup session for key, as LookupApprove
+// does.
 func (s *Service) LookupSetup(key string) (*Session[SetupOutcome], bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked()
 	x, ok := s.setups[key]
-	return x, ok
+	if !ok {
+		return nil, false
+	}
+	return x.handle(false), true
 }
 
 // Attempt is a failed approval: when it ended, the error's code, and its message

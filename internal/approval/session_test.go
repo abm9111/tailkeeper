@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/approval"
+	"github.com/abm9111/tailkeeper/internal/approver"
 	"github.com/abm9111/tailkeeper/internal/approver/helpertest"
 	"github.com/abm9111/tailkeeper/internal/plan"
 )
@@ -144,7 +145,7 @@ func TestRaceTwoWaitersOneSession(t *testing.T) {
 		t.Fatalf("Approve = %v", err)
 	}
 	for range 2 {
-		if joined, joinErr := svc.Approve(request(f, testPlanID), rec.finalize); joinErr != nil || joined != sess {
+		if joined, joinErr := svc.Approve(request(f, testPlanID), rec.finalize); joinErr != nil || !sameSession(joined, sess) {
 			t.Fatalf("a second Approve = %v, %v, want the same session", joined, joinErr)
 		}
 	}
@@ -170,6 +171,10 @@ func TestRaceTwoWaitersOneSession(t *testing.T) {
 	}
 }
 
+// sameSession reports whether two handles are on one helper session. Every call is given a
+// handle of its own, so the handles differ; the session's done channel is shared.
+func sameSession[T any](a, b *approval.Session[T]) bool { return a.Done() == b.Done() }
+
 // Cancel is safe to call twice and after the session ended.
 func TestCancelIsSafeAfterTheSessionEnded(t *testing.T) {
 	f := helpertest.New(t, helpertest.Approves)
@@ -193,8 +198,9 @@ type waitResult struct {
 }
 
 // opening is an approval the fake helper holds, with the call that opened it already
-// inside Wait. The first Wait a session gets is its opener's, so openHeldApproval waits
-// until that Wait is armed on the pending time before it returns.
+// inside Wait. The window belongs to the call whose request started the session, and that
+// call holds the session it was given; openHeldApproval waits until its Wait is armed on
+// the pending time before it returns.
 type opening struct {
 	f        *helpertest.Fake
 	svc      *approval.Service
@@ -230,7 +236,7 @@ func openHeldApproval(t *testing.T, f *helpertest.Fake) opening {
 func (o opening) joinAndLeave(t *testing.T) waitResult {
 	t.Helper()
 	joined, err := o.svc.Approve(request(o.f, testPlanID), o.rec.finalize)
-	if err != nil || joined != o.sess {
+	if err != nil || !sameSession(joined, o.sess) {
 		t.Fatalf("a second Approve = %v, %v, want the open session", joined, err)
 	}
 	ctx, leave := context.WithCancel(background(t))
@@ -296,5 +302,94 @@ func TestOpeningCallCancelClosesTheWindow(t *testing.T) {
 	rep, runErr := o.rec.report(0)
 	if runErr != nil || !rep.CancelSent || rep.Result.Outcome != "not_run" {
 		t.Fatalf("Finalize saw %+v, %v, want one cancel answered with not_run", rep, runErr)
+	}
+}
+
+// leaves waits on s under a context that has already ended, so the call has left before it
+// began, and returns what Wait returned.
+func leaves[T any](t *testing.T, s *approval.Session[T]) (T, error) {
+	t.Helper()
+	ctx, leave := context.WithCancel(background(t))
+	leave()
+	return s.Wait(ctx, 0)
+}
+
+// F1-4 and F3-01: the call whose request created the session owns its cancel, whoever
+// waits first. A call that joined, through a second Approve or through a lookup, is a
+// joiner even when its Wait is the first the session gets: its context ending stops its
+// wait with ErrPending and the helper hears nothing. The starter's context ending
+// afterwards sends the one cancel and gets the not_run plan.
+func TestRacingJoinerThatWaitsFirstCannotCancel(t *testing.T) {
+	f := helpertest.New(t, helpertest.Holds)
+	svc, _ := newService(t, f, nil)
+	rec := &finRecord{}
+	starter, err := svc.Approve(request(f, testPlanID), rec.finalize)
+	if err != nil {
+		t.Fatalf("Approve = %v", err)
+	}
+	approved, err := svc.Approve(request(f, testPlanID), rec.finalize)
+	if err != nil || !sameSession(approved, starter) {
+		t.Fatalf("a second Approve = %v, %v, want the open session", approved, err)
+	}
+	looked, ok := svc.LookupApprove(testPlanID)
+	if !ok || !sameSession(looked, starter) {
+		t.Fatalf("LookupApprove = %v, %v, want the open session", looked, ok)
+	}
+	<-f.ApproveReceived()
+	for name, joiner := range map[string]*approval.Session[plan.Plan]{"a second Approve": approved, "a lookup": looked} {
+		if _, err := leaves(t, joiner); !errors.Is(err, approval.ErrPending) {
+			t.Fatalf("the Wait of %s that came first = %v, want ErrPending", name, err)
+		}
+	}
+	noCancelFrame(t, f)
+	if !starter.Running() || rec.calls() != 0 {
+		t.Fatalf("running = %v with %d finalizes, want the session still running", starter.Running(), rec.calls())
+	}
+	got, err := leaves(t, starter)
+	if err != nil || got.Context != "not_run" {
+		t.Fatalf("the starter's Wait = %+v, %v, want the not_run plan Finalize made", got, err)
+	}
+	select {
+	case <-f.CancelReceived():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the helper did not read a cancel frame after the starter's context ended")
+	}
+}
+
+// The same holds for a setup: setup_writes called twice, or checked, is a joiner, and
+// only the call that started the setup closes its window.
+func TestRacingSetupJoinerThatWaitsFirstCannotCancel(t *testing.T) {
+	f := helpertest.New(t, helpertest.SetupHolds)
+	svc, _ := newService(t, f, nil)
+	req := approval.SetupRequest{Key: setupSession, HelperPath: "/unused", TeamID: testTeam, Body: approver.SetupBody{Tags: []string{"tag:ci"}, TailnetID: "T1234CNTRL"}}
+	starter, err := svc.Setup(req, nil)
+	if err != nil {
+		t.Fatalf("Setup = %v", err)
+	}
+	joined, err := svc.Setup(req, nil)
+	if err != nil || !sameSession(joined, starter) {
+		t.Fatalf("a second Setup = %v, %v, want the open session", joined, err)
+	}
+	looked, ok := svc.LookupSetup(setupSession)
+	if !ok || !sameSession(looked, starter) {
+		t.Fatalf("LookupSetup = %v, %v, want the open session", looked, ok)
+	}
+	waitFor(t, func() bool { return len(f.Received()) == 2 })
+	for name, joiner := range map[string]*approval.Session[approval.SetupOutcome]{"a second Setup": joined, "a lookup": looked} {
+		if _, err := leaves(t, joiner); !errors.Is(err, approval.ErrPending) {
+			t.Fatalf("the Wait of %s that came first = %v, want ErrPending", name, err)
+		}
+	}
+	noCancelFrame(t, f)
+	if !starter.Running() {
+		t.Fatal("the setup ended when a joiner left")
+	}
+	if _, err := leaves(t, starter); err != nil {
+		t.Fatalf("the starter's Wait = %v, want the setup the cancel ended", err)
+	}
+	select {
+	case <-f.CancelReceived():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the helper did not read a cancel frame after the starter's context ended")
 	}
 }

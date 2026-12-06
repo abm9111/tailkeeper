@@ -257,11 +257,11 @@ func TestApproveIsIdempotentPerKeyWhileLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the second Approve = %v", err)
 	}
-	if one != two {
+	if !sameSession(one, two) {
 		t.Fatal("a second request for a live key started a second session")
 	}
 	other, err := svc.Approve(request(f, otherPlanID), first.finalize)
-	if err != nil || other == one {
+	if err != nil || sameSession(other, one) {
 		t.Fatalf("a request for another key = %v, %v, want a session of its own", other, err)
 	}
 	release()
@@ -294,7 +294,7 @@ func TestFinalizeRunsWithNobodyWaiting(t *testing.T) {
 		t.Fatalf("Finalize ran %d times with nobody waiting, want 1", rec.calls())
 	}
 	found, ok := svc.LookupApprove(testPlanID)
-	if !ok || found != sess {
+	if !ok || !sameSession(found, sess) {
 		t.Fatalf("LookupApprove = %v, %v, want the finished session", found, ok)
 	}
 	if got, err := found.Wait(background(t), 0); err != nil || got.Context != "applied" {
@@ -558,10 +558,10 @@ func TestANewSessionStartsAfterOneFinished(t *testing.T) {
 		t.Fatalf("the second Approve = %v", err)
 	}
 	<-second.Done()
-	if first == second {
+	if sameSession(first, second) {
 		t.Fatal("a finished session was joined instead of replaced")
 	}
-	if found, _ := svc.LookupApprove(testPlanID); found != second {
+	if found, _ := svc.LookupApprove(testPlanID); !sameSession(found, second) {
 		t.Fatal("LookupApprove does not return the newest session")
 	}
 	if len(f.Launches()) != 2 || rec.calls() != 2 {
@@ -660,7 +660,7 @@ func TestSetupSessionPendingThenDone(t *testing.T) {
 	if err != nil || !slices.Equal(got.Tags, []string{"tag:ci"}) || finalized.Load() != 1 {
 		t.Fatalf("Wait = %+v, %v with %d finalizes, want the outcome of the cancelled setup, once", got, err, finalized.Load())
 	}
-	if found, ok := svc.LookupSetup(setupSession); !ok || found != sess {
+	if found, ok := svc.LookupSetup(setupSession); !ok || !sameSession(found, sess) {
 		t.Fatalf("LookupSetup = %v, %v, want the session", found, ok)
 	}
 	if _, ok := svc.LookupSetup(strangerSession); ok {
@@ -703,7 +703,7 @@ func TestSetupIsIdempotentPerKey(t *testing.T) {
 		t.Fatalf("Setup = %v", err)
 	}
 	two, err := svc.Setup(req, nil)
-	if err != nil || one != two {
+	if err != nil || !sameSession(one, two) {
 		t.Fatalf("the second Setup = %v, %v, want the same session", two, err)
 	}
 	waitFor(t, func() bool { return len(f.Received()) == 2 })
