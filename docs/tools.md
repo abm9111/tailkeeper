@@ -739,7 +739,7 @@ No parameters.
 
 ### `setup_writes`
 
-Set up the Touch ID approver on this Mac: checks the policy, opens the helper's setup window and returns setup_pending; call again with check to see how it ended.
+Set up the Touch ID approver on this Mac: checks the policy and opens the helper's setup window. Over MCP it returns setup_pending; call again with check to see how it ended. On the command line it waits until setup ends.
 
 - CLI: `tailkeeper setup writes`
 - Tier: read; stage: ga

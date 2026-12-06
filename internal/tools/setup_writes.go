@@ -63,7 +63,7 @@ func setupWrites(ctx context.Context, env *registry.Env, in SetupWritesInput) (S
 // as reads (registry.Meta.Setup).
 func setupTools() []registry.Tool {
 	m := withOps(readMeta("setup_writes", "setup", "writes",
-		"Set up the Touch ID approver on this Mac: checks the policy, opens the helper's setup window and returns setup_pending; call again with check to see how it ended.",
+		"Set up the Touch ID approver on this Mac: checks the policy and opens the helper's setup window. Over MCP it returns setup_pending; call again with check to see how it ended. On the command line it waits until setup ends.",
 		aclScopes...),
 		"GET /tailnet/{tailnet}/acl")
 	m.CoreOnly, m.Setup = true, true
