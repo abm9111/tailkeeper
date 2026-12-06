@@ -171,3 +171,74 @@ func TestCheckPlanTagsRefusesALongPreImageTag(t *testing.T) {
 		})
 	}
 }
+
+// The helper's parser reads both tag lists, the tags the plan sets and the tags the
+// device carries, as lists that are sorted with no repeats (Plan.swift tagList), and it
+// refuses a plan whose list is not. A stored plan that is hand-edited, or made by another
+// planner, with an unsorted or repeating list is plan_invalid before the helper is
+// launched, with the code of the length cap, so the person is not told that the helper
+// could not read it. The order is the byte order of the tags, and the message never
+// repeats a tag.
+func TestCheckPlanTagsRefusesUnsortedOrDuplicateTags(t *testing.T) {
+	tagList := func(t *testing.T, tags []string) string {
+		t.Helper()
+		data, err := plan.Canonical(tags)
+		if err != nil {
+			t.Fatalf("encode the tags: %v", err)
+		}
+		return string(data)
+	}
+	for _, c := range []struct {
+		name string
+		tags []string
+		want bool
+	}{
+		{"sorted tags with no repeat", []string{"tag:a", "tag:b", "tag:c"}, true},
+		{"one tag", []string{"tag:a"}, true},
+		{"no tag", []string{}, true},
+		{"a hyphen sorts before a digit", []string{"tag:a-b", "tag:a0"}, true},
+		{"two tags in the wrong order", []string{"tag:b", "tag:a"}, false},
+		{"a longer tag before its own prefix", []string{"tag:ab", "tag:a"}, false},
+		{"a digit before a hyphen", []string{"tag:a0", "tag:a-b"}, false},
+		{"the same tag twice", []string{"tag:a", "tag:a"}, false},
+		{"the last tag out of order", []string{"tag:a", "tag:c", "tag:b"}, false},
+		{"a repeat that is not next to the first", []string{"tag:a", "tag:b", "tag:a"}, false},
+		{"a repeat at the end of a sorted list", []string{"tag:a", "tag:b", "tag:b"}, false},
+	} {
+		t.Run("plan sets "+c.name, func(t *testing.T) {
+			p := tagPlanWith("device_set_tags", tagArgs(t, c.tags))
+			checkTagListRefusal(t, executor.CheckPlanTags(p), c.want)
+		})
+		t.Run("device carries "+c.name, func(t *testing.T) {
+			checkTagListRefusal(t, executor.CheckPlanTags(tagPlanWithPreImage(tagList(t, c.tags))), c.want)
+		})
+	}
+	t.Run("another tool's tags are its own", func(t *testing.T) {
+		unsorted := tagArgs(t, []string{"tag:b", "tag:a"})
+		if err := executor.CheckPlanTags(tagPlanWith("device_authorize", unsorted)); err != nil {
+			t.Errorf("CheckPlanTags of another tool = %v, want nil", err)
+		}
+	})
+}
+
+// checkTagListRefusal fails the test unless err is nil exactly when want is true, and, for a
+// refusal, unless it is plan_invalid with a hint and a message that repeats no tag.
+func checkTagListRefusal(t *testing.T, err error, want bool) {
+	t.Helper()
+	if want {
+		if err != nil {
+			t.Fatalf("CheckPlanTags = %v, want nil", err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("CheckPlanTags = nil, want plan_invalid")
+	}
+	e := tkerr.From(err)
+	if e.Code != tkerr.PlanInvalid {
+		t.Fatalf("code = %s, want plan_invalid", e.Code)
+	}
+	if e.Hint == "" || strings.Contains(e.Message, "tag:") {
+		t.Errorf("message %q and hint %q: want a hint, and no tag text in the message", e.Message, e.Hint)
+	}
+}

@@ -409,6 +409,7 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestPlanHelpNamesEveryCommand` (`internal/cli`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlanIDsThatCouldNameAPathAreRefused` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
 - `TestDeviceSetTagsRefusesADeviceWithALongTag` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestDeviceSetTagsRefusesADeviceWithAnInvalidTag` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlannerRefusesWithoutAWriteCredential` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlannerSendsNoWrite` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlanPruneIsACLICommandOnly` (`internal/cli`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.

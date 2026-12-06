@@ -226,13 +226,16 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 }
 
 // checkTagChange refuses what cannot make a valid plan (design §5.2). A device that
-// carries a tag longer than the helper's parser accepts has no plan the helper could
-// read, because the tag sits in the plan's pre-image: the planner says so before it
-// seals anything, and never repeats a tag it took from the tailnet.
+// carries a tag the helper's parser refuses (plan.ValidTag: too long, upper case, an
+// underscore, no prefix, an empty name) has no plan the helper could read, because the
+// tag sits in the plan's pre-image: the planner says so before it seals anything, and
+// never repeats a tag it took from the tailnet.
 func checkTagChange(desired, current []string) error {
 	for _, tag := range current {
-		if len(tag) > len("tag:")+plan.MaxTagName {
-			return validationf(fmt.Sprintf("the device carries a tag longer than %d characters; tailkeeper cannot approve a change to it", plan.MaxTagName))
+		if !plan.ValidTag(tag) {
+			return tkerr.New(tkerr.ValidationFailed,
+				"the device carries a tag tailkeeper cannot approve a change to",
+				"make the change in the admin console; tailkeeper approves tags that are tag: and 1 to 64 characters of a-z, 0-9 or -")
 		}
 	}
 	switch {
