@@ -932,6 +932,107 @@ final class SetupTests: XCTestCase {
         XCTAssertTrue(after, "a successful setup left the helper unconfigured")
     }
 
+    // Decision D1: setup stores the keys it created in the same save that marks
+    // the helper configured, so approve can hand them to Go. One save holds
+    // both, and a Mac without biometry stores key P alone.
+    func testConfiguredStateHoldsTheCreatedPublicKeys() async throws {
+        let log = SetupEventLog()
+        let proof = SetupProofKeys()
+        let state = SetupStateStore(unconfiguredState(), log: log)
+        let session = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            auth: SetupAuthenticator(touchIDAvailable: true),
+            signer: proof.signer(),
+            keys: SetupKeyMaker(proof: proof),
+            state: state
+        )
+        let created: [(KeyClass, [UInt8])]
+        do {
+            created = try await session.run(body: setupBody(), clientID: setupClientID, secret: setupSecret)
+        } catch {
+            XCTFail("setup failed with \(error)")
+            return
+        }
+        let saved = await state.snapshot()
+        XCTAssertTrue(saved.configured)
+        XCTAssertEqual(saved.publicKeys.map(\.keyClass), [.passcode, .biometric])
+        XCTAssertEqual(saved.publicKeys.map(\.keyClass), created.map { $0.0 })
+        XCTAssertEqual(saved.publicKeys.map(\.x963), created.map { $0.1 })
+        XCTAssertEqual(
+            log.recorded().filter { $0 == "configure" }.count,
+            1,
+            "the keys and the configured flag were not saved by one update"
+        )
+
+        let proofWithout = SetupProofKeys()
+        let stateWithout = SetupStateStore(unconfiguredState())
+        let without = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            auth: SetupAuthenticator(touchIDAvailable: false),
+            signer: proofWithout.signer(),
+            keys: SetupKeyMaker(proof: proofWithout),
+            state: stateWithout
+        )
+        let refusal = await runSetup(without)
+        XCTAssertNil(refusal)
+        let savedWithout = await stateWithout.snapshot()
+        XCTAssertEqual(savedWithout.publicKeys.map(\.keyClass), [.passcode], "a Mac without biometry stored key B")
+    }
+
+    // Decision D1: no failure leaves keys in the state. The keys are saved
+    // only by the update that configures the helper, after every proof.
+    func testNoKeysAreStoredWhenSetupFails() async throws {
+        let deniedState = SetupStateStore(unconfiguredState())
+        let denied = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            auth: SetupAuthenticator(touchIDAvailable: true, denies: true),
+            state: deniedState
+        )
+        let deniedRefusal = await runSetup(denied)
+        XCTAssertEqual(deniedRefusal, .testDenied)
+        await assertNoKeysStored(deniedState, "a denied test approval")
+
+        let proof = SetupProofKeys()
+        let proofState = SetupStateStore(unconfiguredState())
+        let badProof = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            signer: proof.signer(garbage: true),
+            keys: SetupKeyMaker(proof: proof),
+            state: proofState
+        )
+        let proofRefusal = await runSetup(badProof)
+        XCTAssertEqual(proofRefusal, .proofFailed)
+        await assertNoKeysStored(proofState, "a signature that did not verify")
+
+        let keysState = SetupStateStore(unconfiguredState())
+        let noKeys = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            keys: SetupKeyMaker(proof: SetupProofKeys(), fails: true),
+            state: keysState
+        )
+        let keysRefusal = await runSetup(noKeys)
+        XCTAssertEqual(keysRefusal, .keysFailed)
+        await assertNoKeysStored(keysState, "a key maker that failed")
+
+        let saveProof = SetupProofKeys()
+        let saveState = SetupStateStore(unconfiguredState(), failingSave: true)
+        let unsaved = makeSetupSession(
+            transport: SetupTransport(probeThenGrantResponses()),
+            signer: saveProof.signer(),
+            keys: SetupKeyMaker(proof: saveProof),
+            state: saveState
+        )
+        let saveRefusal = await runSetup(unsaved)
+        XCTAssertEqual(saveRefusal, .stateUnsaved)
+        await assertNoKeysStored(saveState, "a state that could not be saved")
+    }
+
+    private func assertNoKeysStored(_ state: SetupStateStore, _ cause: String) async {
+        let saved = await state.snapshot()
+        XCTAssertEqual(saved.publicKeys, [], "\(cause) left public keys in the state")
+        XCTAssertFalse(saved.configured, "\(cause) left the helper configured")
+    }
+
     func testEpochBelowStateRefuses() async throws {
         var stored = unconfiguredState()
         stored.highestEpoch = 2

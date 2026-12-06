@@ -196,6 +196,18 @@ final class PlanTests: XCTestCase {
         assertPlanError(sealed(planMembers(steps: [stepValue(tags: many)])), .badField("tags"))
     }
 
+    /// A tag is tag: and 1 to 64 name characters (ruling C10); the edge is 64.
+    func testTagOf64CharactersIsAccepted() throws {
+        let tag = "tag:" + String(repeating: "a", count: 64)
+        let plan = try PlanParser.parse(sealed(planMembers(steps: [stepValue(tags: [tag])])))
+        XCTAssertEqual(plan.step.tags, [tag])
+    }
+
+    func testTagOf65CharactersIsRefused() {
+        let tag = "tag:" + String(repeating: "a", count: 65)
+        assertPlanError(sealed(planMembers(steps: [stepValue(tags: [tag])])), .badField("tags"))
+    }
+
     func testSealedHashIsOverExactBytes() throws {
         let input = sealed(planMembers(steps: [stepValue()]))
         let plan = try PlanParser.parse(input)

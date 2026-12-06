@@ -64,6 +64,25 @@ type Gate struct {
 	MinAssurance   map[string]string `json:"minAssurance,omitempty"`   // tier -> presence|session
 	SSHKeygen      string            `json:"sshKeygen,omitempty"`      // absolute; /usr/bin/ssh-keygen when empty
 	PlansDir       string            `json:"plansDir,omitempty"`       // absolute; <state>/plans when empty
+	// Approver names the Touch ID helper that approves a plan, and the pins the executor
+	// checks it against. Nil means the SSH-signature approver only.
+	Approver *Approver `json:"approver,omitempty"`
+}
+
+// KindTouchID is the one approver kind the gate.approver block may name.
+const KindTouchID = "touchid"
+
+// DefaultHelperPath is where the Touch ID helper is installed when helperPath is not set.
+const DefaultHelperPath = "/Applications/tailkeeper Approver.app"
+
+// Approver is the gate.approver block (spec Revision 3, R8): where the Touch ID helper
+// is, and the two facts setup pinned about it. A block with only a kind is a route that
+// is not set up yet; the executor and doctor refuse it until both pins are there.
+type Approver struct {
+	Kind       string `json:"kind"`
+	HelperPath string `json:"helperPath,omitempty"` // absolute, ends in ".app"
+	TeamID     string `json:"teamId,omitempty"`     // ^[A-Z0-9]{10}$, read from the bundle at first setup
+	KeySetHash string `json:"keySetHash,omitempty"` // "sha256:" and 64 lowercase hex digits
 }
 
 // The assurance levels gate.minAssurance may name in this slice. Lower levels
@@ -299,6 +318,11 @@ func (c Config) validateGate() error {
 	} {
 		if p.path != "" && !filepath.IsAbs(p.path) {
 			return invalid(p.key + " must be an absolute path")
+		}
+	}
+	if a := c.Gate.Approver; a != nil {
+		if err := a.validate(); err != nil {
+			return err
 		}
 	}
 	tiers := make([]string, 0, len(c.Gate.MinAssurance))

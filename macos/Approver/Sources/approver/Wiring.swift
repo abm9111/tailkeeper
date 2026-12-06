@@ -98,6 +98,14 @@ enum Wiring {
         return await setupSession(channel: channel, teamID: teamID, paths: paths)
     }
 
+    /// liveState is the one state store the setup and approve launches share:
+    /// setup writes the public keys into it and approve reads them back, so
+    /// both build it here and neither can name another Keychain item (decision
+    /// D1). Settings reads the same item through its own lock path.
+    private static func liveState(teamID: String, paths: LockPaths) -> KeychainStateStore {
+        KeychainStateStore(teamID: teamID, lockFile: paths.state)
+    }
+
     /// approveSession is one approve launch: the session lock, the live
     /// adapters, the host loop, exit 0 or 65. ⌘Q routes to the popup's own
     /// close path (final F2, I-1): the routed performClose answers deny the
@@ -118,7 +126,7 @@ enum Wiring {
         let box = ApprovalContextBox()
         let auth = LocalAuthenticator(teamID: teamID, box: box, evaluator: SystemPolicyEvaluator())
         let signer = SecureEnclaveSigner(teamID: teamID, box: box)
-        let state = KeychainStateStore(teamID: teamID, lockFile: paths.state)
+        let state = liveState(teamID: teamID, paths: paths)
         let reviewer = ReviewWindowController(touchIDAvailable: auth.touchIDAvailable)
         let router = TerminationRouter()
         let session = ApprovalSession(
@@ -134,7 +142,7 @@ enum Wiring {
         // agy review I-3), so a test installs and drives exactly this seam.
         let quitRunner = ApproveQuitRoute.install(router: router, reviewer: reviewer, wrapping: session)
         let loop = HostLoop(channel: channel, epoch: securityEpoch)
-        let code = await loop.approve(with: quitRunner)
+        let code = await loop.approve(with: quitRunner, keys: StatePublicKeys(state: state))
         withExtendedLifetime(router) {}
         return code
     }
@@ -158,7 +166,7 @@ enum Wiring {
         let box = ApprovalContextBox()
         let auth = LocalAuthenticator(teamID: teamID, box: box, evaluator: SystemPolicyEvaluator())
         let signer = SecureEnclaveSigner(teamID: teamID, box: box)
-        let state = KeychainStateStore(teamID: teamID, lockFile: paths.state)
+        let state = liveState(teamID: teamID, paths: paths)
         let secrets = KeychainSecretStore(teamID: teamID)
         let session = SetupSession(
             owner: auth,
@@ -175,7 +183,12 @@ enum Wiring {
             // The clear goes through the state store's update, never a load
             // then a save (VIGIL DATA-001): a settings kill switch toggled
             // while the undo runs is kept, not reverted.
-            try? await state.update { $0.configured = false }
+            // The public keys setup stored name the keys deleted just above,
+            // so they go in the same update (decision D1).
+            try? await state.update {
+                $0.configured = false
+                $0.publicKeys = []
+            }
         }
         // ⌘Q routes to the model's own close path (final F2, I-1): the
         // router is the launch's application delegate and the runner gives

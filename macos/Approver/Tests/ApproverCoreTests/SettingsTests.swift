@@ -478,6 +478,40 @@ final class SettingsTests: XCTestCase {
         }
     }
 
+    // Decision D1: Remove clears the public keys the helper kept for approve,
+    // through SettingsSession.remove() itself, and a Remove that did not finish
+    // leaves them: the keys are still the ones the Secure Enclave holds.
+    func testRemoveClearsThePublicKeys() async throws {
+        var initial = HelperState()
+        initial.publicKeys = [
+            StoredPublicKey(keyClass: .passcode, x963: [UInt8(0x04)] + Array(repeating: 0x11, count: 64)),
+            StoredPublicKey(keyClass: .biometric, x963: [UInt8(0x04)] + Array(repeating: 0x22, count: 64)),
+        ]
+        let state = FakeSettingsState(initial)
+        let settings = SettingsSession(owner: FakeOwner(), state: state, remover: FakeRemover())
+
+        try await settings.remove()
+
+        let saved = await state.snapshot()
+        XCTAssertEqual(saved.publicKeys, [], "Remove left the public keys in the stored state")
+        XCTAssertFalse(saved.configured, "Remove did not leave the tombstone")
+
+        let kept = FakeSettingsState(initial)
+        let failing = SettingsSession(
+            owner: FakeOwner(),
+            state: kept,
+            remover: FakeRemover(failure: SettingsTestError.keyDeleteFailed)
+        )
+        do {
+            try await failing.remove()
+            XCTFail("a failing remover did not refuse")
+        } catch {
+            XCTAssertEqual(error, .removeIncomplete)
+        }
+        let unchanged = await kept.snapshot()
+        XCTAssertEqual(unchanged.publicKeys, initial.publicKeys, "a Remove that did not finish dropped the keys")
+    }
+
     // A remover that fails leaves the state as it was, and the settings window
     // gets its own error. Edited for review 1, M-5: the error case is renamed
     // to removeIncomplete, because a remover that stopped part way has already

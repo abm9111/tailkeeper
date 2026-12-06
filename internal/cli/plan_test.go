@@ -595,3 +595,37 @@ func TestExecPlanAcceptsAPipeOnStandardInput(t *testing.T) {
 		t.Errorf("stdout = %q, want the child's failed result", h.out)
 	}
 }
+
+// A plan a person denied reads denied in plan status, whose help line names the state,
+// and plan apply refuses it with approval_denied (exit 3) and runs nothing: the
+// refusal holds on the SSH route too, and the person makes a new plan.
+func TestPlanStatusAndApplyReportADeniedPlan(t *testing.T) {
+	h, st, p := planHarness(t, false)
+	if err := st.MarkDenied(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.run("plan", "status", "--json", p.ID); code != 0 {
+		t.Fatalf("plan status exit %d: %s", code, h.err)
+	}
+	var got struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(h.out.Bytes(), &got); err != nil || got.Status != "denied" {
+		t.Errorf("plan status output %s (%v), want denied", h.out, err)
+	}
+	h.out.Reset()
+	h.err.Reset()
+	if code := h.run("plan", "apply", p.ID); code != 3 {
+		t.Fatalf("plan apply exit %d, want 3: %s", code, h.err)
+	}
+	if !strings.Contains(h.err.String(), "approval_denied") || !strings.Contains(h.err.String(), "make a new plan") {
+		t.Errorf("stderr = %q, want approval_denied and the way out", h.err)
+	}
+	h.out.Reset()
+	if code := h.run("plan", "--help"); code != 0 {
+		t.Fatalf("plan --help exit %d: %s", code, h.err)
+	}
+	if !strings.Contains(h.out.String(), "pending, applied, failed, outcome_unknown, denied, used or expired") {
+		t.Errorf("plan --help does not name the denied state:\n%s", h.out)
+	}
+}

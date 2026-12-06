@@ -19,7 +19,7 @@ var wantTools = []string{
 	"webhook_get", "webhooks_list", "tailkeeper_info", "security_scan",
 	"local_dns_query", "local_dns_status", "local_funnel_status", "local_ip", "local_lock_status",
 	"local_metrics", "local_netcheck", "local_ping", "local_prefs", "local_serve_status",
-	"local_status", "local_syspolicy", "local_version", "local_whoami", "local_whois",
+	"local_status", "local_syspolicy", "local_version", "local_whoami", "local_whois", "setup_writes",
 }
 
 func TestRegisterAll(t *testing.T) {
@@ -39,8 +39,8 @@ func TestRegisterAll(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("registered tools differ:\n got %v\nwant %v", got, want)
 	}
-	if tiers[registry.TierRead] != 32 || tiers[registry.TierLocal] != 16 || tiers[registry.TierOffline] != 1 || tiers[registry.TierReversible] != 1 || tiers[registry.TierEscalation] != 1 || len(tiers) != 5 {
-		t.Fatalf("tiers = %v, want 32 read, 16 local, 1 offline, 1 reversible and 1 escalation", tiers)
+	if tiers[registry.TierRead] != 33 || tiers[registry.TierLocal] != 16 || tiers[registry.TierOffline] != 1 || tiers[registry.TierReversible] != 1 || tiers[registry.TierEscalation] != 1 || len(tiers) != 5 {
+		t.Fatalf("tiers = %v, want 33 read, 16 local, 1 offline, 1 reversible and 1 escalation", tiers)
 	}
 }
 

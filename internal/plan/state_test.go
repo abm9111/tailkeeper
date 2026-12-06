@@ -284,3 +284,222 @@ func TestSaveOnceReturnsThePlanThatIsAlreadyThere(t *testing.T) {
 		t.Errorf("the plan is unreadable after two saves: %v", err)
 	}
 }
+
+// A deny is a marker file in the plans directory, private like every file beside a
+// plan, so a restarted process still finds it.
+func TestMarkDeniedWritesAPrivateMarker(t *testing.T) {
+	s := storeAt(t)
+	p := planFor(t, "0123456789ab", "cli", "tailkeeper", at(t), at(t).Add(time.Hour))
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if s.Denied(p.ID) {
+		t.Fatal("a plan nobody denied is denied")
+	}
+	if err := s.MarkDenied(p.ID); err != nil {
+		t.Fatalf("MarkDenied: %v", err)
+	}
+	if !s.Denied(p.ID) {
+		t.Fatal("Denied is false after MarkDenied")
+	}
+	marker := filepath.Join(s.Dir, p.ID+".denied")
+	info, err := os.Lstat(marker)
+	if err != nil {
+		t.Fatalf("the marker is not at %s: %v", marker, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("the marker's mode is %v, want 0600", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(marker) //nolint:gosec // G304: the path is the test's own plans directory
+	if err != nil || string(data) != "denied\n" {
+		t.Errorf("the marker holds %q, %v, want \"denied\\n\"", data, err)
+	}
+	if !(Store{Dir: s.Dir}).Denied(p.ID) {
+		t.Error("a second store over the same directory does not see the marker")
+	}
+}
+
+// A second MarkDenied finds the marker and says nothing; an ID that is not 12
+// lowercase hexadecimal digits names no path and is plan_invalid.
+func TestMarkDeniedIsIdempotentAndRefusesAMalformedID(t *testing.T) {
+	s := storeAt(t)
+	if err := s.MarkDenied("0123456789ab"); err != nil {
+		t.Fatalf("first MarkDenied: %v", err)
+	}
+	if err := s.MarkDenied("0123456789ab"); err != nil {
+		t.Fatalf("second MarkDenied: %v", err)
+	}
+	for _, id := range []string{"", ".", "../0123456789ab", "0123456789AB", "0123456789a", "0123456789ab\n"} {
+		err := s.MarkDenied(id)
+		if e, ok := tkerr.As(err); !ok || e.Code != tkerr.PlanInvalid {
+			t.Errorf("MarkDenied(%q) = %v, want plan_invalid", id, err)
+		}
+		if s.Denied(id) {
+			t.Errorf("Denied(%q) is true", id)
+		}
+	}
+}
+
+// A denied plan is denied before it is used and before it is pending, and a
+// deny outranks an expiry: nobody applies a plan a person refused.
+func TestStateReportsDeniedAfterAResultAndBeforeUsed(t *testing.T) {
+	s := storeAt(t)
+	p := planFor(t, "0123456789ab", "cli", "tailkeeper", at(t).Add(-time.Hour), at(t).Add(time.Hour))
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUsed(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.State(p.ID); err != nil || st.Status != StatusUsed {
+		t.Fatalf("State of a used plan = %+v, %v, want used", st, err)
+	}
+	if err := s.MarkDenied(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.State(p.ID); err != nil || st.Status != StatusDenied {
+		t.Fatalf("State of a denied, used plan = %+v, %v, want denied", st, err)
+	}
+	expired := planFor(t, "0123456789ac", "cli", "tailkeeper", at(t).Add(-2*time.Hour), at(t).Add(-time.Hour))
+	if err := s.Save(expired); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDenied(expired.ID); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.State(expired.ID); err != nil || st.Status != StatusDenied {
+		t.Fatalf("State of a denied, expired plan = %+v, %v, want denied", st, err)
+	}
+}
+
+// A persisted result is what happened, so it wins over a marker: a plan that was
+// written is applied (or failed, or unknown) whatever else sits beside it.
+func TestStateResultWinsOverDenied(t *testing.T) {
+	s := storeAt(t)
+	p := planFor(t, "0123456789ab", "cli", "tailkeeper", at(t).Add(-time.Hour), at(t).Add(time.Hour))
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDenied(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveResult(p.ID, []Result{{Step: 0, Status: StatusApplied, HTTPStatus: 200}}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.State(p.ID); err != nil || st.Status != StatusApplied {
+		t.Fatalf("State = %+v, %v, want the persisted applied result", st, err)
+	}
+}
+
+// remove, which the sweep and Prune use, takes the denied marker with the plan's
+// other files; a marker left behind would outlive the plan it names.
+func TestRemoveDeletesTheDeniedMarker(t *testing.T) {
+	s := storeAt(t)
+	marker := func(id string) string { return filepath.Join(s.Dir, id+".denied") }
+	direct := planFor(t, "0123456789ab", "cli", "tailkeeper", at(t), at(t).Add(time.Hour))
+	if err := s.Save(direct); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDenied(direct.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.remove(direct.ID); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := os.Lstat(marker(direct.ID)); err == nil {
+		t.Error("remove left the denied marker")
+	}
+	// A save sweeps an expired plan with its marker.
+	swept := planFor(t, "0123456789ac", "cli", "tailkeeper", at(t).Add(-48*time.Hour), at(t).Add(-time.Hour))
+	if err := s.prepareDir(); err != nil {
+		t.Fatal(err)
+	}
+	if err := safefile.WritePrivate(s.path(swept.ID), sealedBytes(t, swept), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDenied(swept.ID); err != nil {
+		t.Fatal(err)
+	}
+	fresh := planFor(t, "0123456789ad", "cli", "tailkeeper", at(t), at(t).Add(time.Hour))
+	if err := s.Save(fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(marker(swept.ID)); err == nil {
+		t.Error("the sweep left the denied marker of an expired plan")
+	}
+	// Prune removes it too.
+	old := planFor(t, "0123456789ae", "cli", "tailkeeper", at(t).Add(-72*time.Hour), at(t).Add(-48*time.Hour))
+	if err := safefile.WritePrivate(s.path(old.ID), sealedBytes(t, old), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDenied(old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := s.Prune(at(t).Add(-24 * time.Hour)); err != nil || res.Plans != 1 {
+		t.Fatalf("Prune = %+v, %v, want one plan", res, err)
+	}
+	if _, err := os.Lstat(marker(old.ID)); err == nil {
+		t.Error("Prune left the denied marker")
+	}
+}
+
+// A plan a person denied waits for nothing, so it does not count toward the
+// requester's fifty.
+func TestADeniedPlanIsNotCountedAsPending(t *testing.T) {
+	s := storeAt(t)
+	for i := 0; i < MaxPendingPerRequester; i++ {
+		p := planFor(t, fmt.Sprintf("%012x", i), "mcp", "claude-code", at(t), at(t).Add(time.Hour))
+		if err := s.Save(p); err != nil {
+			t.Fatalf("plan %d: %v", i, err)
+		}
+	}
+	over := planFor(t, "0123456789ab", "mcp", "claude-code", at(t), at(t).Add(time.Hour))
+	if e, ok := tkerr.As(s.Save(over)); !ok || e.Code != tkerr.WriteLimitExceeded {
+		t.Fatalf("the fifty-first plan = %v, want write_limit_exceeded", e)
+	}
+	if err := s.MarkDenied(fmt.Sprintf("%012x", 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(over); err != nil {
+		t.Errorf("a plan was refused although one of the fifty was denied: %v", err)
+	}
+}
+
+// not_run and denied are plan states and audit statuses, never results: a result
+// that names one is unknown, as every status this format does not know is.
+func TestNotRunAndDeniedAreNeverResultStatuses(t *testing.T) {
+	if StatusNotRun != "not_run" || StatusDenied != "denied" {
+		t.Fatalf("StatusNotRun %q and StatusDenied %q are the audit spellings not_run and denied", StatusNotRun, StatusDenied)
+	}
+	for _, status := range []string{StatusNotRun, StatusDenied} {
+		if got := NormaliseStatus(status); got != StatusOutcomeUnknown {
+			t.Errorf("NormaliseStatus(%q) = %q, want outcome_unknown", status, got)
+		}
+		p := Plan{Results: []Result{{Status: status}}}
+		if got := AppliedStatus(p); got != StatusOutcomeUnknown {
+			t.Errorf("AppliedStatus of a %q result = %q, want outcome_unknown", status, got)
+		}
+	}
+}
+
+// A marker that cannot be written is an error the caller must see: the executor keeps
+// the claim then, because a deny that was not stored must not be forgotten.
+func TestMarkDeniedReportsAMarkerItCannotWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes a directory whose mode denies others")
+	}
+	s := storeAt(t)
+	if err := s.prepareDir(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(s.Dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(s.Dir, 0o700) })
+	if err := s.MarkDenied("0123456789ab"); err == nil {
+		t.Fatal("MarkDenied reported a marker it could not write")
+	}
+	if s.Denied("0123456789ab") {
+		t.Error("the plan reads denied without a marker")
+	}
+}

@@ -867,3 +867,56 @@ func TestApplyRefusesAnAllowedSignersFileOthersCanWrite(t *testing.T) {
 		t.Errorf("spawned %d children, want 0", spawned)
 	}
 }
+
+// A plan a person denied is refused on the SSH route too, before the signature beside it
+// is read: the signature does not undo the deny, the owner makes a new plan.
+func TestSSHRouteRefusesADeniedPlan(t *testing.T) {
+	cfg := testConfig(t)
+	st := testStore(t)
+	approvedPlan(t, cfg, st, true, []string{"tag:a"}, []string{"tag:b"})
+	if err := st.MarkDenied(touchIDPlanID); err != nil {
+		t.Fatal(err)
+	}
+	a := newStub(t, cfg)
+	spawned := 0
+	_, err := executor.ApplyWith(context.Background(), a, st, touchIDPlanID,
+		func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+			spawned++
+			return nil, nil, nil
+		})
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.ApprovalDenied {
+		t.Fatalf("err = %v, want approval_denied", err)
+	}
+	if spawned != 0 || a.intents != 0 {
+		t.Errorf("spawned %d children and recorded %d intents for a denied plan, want none", spawned, a.intents)
+	}
+	if st.Used(touchIDPlanID) {
+		t.Error("the refusal claimed the plan")
+	}
+}
+
+// A denied plan with no signature is approval_denied, not approval_required: the
+// refusal comes before the signature check, so the answer does not invite a signature.
+func TestApplyWithRefusesADeniedPlanBeforeTheSignatureCheck(t *testing.T) {
+	st := testStore(t)
+	approvedPlan(t, nil, st, false, []string{"tag:a"}, []string{"tag:b"})
+	if err := st.MarkDenied(touchIDPlanID); err != nil {
+		t.Fatal(err)
+	}
+	a := newStub(t, nil)
+	spawned := 0
+	_, err := executor.ApplyWith(context.Background(), a, st, touchIDPlanID,
+		func(context.Context, []string, string, []string) ([]byte, []byte, error) {
+			spawned++
+			return nil, nil, nil
+		})
+	if e, ok := tkerr.As(err); !ok || e.Code != tkerr.ApprovalDenied {
+		t.Fatalf("err = %v, want approval_denied", err)
+	}
+	if !strings.Contains(err.Error(), "make a new plan") {
+		t.Errorf("err = %v, want it to say to make a new plan", err)
+	}
+	if spawned != 0 || a.intents != 0 {
+		t.Errorf("spawned %d children and recorded %d intents, want none", spawned, a.intents)
+	}
+}

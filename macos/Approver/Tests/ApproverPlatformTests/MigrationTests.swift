@@ -914,6 +914,79 @@ final class MigrationTests: XCTestCase {
         XCTAssertEqual(moved.ledger, old.ledger, "the move lost the ledger")
     }
 
+    // Decision D1: Secure Enclave keys do not move with the epoch, so the moved
+    // state holds none of the previous epoch's public keys.
+    func testMoveClearsPublicKeys() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        var old = legacyState()
+        old.publicKeys = [
+            StoredPublicKey(keyClass: .passcode, x963: [UInt8(0x04)] + Array(repeating: 0x11, count: 64)),
+            StoredPublicKey(keyClass: .biometric, x963: [UInt8(0x04)] + Array(repeating: 0x22, count: 64)),
+        ]
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(old)
+        )
+
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        guard let movedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the state did not move to the current group")
+            return
+        }
+        let moved = try JSONDecoder().decode(HelperState.self, from: movedData)
+        XCTAssertEqual(moved.publicKeys, [], "the move carried keys that no longer exist")
+        XCTAssertFalse(moved.configured, "the moved state still claims a working setup")
+        XCTAssertEqual(moved.ledger, old.ledger, "the move lost the ledger")
+    }
+
+    // Decision D1: a merge keeps the keys of the state already in the current
+    // group, which belong to that group's own setup, and imports none from the
+    // previous epoch.
+    func testMergeKeepsTheCurrentKeysAndNotThePreviousOnes() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        var old = legacyState()
+        old.publicKeys = [StoredPublicKey(keyClass: .biometric, x963: [UInt8(0x04)] + Array(repeating: 0x11, count: 64))]
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: previousGroup,
+            data: try JSONEncoder().encode(old)
+        )
+        var kept = HelperState()
+        kept.configured = true
+        kept.publicKeys = [StoredPublicKey(keyClass: .passcode, x963: [UInt8(0x04)] + Array(repeating: 0x33, count: 64))]
+        keychain.seed(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup,
+            data: try JSONEncoder().encode(kept)
+        )
+
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+
+        guard let mergedData = keychain.data(
+            service: KeychainNames.stateService,
+            account: "state",
+            group: currentGroup
+        ) else {
+            XCTFail("the current state vanished")
+            return
+        }
+        let merged = try JSONDecoder().decode(HelperState.self, from: mergedData)
+        XCTAssertEqual(merged.publicKeys, kept.publicKeys, "the merge changed the current state's keys")
+    }
+
     // Review 1, M-7: the whole move runs inside one hold of the same file
     // lock a state update takes, so a concurrent settings change in another
     // process cannot interleave with the copies and deletes.

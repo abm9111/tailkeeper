@@ -4,15 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/abm9111/tailkeeper/internal/api"
+	"github.com/abm9111/tailkeeper/internal/approval"
 	"github.com/abm9111/tailkeeper/internal/executor"
 	"github.com/abm9111/tailkeeper/internal/plan"
 	"github.com/abm9111/tailkeeper/internal/platform"
@@ -22,12 +23,6 @@ import (
 
 // planTTL is how long a plan may be approved and applied (design §9.1).
 const planTTL = 24 * time.Hour
-
-// maxPlanTags is the most tags one plan may set: a device with more is not a
-// request this slice accepts.
-const maxPlanTags = 32
-
-var planTagRE = regexp.MustCompile(`^tag:[a-z0-9-]+$`)
 
 // DeviceSetTagsInput asks for one device's tag set to be replaced. Device is a
 // node ID: the child's write guard allows exactly that device's tag operation.
@@ -45,9 +40,22 @@ func (in DeviceSetTagsInput) Check() error {
 	return err
 }
 
-// normalizeTags sorts and dedupes tags, and refuses one of the wrong shape or a
-// set over the limit.
+// normalizeTags is cleanTags and the limit of a plan: at most plan.MaxTags tags.
 func normalizeTags(tags []string) ([]string, error) {
+	out, err := cleanTags(tags)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > plan.MaxTags {
+		return nil, validationf(fmt.Sprintf("a device may carry at most %d tags", plan.MaxTags))
+	}
+	return out, nil
+}
+
+// cleanTags sorts and dedupes tags, and refuses one of the wrong shape or one longer than
+// the helper's parser accepts (plan.MaxTagName). It sets no limit on how many there are:
+// a plan and a setup each have their own.
+func cleanTags(tags []string) ([]string, error) {
 	// The command line's --tags takes a comma-separated list as well as being
 	// repeatable; no valid tag holds a comma or a space.
 	var out []string
@@ -59,16 +67,12 @@ func normalizeTags(tags []string) ([]string, error) {
 		}
 	}
 	for _, tag := range out {
-		if !planTagRE.MatchString(tag) {
+		if !plan.ValidTag(tag) {
 			return nil, validationf("tags must look like tag:name, in lowercase")
 		}
 	}
 	sort.Strings(out)
-	out = slices.Compact(out)
-	if len(out) > maxPlanTags {
-		return nil, validationf(fmt.Sprintf("a device may carry at most %d tags", maxPlanTags))
-	}
-	return out, nil
+	return slices.Compact(out), nil
 }
 
 // tagProjection is the precondition's hash: SHA-256 of the canonical sorted tag
@@ -109,14 +113,31 @@ func userOwned(d deviceForPlan) bool {
 	return d.User != "tagged-devices"
 }
 
-// writeConfigured reports whether the named context has a write credential. A plan
-// whose context has none could never run, so the planner refuses to make one.
+// statusApprovalPending is the status of a plan whose approval window is open on the owner's
+// Mac, in plan_apply's answer and in plan_status's.
+const statusApprovalPending = "approval_pending"
+
+// writeConfigured reports whether the named context can reach a write: it has a write
+// credential, or the gate names a Touch ID approver that setup has pinned on a system that
+// runs the helper (ruling C2, R3-03). A plan whose context has neither could never run, so
+// the planner refuses to make one.
 func writeConfigured(env *registry.Env, contextName string) bool {
 	if env == nil || env.Config == nil {
 		return false
 	}
-	cctx, ok := env.Config.Config.Contexts[contextName]
-	return ok && cctx.Credentials.Write != nil
+	return env.Config.Config.WriteRoute(contextName, env.TouchID)
+}
+
+// noWriteRouteMessage is why a context has no write route: it has no write credential and no
+// Touch ID approver, or its approver cannot approve a plan here and the gap says what is
+// missing.
+func noWriteRouteMessage(env *registry.Env) string {
+	if env != nil && env.Config != nil {
+		if gap := env.Config.Config.Gate.ApproverGap(env.TouchID); gap != "" {
+			return "the Touch ID approver cannot approve a plan here (" + gap + ") and the selected context has no write credential, so it cannot build a plan that will run"
+		}
+	}
+	return "the selected context has no write credential and no Touch ID approver, so it cannot build a plan that will run"
 }
 
 // planStore is the plans directory of the loaded configuration.
@@ -163,8 +184,8 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 	}
 	if !writeConfigured(env, ctxName) {
 		return registry.PlanReceipt{}, tkerr.New(tkerr.CredentialClassDisabled,
-			"the selected context has no write credential, so it cannot build a plan that will run",
-			"configure the context's write provider as exec or oidc")
+			noWriteRouteMessage(env),
+			"configure the context's write provider as exec or oidc, or on a Mac set up the Touch ID approver with setup_writes")
 	}
 	desired, err := normalizeTags(in.Tags)
 	if err != nil {
@@ -192,7 +213,7 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 		if err != nil {
 			return registry.PlanReceipt{}, err
 		}
-		return receipt(existing), nil
+		return receipt(env, existing), nil
 	}
 	// A concurrent identical call may have written the same plan between the check and
 	// the save: SaveOnce returns that plan, the idempotent answer a retry expects
@@ -201,11 +222,22 @@ func deviceSetTags(ctx context.Context, env *registry.Env, in DeviceSetTagsInput
 	if err != nil {
 		return registry.PlanReceipt{}, err
 	}
-	return receipt(saved), nil
+	return receipt(env, saved), nil
 }
 
-// checkTagChange refuses what cannot make a valid plan (design §5.2).
+// checkTagChange refuses what cannot make a valid plan (design §5.2). A device that
+// carries a tag the helper's parser refuses (plan.ValidTag: too long, upper case, an
+// underscore, no prefix, an empty name) has no plan the helper could read, because the
+// tag sits in the plan's pre-image: the planner says so before it seals anything, and
+// never repeats a tag it took from the tailnet.
 func checkTagChange(desired, current []string) error {
+	for _, tag := range current {
+		if !plan.ValidTag(tag) {
+			return tkerr.New(tkerr.ValidationFailed,
+				"the device carries a tag tailkeeper cannot approve a change to",
+				"make the change in the admin console; tailkeeper approves tags that are tag: and 1 to 64 characters of a-z, 0-9 or -")
+		}
+	}
 	switch {
 	case len(desired) == 0 && len(current) > 0:
 		return validationf("tags cannot be empty on a tagged device: Tailscale cannot give the device back to its user")
@@ -288,8 +320,21 @@ func tagPlan(ctx context.Context, env *registry.Env, device string, desired, cur
 	return p, nil
 }
 
+// approveVia says how the plan with this ID is approved. When the gate names the Touch ID
+// helper and no signer list is configured, plan_apply opens the helper's window and the
+// command line does the same; otherwise the owner signs on the command line and applies.
+func approveVia(env *registry.Env, id string) []string {
+	if env != nil && env.Config != nil {
+		g := env.Config.Config.Gate
+		if _, ok := g.TouchID(); ok && g.AllowedSigners == "" {
+			return []string{"plan_apply " + id, "tailkeeper plan apply " + id}
+		}
+	}
+	return []string{"tailkeeper plan sign " + id, "tailkeeper plan apply " + id}
+}
+
 // receipt is the plan-gated tool's answer: what to approve, and how.
-func receipt(p plan.Plan) registry.PlanReceipt {
+func receipt(env *registry.Env, p plan.Plan) registry.PlanReceipt {
 	return registry.PlanReceipt{
 		Status:        "approval_required",
 		PlanID:        p.ID,
@@ -297,7 +342,7 @@ func receipt(p plan.Plan) registry.PlanReceipt {
 		Expires:       p.Expires.UTC().Format(time.RFC3339),
 		EffectiveTier: p.EffectiveTier,
 		Summary:       p.Steps[0].Summary,
-		ApproveVia:    []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID},
+		ApproveVia:    approveVia(env, p.ID),
 	}
 }
 
@@ -331,7 +376,7 @@ func planTools() []registry.Tool {
 		}, deviceSetTags),
 		registry.Define(registry.Meta{
 			Name: "plan_status", Area: "plan", Verb: "status",
-			Summary:    "Show a plan's status without running it.",
+			Summary:    "Show a plan's status without running it; approval_pending means the approval window is open on the owner's Mac.",
 			Tier:       registry.TierLocal,
 			Stage:      registry.StageGA,
 			Credential: registry.CredNone,
@@ -339,7 +384,7 @@ func planTools() []registry.Tool {
 		}, planStatus),
 		registry.Define(registry.Meta{
 			Name: "plan_apply", Area: "plan", Verb: "apply",
-			Summary:    "Run an approved plan after re-checking the gate; returns the plan's status (applied, failed or outcome_unknown) and its results.",
+			Summary:    "Run an approved plan after re-checking the gate; returns the plan's status (applied, failed, outcome_unknown or approval_pending) and its results.",
 			Tier:       registry.TierEscalation,
 			Stage:      registry.StageGA,
 			Credential: registry.CredWrite,
@@ -356,18 +401,35 @@ type PlanApplyInput struct {
 	PlanID string `json:"planId" jsonschema:"the approved plan's ID"`
 }
 
-// PlanApplyOutput says what the plan's step did.
+// PlanApplyOutput says what the plan's step did, or that the approval window is still open.
 type PlanApplyOutput struct {
 	PlanID  string        `json:"planId"`
-	Status  string        `json:"status" jsonschema:"applied, failed or outcome_unknown"`
+	Status  string        `json:"status" jsonschema:"applied, failed, outcome_unknown or approval_pending"`
 	Results []plan.Result `json:"results"`
+	Message string        `json:"message,omitempty" jsonschema:"what to do next, when the status is approval_pending"`
 }
+
+// approvalPendingMessage is what an agent that is told approval_pending needs to hear: the
+// window is open, plan_status tells the outcome, a second plan_apply is for a plan whose
+// status is plain pending again, and cancelling a plan_apply closes nothing the agent can
+// reach. This call has answered, so by MCP's rules a cancel for it is ignored; a later
+// plan_apply joins the window the first call opened and leaves it when it is cancelled. Only
+// the server shutting down closes the window early, besides the owner and the helper's bound.
+const approvalPendingMessage = "The approval window is open on the owner's Mac. Call plan_status to see the outcome; " +
+	"do not call plan_apply again unless the status is pending. " +
+	"Cancelling this call does not close the window, and neither does cancelling a later plan_apply call for the same plan: " +
+	"the owner answers it, the helper closes it after 15 minutes, or it closes when this server shuts down."
 
 func planApply(ctx context.Context, env *registry.Env, in PlanApplyInput) (PlanApplyOutput, error) {
 	if env.ApplyPlan == nil {
 		return PlanApplyOutput{}, tkerr.New(tkerr.Internal, "this surface cannot apply plans", "run the plan with `tailkeeper plan apply`")
 	}
 	p, err := env.ApplyPlan(ctx, in.PlanID)
+	if errors.Is(err, approval.ErrPending) {
+		// The person has not answered yet. The window stays open and the session goes on:
+		// this is no failure, and plan_status says how it ends.
+		return PlanApplyOutput{PlanID: in.PlanID, Status: statusApprovalPending, Results: []plan.Result{}, Message: approvalPendingMessage}, nil
+	}
 	if err != nil {
 		// A result exists even when an error is joined (the result line could not be
 		// written), and it is what says whether the change landed.
@@ -388,18 +450,41 @@ type PlanStatusInput struct {
 // arguments.
 type PlanStatusOutput struct {
 	PlanID        string   `json:"planId"`
-	Status        string   `json:"status" jsonschema:"pending, applied, failed, outcome_unknown, expired or used"`
+	Status        string   `json:"status" jsonschema:"pending, approval_pending, applied, failed, outcome_unknown, denied, expired or used"`
 	EffectiveTier string   `json:"effectiveTier,omitempty"`
 	Summary       string   `json:"summary,omitempty" tk:"untrusted"`
 	Digest        string   `json:"digest,omitempty"`
 	Expires       string   `json:"expires,omitempty"`
 	ApproveVia    []string `json:"approveVia,omitempty"`
+	LastAttempt   string   `json:"lastAttempt,omitempty" jsonschema:"how the last approval of this plan failed, while the plan is pending again"`
+}
+
+// describePlan fills the fields that say which change a plan makes.
+func describePlan(out *PlanStatusOutput, p plan.Plan) {
+	out.EffectiveTier, out.Digest = p.EffectiveTier, p.Digest
+	out.Expires = p.Expires.UTC().Format(time.RFC3339)
+	if len(p.Steps) > 0 {
+		out.Summary = p.Steps[0].Summary
+	}
 }
 
 func planStatus(_ context.Context, env *registry.Env, in PlanStatusInput) (PlanStatusOutput, error) {
 	st, err := planStore(env)
 	if err != nil {
 		return PlanStatusOutput{}, err
+	}
+	var attempt registry.ApprovalStatus
+	if env.ApprovalStatus != nil {
+		attempt, _ = env.ApprovalStatus(in.PlanID)
+	}
+	if attempt.Pending {
+		// The window is open, so the store calls the plan used (it is claimed). The plan
+		// file says which change is waiting; a file that cannot be read leaves the status.
+		out := PlanStatusOutput{PlanID: in.PlanID, Status: statusApprovalPending}
+		if p, err := st.Load(in.PlanID); err == nil {
+			describePlan(&out, p)
+		}
+		return out, nil
 	}
 	state, err := st.State(in.PlanID)
 	if err != nil {
@@ -409,12 +494,8 @@ func planStatus(_ context.Context, env *registry.Env, in PlanStatusInput) (PlanS
 	if state.Status != plan.StatusPending {
 		return out, nil
 	}
-	p := state.Plan
-	out.EffectiveTier, out.Digest = p.EffectiveTier, p.Digest
-	out.Expires = p.Expires.UTC().Format(time.RFC3339)
-	if len(p.Steps) > 0 {
-		out.Summary = p.Steps[0].Summary
-	}
-	out.ApproveVia = []string{"tailkeeper plan sign " + p.ID, "tailkeeper plan apply " + p.ID}
+	describePlan(&out, state.Plan)
+	out.ApproveVia = approveVia(env, state.Plan.ID)
+	out.LastAttempt = attempt.LastAttempt
 	return out, nil
 }
