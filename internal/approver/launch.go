@@ -7,7 +7,7 @@ package approver
 import (
 	"context"
 	"net"
-	"path/filepath"
+	posixpath "path"
 	"sync"
 )
 
@@ -80,7 +80,7 @@ type LauncherFactory func(helperPath, teamID string) Launcher
 
 // ExecutablePath is the helper's executable inside its bundle.
 func ExecutablePath(helperPath string) string {
-	return filepath.Join(helperPath, "Contents", "MacOS", "approver")
+	return posixpath.Join(helperPath, "Contents", "MacOS", "approver")
 }
 
 // ExitReason says in a few words why the helper exits with code before it has said

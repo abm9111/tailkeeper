@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"path/filepath"
+	posixpath "path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -159,7 +159,7 @@ func checkTarget(ctx context.Context, verifyArgs, flagsArgs []string, want Expec
 // checkBundlePath refuses a helper path codesign could misread: a relative path
 // depends on the working directory, and one that begins with a dash is an option.
 func checkBundlePath(path string) error {
-	if strings.HasPrefix(path, "-") || !filepath.IsAbs(path) {
+	if strings.HasPrefix(path, "-") || !posixpath.IsAbs(path) {
 		return tkerr.New(tkerr.ConfigInvalid,
 			"the Touch ID helper's path "+strconv.Quote(sanitize.String(path, 200))+" is not an absolute path",
 			"set the helper's path in the gate.approver configuration to an absolute path")
