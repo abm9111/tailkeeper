@@ -75,7 +75,7 @@ type Hello struct {
 
 // peerGone reports a write error a peer that already answered and closed causes.
 func peerGone(err error) bool {
-	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) ||
+	return errors.Is(err, syscall.EPIPE) || connReset(err) ||
 		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)
 }
 
@@ -91,11 +91,12 @@ func sendFrame(conn net.Conn, f Frame, within time.Duration) error {
 }
 
 // readFailure turns the two ways a helper goes quiet into an approval_denied with
-// its own message: it closed (EOF) or it did not answer in time. Any other
+// its own message: it closed (EOF, or a reset when Go wrote to it after it closed)
+// or it did not answer in time. Any other
 // failure, including a frame that ends inside its length, stays a wire error.
 func readFailure(err error, closed, late string) error {
 	switch {
-	case errors.Is(err, io.EOF):
+	case errors.Is(err, io.EOF), connReset(err):
 		return tkerr.Wrap(tkerr.ApprovalDenied, err, closed, helperCheckHint)
 	case errors.Is(err, os.ErrDeadlineExceeded):
 		return tkerr.Wrap(tkerr.ApprovalDenied, err, late, helperCheckHint)
