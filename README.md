@@ -20,7 +20,7 @@ See [security coverage](docs/security/coverage.md) for evidence and deployment l
 
 Tailkeeper lets you inspect your Tailscale network from the command line or an MCP client. For example, after setup, ask your assistant to list your tailnet's devices. Tailkeeper reads by default: apart from the credential's token request, its requests other than GET ask Tailscale to validate a policy, which changes nothing (see the status line above). The one exception is a plan you signed: `device_set_tags` sends one tag write. Review the privacy limits above and below before connecting an agent.
 
-1. **Install.** With Go 1.27.4 or later, run:
+1. **Install.** With Go 1.27.5 or later, run:
 
    ```sh
    go install github.com/abm9111/tailkeeper/cmd/tailkeeper@latest
@@ -55,7 +55,7 @@ From 0.7.0 each release also ships a universal macOS MCP bundle (`tailkeeper_<ve
 
 On Windows the archive is a `.zip`, and the Windows build differs: it has no `exec` provider (start tailkeeper under your secret manager's run command and use the `env` provider), it does not check the owner or permissions of the configuration and credential files (`tailkeeper doctor` warns), and it cannot rotate the audit log. The audit log has no lock between processes there, so two tailkeeper processes writing at the same moment can break its chain. [docs/windows.md](docs/windows.md) lists every difference and the tests that do not run on Windows.
 
-With Go 1.27.4 or later, `go install github.com/abm9111/tailkeeper/cmd/tailkeeper@latest` also works; that binary reports `tailkeeper dev` instead of its version, and it is built on your machine rather than by the release workflow, so the checks below do not apply to it.
+With Go 1.27.5 or later, `go install github.com/abm9111/tailkeeper/cmd/tailkeeper@latest` also works; that binary reports `tailkeeper dev` instead of its version, and it is built on your machine rather than by the release workflow, so the checks below do not apply to it.
 
 From a clone, `make install` runs the gate (`make verify`), then installs the binary as `~/.local/bin/tailkeeper` (set `BINDIR` to change the directory). It refuses uncommitted changes, so `tailkeeper version` always names a commit. Point MCP hosts at the installed binary, not at `bin/tailkeeper`: `make build` rewrites `bin/` on whatever branch is checked out.
 
