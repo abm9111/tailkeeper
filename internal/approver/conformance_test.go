@@ -43,7 +43,7 @@ var corpusDir = filepath.Join("testdata", "conformance")
 const (
 	corpusDevice    = "nAAAA11CNTRL"
 	corpusTailnet   = "T1234CNTRL"
-	corpusVersion   = 6
+	corpusVersion   = 9
 	minCorpusFiles  = 80
 	frameWrapper    = 26 // {"body":"…","kind":"hello"} around a body of one string
 	hostileCaseName = "plans/valid-hostile-controls.json"
@@ -68,6 +68,23 @@ var corpusReasons = map[string]bool{
 	"unknown_kind":     true,
 	"unsupported_tool": true,
 	"wrong_kind":       true,
+}
+
+// setupRefusals are the fourteen refusal names that joined the closed set in
+// corpus version 7 (ruling C9), in the order approver.Refusals lists them after
+// presence_unavailable. Each has an accepted result body, so a build that drops
+// a name from either side's closed set fails a named file.
+var setupRefusals = []string{
+	"bad_paste", "not_authenticated", "over_scoped", "scope_missing",
+	"wrong_scope", "token_failed", "store_failed", "keys_failed",
+	"test_denied", "proof_failed", "already_configured", "in_progress",
+	"cancelled", "undo_incomplete",
+}
+
+// refusalBodyName is the corpus name of the accepted result body that refuses
+// under name: the name in kebab case after result-valid-refused.
+func refusalBodyName(name string) string {
+	return "result-valid-refused-" + strings.ReplaceAll(name, "_", "-")
 }
 
 // corpusCase is one file of the corpus and what both parsers must do with it.
@@ -273,6 +290,13 @@ func planCases(t *testing.T) map[string]corpusCase {
 			effects: []string{"access_revoke"},
 			current: []string{"tag:a", "tag:b"}, desired: []string{},
 		},
+		{
+			name: "valid-tag-64", id: "00000000000c", context: "prod",
+			summary: "Set tags on device " + corpusDevice + " to a tag of 64 characters",
+			undo:    "restore_pre_image", tier: "escalation",
+			effects: []string{"access_grant"},
+			current: []string{"tag:a"}, desired: []string{"tag:" + strings.Repeat("a", plan.MaxTagName)},
+		},
 	}
 	for _, c := range valid {
 		p := corpusPlan(t, c.id, c.context, c.summary, c.undo, c.tier, c.effects, c.current, c.desired, c.flags)
@@ -290,6 +314,21 @@ func planCases(t *testing.T) map[string]corpusCase {
 		digest:     widening.Digest,
 		projection: widening.Steps[0].Precondition.Value,
 	}
+	// A tag of 65 characters is canonical, sealed and loadable by the plan store,
+	// and refused by the stored-plan check on the Go side and by the helper's
+	// parser on the Swift side, both as bad_field (ruling C10).
+	tooLong := corpusPlan(t, "00000000000d", "prod",
+		"Set tags on device "+corpusDevice+" to a tag of 65 characters", "restore_pre_image", "escalation",
+		[]string{"access_grant"}, []string{"tag:a"}, []string{"tag:" + strings.Repeat("a", plan.MaxTagName+1)}, nil)
+	cases["plans/bad-tag-65.json"] = corpusCase{accept: false, data: sealed(t, tooLong), reason: "bad_field"}
+	// The helper's parser reads the pre-image, the tags the device carries, with the
+	// rules it reads the tags the plan sets (plan review R2-1): a plan that removes a
+	// tag of 65 characters is refused as bad_field by the stored-plan check and by the
+	// parser, though every tag it sets is valid.
+	longPreImage := corpusPlan(t, "00000000000e", "prod",
+		"Set tags on device "+corpusDevice+" to tag:a", "restore_pre_image", "reversible",
+		[]string{"access_revoke"}, []string{"tag:a", "tag:" + strings.Repeat("a", plan.MaxTagName+1)}, []string{"tag:a"}, nil)
+	cases["plans/pre-image-tag-65.json"] = corpusCase{accept: false, data: sealed(t, longPreImage), reason: "bad_field"}
 	return cases
 }
 
@@ -529,6 +568,10 @@ func bodyCases(t *testing.T) map[string]corpusCase {
 	addBody(t, cases, "result-valid", approver.KindResult, validResult, true, "")
 	addBody(t, cases, "result-valid-refused", approver.KindResult,
 		approver.ResultBody{Outcome: "refused", Refusal: "busy"}, true, "")
+	for _, name := range setupRefusals {
+		addBody(t, cases, refusalBodyName(name), approver.KindResult,
+			approver.ResultBody{Outcome: "refused", Refusal: name}, true, "")
+	}
 	addBody(t, cases, "result-not-run-signed", approver.KindResult,
 		approver.ResultBody{KeyClass: keyClassPointer(approver.Biometric), Outcome: "not_run", Signature: []byte("sig")},
 		true, "")
@@ -820,8 +863,9 @@ func validPlanID(id string) bool {
 }
 
 // loadSealedPlan runs a plan file through the production store: the strict
-// decoder, the canonical-bytes check, the digest check and the version check.
-// The clock is fixed before the plan's expiry so expiry decides nothing here.
+// decoder, the canonical-bytes check, the digest check and the version check,
+// and then the stored-plan tag check the executor makes before a launch. The
+// clock is fixed before the plan's expiry so expiry decides nothing here.
 func loadSealedPlan(t *testing.T, data []byte) (plan.Plan, error) {
 	t.Helper()
 	var head struct {
@@ -839,7 +883,14 @@ func loadSealedPlan(t *testing.T, data []byte) (plan.Plan, error) {
 		t.Fatalf("write plan copy: %v", err)
 	}
 	store := plan.Store{Dir: dir, Now: func() time.Time { return corpusCreated.Add(time.Minute) }}
-	return store.Load(head.ID)
+	p, err := store.Load(head.ID)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	if err := executor.CheckPlanTags(p); err != nil {
+		return plan.Plan{}, err
+	}
+	return p, nil
 }
 
 // readManifest reads the committed manifest from disk.
@@ -1051,6 +1102,78 @@ func TestCorpusHoldsTheHostileCharacters(t *testing.T) {
 	}
 }
 
+// TestCorpusHoldsTheTagEdges proves the two tag plans sit on the edge the
+// ruling names: one tag of exactly 64 name characters is accepted and one of 65
+// is refused. Both sides parse the files, so a regeneration that moved the edge
+// would otherwise move it for both generators at once.
+func TestCorpusHoldsTheTagEdges(t *testing.T) {
+	for _, c := range []struct {
+		file   string
+		length int
+	}{
+		{"plans/valid-tag-64.json", 64},
+		{"plans/bad-tag-65.json", 65},
+	} {
+		var p plan.Plan
+		if err := json.Unmarshal(readCorpusFile(t, c.file), &p); err != nil {
+			t.Fatalf("decode %s: %v", c.file, err)
+		}
+		if len(p.Steps) != 1 {
+			t.Fatalf("%s has %d steps, want one", c.file, len(p.Steps))
+		}
+		var args struct {
+			Tags []string `json:"tags"`
+		}
+		if err := json.Unmarshal(p.Steps[0].Args, &args); err != nil {
+			t.Fatalf("decode the arguments of %s: %v", c.file, err)
+		}
+		if len(args.Tags) != 1 || len(args.Tags[0]) != len("tag:")+c.length {
+			t.Errorf("%s sets %v, want one tag of exactly %d name characters", c.file, args.Tags, c.length)
+		}
+	}
+}
+
+// TestCorpusHoldsThePreImageTagEdge proves the pre-image plan is refused for the tag
+// it removes and for nothing else: the tags it sets are valid, and exactly one tag of
+// its pre-image is 65 name characters. A regeneration that moved the long tag into
+// the arguments would leave the file refused and the pre-image unchecked.
+func TestCorpusHoldsThePreImageTagEdge(t *testing.T) {
+	const file = "plans/pre-image-tag-65.json"
+	var p plan.Plan
+	if err := json.Unmarshal(readCorpusFile(t, file), &p); err != nil {
+		t.Fatalf("decode %s: %v", file, err)
+	}
+	if len(p.Steps) != 1 {
+		t.Fatalf("%s has %d steps, want one", file, len(p.Steps))
+	}
+	var args struct {
+		Tags []string `json:"tags"`
+	}
+	if err := json.Unmarshal(p.Steps[0].Args, &args); err != nil {
+		t.Fatalf("decode the arguments of %s: %v", file, err)
+	}
+	for _, tag := range args.Tags {
+		if !plan.ValidTag(tag) {
+			t.Errorf("%s sets a tag that is not valid: the file must be refused for its pre-image alone", file)
+		}
+	}
+	var preImage []string
+	if err := json.Unmarshal(p.Steps[0].PreImage, &preImage); err != nil {
+		t.Fatalf("decode the pre-image of %s: %v", file, err)
+	}
+	long := 0
+	for _, tag := range preImage {
+		if len(tag) == len("tag:")+plan.MaxTagName+1 {
+			long++
+		} else if !plan.ValidTag(tag) {
+			t.Errorf("the pre-image of %s holds a tag that is not valid for another reason", file)
+		}
+	}
+	if long != 1 {
+		t.Errorf("the pre-image of %s holds %d tags of 65 name characters, want exactly one", file, long)
+	}
+}
+
 // TestCorpusReasonsAreSpecific proves each refused file shows the defect its
 // reason names: a file refused as unknown_key is canonical and carries a key the
 // schema does not have, a duplicate_key file carries the same key twice, and so
@@ -1160,6 +1283,9 @@ func TestConformanceBodies(t *testing.T) {
 		"bodies/setup-valid.bin":                        false,
 		"bodies/setup-wrong-kind.bin":                   false,
 		"bodies/setup-zero-epoch.bin":                   false,
+	}
+	for _, name := range setupRefusals {
+		required["bodies/"+refusalBodyName(name)+".bin"] = false
 	}
 	checked := 0
 	for _, entry := range manifest.Files {
@@ -1394,10 +1520,20 @@ func planReasonHolds(data []byte, reason string) bool {
 			if err := json.Unmarshal(data, &head); err != nil {
 				return false
 			}
-			return head.Version != plan.Version
+			return head.Version != plan.Version || carriesRefusedTag(data)
 		}
 	}
 	return false
+}
+
+// carriesRefusedTag reports whether a plan file's first step sets a tag the
+// stored-plan check refuses: the defect plans/bad-tag-65.json shows.
+func carriesRefusedTag(data []byte) bool {
+	var p plan.Plan
+	if err := json.Unmarshal(data, &p); err != nil {
+		return false
+	}
+	return executor.CheckPlanTags(p) != nil
 }
 
 // frameReasonHolds reports whether a frame shows the named defect.

@@ -19,6 +19,10 @@ private func ledgerEntry(
     )
 }
 
+private func publicKeyBytes(_ seed: UInt8) -> [UInt8] {
+    [UInt8(0x04)] + (0..<64).map { UInt8(truncatingIfNeeded: Int(seed) + $0) }
+}
+
 final class LedgerTests: XCTestCase {
     func testUsedPlanRefused() throws {
         var state = HelperState()
@@ -226,5 +230,77 @@ final class LedgerTests: XCTestCase {
         let stateData = try JSONEncoder().encode(state)
         XCTAssertEqual(try JSONDecoder().decode(HelperState.self, from: stateData), state)
         XCTAssertTrue(String(decoding: stateData, as: UTF8.self).contains("\"passwordAsPresence\":true"))
+    }
+
+    // Decision D1: a Keychain blob written before the helper kept its public
+    // keys has no publicKeys member and must keep loading, with no keys; the
+    // member is written from then on, even when empty.
+    func testOldBlobWithoutPublicKeysDecodesEmpty() throws {
+        let stateJSON = #"""
+        {"configured":true,"highestEpoch":0,"killSwitch":false,"ledger":[],"limits":{"popups":[]},"passwordAsPresence":false}
+        """#
+        let state = try JSONDecoder().decode(HelperState.self, from: Data(stateJSON.utf8))
+        XCTAssertTrue(state.configured)
+        XCTAssertEqual(state.publicKeys, [], "an old blob decoded with keys it never held")
+        let written = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+        XCTAssertTrue(
+            written.contains("\"publicKeys\":[]"),
+            "the member is always written, so a reader never guesses what its absence means"
+        )
+    }
+
+    // Decision D1: the keys survive a round trip as {"class":..., "x963":
+    // base64}, in the order they were stored.
+    func testPublicKeysRoundTrip() throws {
+        let passcodeBytes = publicKeyBytes(1)
+        let biometricBytes = publicKeyBytes(2)
+        var state = HelperState()
+        state.publicKeys = [
+            StoredPublicKey(keyClass: .passcode, x963: passcodeBytes),
+            StoredPublicKey(keyClass: .biometric, x963: biometricBytes),
+        ]
+        let data = try JSONEncoder().encode(state)
+        let decoded = try JSONDecoder().decode(HelperState.self, from: data)
+        XCTAssertEqual(decoded, state)
+        XCTAssertEqual(decoded.publicKeys.map(\.keyClass), [.passcode, .biometric])
+        XCTAssertEqual(decoded.publicKeys.map(\.x963), [passcodeBytes, biometricBytes])
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(text.contains("\"class\":\"passcode\""))
+        XCTAssertTrue(text.contains("\"class\":\"biometric\""))
+        XCTAssertTrue(
+            text.contains("\"x963\":\"" + Data(passcodeBytes).base64EncodedString() + "\""),
+            "the key bytes are not stored as base64"
+        )
+
+        let literal = #"{"class":"biometric","x963":"BAQ="}"#
+        let stored = try JSONDecoder().decode(StoredPublicKey.self, from: Data(literal.utf8))
+        XCTAssertEqual(stored, StoredPublicKey(keyClass: .biometric, x963: [4, 4]))
+    }
+
+    // Decision D1: the stored keys fail closed. A class this build does not
+    // know, bytes that are not base64 and a missing or mistyped member refuse,
+    // so a blob this build cannot read is never read as "some other key".
+    func testStoredPublicKeyRefusesWrongShapes() throws {
+        let wrong = [
+            #"{"class":"other","x963":"BAQ="}"#,
+            #"{"class":"passcode","x963":"!!not base64!!"}"#,
+            #"{"class":"passcode","x963":12}"#,
+            #"{"class":"passcode"}"#,
+            #"{"x963":"BAQ="}"#,
+        ]
+        for json in wrong {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(StoredPublicKey.self, from: Data(json.utf8)),
+                "the stored key accepted \(json)"
+            )
+        }
+    }
+
+    // Decision D1: Remove forgets the keys with the rest of the configuration.
+    func testTombstoneClearsThePublicKeys() {
+        var state = HelperState()
+        state.publicKeys = [StoredPublicKey(keyClass: .biometric, x963: publicKeyBytes(3))]
+        state.tombstone()
+        XCTAssertEqual(state.publicKeys, [], "a tombstone kept the public keys of the removed helper")
     }
 }

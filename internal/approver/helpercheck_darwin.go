@@ -18,6 +18,24 @@ func CheckHelper(ctx context.Context, pid int, want Expect, run Runner) error {
 	return checkHelper(ctx, pid, want, run)
 }
 
+// CheckBundle verifies the helper app at path without running it: its signature
+// must satisfy the Developer ID requirement for teamID and HelperIdentifier, the
+// verification is strict, and the hardened runtime is required. Doctor and setup
+// use it; the live helper is checked by pid with CheckHelper.
+func CheckBundle(ctx context.Context, path, teamID string) error {
+	requirement, err := HelperRequirement(teamID, HelperIdentifier)
+	if err != nil {
+		return err
+	}
+	return checkBundle(ctx, path, Expect{Requirement: requirement}, ExecRunner)
+}
+
+// TeamIDOf reads the Team ID the helper app at path was signed with, for setup to
+// pin on first use.
+func TeamIDOf(ctx context.Context, path string) (string, error) {
+	return readTeamID(ctx, path, ExecRunner)
+}
+
 // ExecRunner runs one code-signing command with an empty environment and an
 // absolute path, so the check cannot be redirected by PATH or DYLD_* variables.
 // A command that ran and exited non-zero is not a runner error: its exit code

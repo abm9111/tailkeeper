@@ -81,6 +81,10 @@ public enum Refusal: Error, Equatable {
     /// "raised"; a lowered floor refuses under it too. The wire carries it as
     /// presence_unavailable; Go has no separate name for it.
     case tierFloorRaised
+    /// A setup step the helper refused (ruling C9). The wire carries each
+    /// SetupRefusal under its own name, so Go can say which step failed; the
+    /// names are Messages.setupRefusalName.
+    case setup(SetupRefusal)
 }
 
 /// The decision and its outright refusals.

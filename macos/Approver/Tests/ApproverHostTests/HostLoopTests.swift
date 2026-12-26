@@ -42,6 +42,46 @@ private struct StaticRunner: ApprovalRunner {
     }
 }
 
+/// StaticKeys stands in for the helper's saved keys: the provider hands back
+/// exactly what the test gives it.
+private struct StaticKeys: PublicKeysProvider {
+    let keys: [(KeyClass, [UInt8])]
+
+    func publicKeys() async -> [(KeyClass, [UInt8])] {
+        keys
+    }
+}
+
+/// staticKeys is the minimum an approve launch holds: one passcode key whose
+/// point is on the curve, so the peer can decode the frame it is sent.
+private func staticKeys() -> StaticKeys {
+    StaticKeys(keys: [(.passcode, Array(P256.Signing.PrivateKey().publicKey.x963Representation))])
+}
+
+/// RecordingRunner counts the sessions the host started, so a test can prove
+/// that none ran.
+private actor RecordingRunner: ApprovalRunner {
+    private var runs = 0
+
+    func run(
+        sealed: [UInt8],
+        explainerModelled: Bool,
+        minAssurance: Assurance,
+        peerEpoch: Int
+    ) async -> ApprovalResult {
+        _ = sealed
+        _ = explainerModelled
+        _ = minAssurance
+        _ = peerEpoch
+        runs += 1
+        return ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
+    }
+
+    func runCount() -> Int {
+        runs
+    }
+}
+
 /// BlockingRunner stands in for the approval session: it stays suspended until
 /// the host cancels its task, then reports notRun the way the reviewer's
 /// .cancelled answer does.
@@ -205,14 +245,22 @@ private func handshake(_ peer: FrameChannel, epoch: Int = 1) throws {
     XCTAssertEqual(answer, Messages.hello(epoch: epoch))
 }
 
+/// approveHandshake is an approve launch's opening: hello both ways, then the
+/// public_keys frame the helper writes before it reads the plan (decision D1).
+@discardableResult
+private func approveHandshake(_ peer: FrameChannel, epoch: Int = 1) throws -> [(KeyClass, [UInt8])] {
+    try handshake(peer, epoch: epoch)
+    return try Messages.decodePublicKeys(try peer.read(timeout: 1))
+}
+
 final class HostLoopTests: XCTestCase {
     func testHelloThenApproveWritesOneResult() async throws {
         let (host, peer) = try hostPair()
         let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
         let result = ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
-        async let code = loop.approve(with: StaticRunner(result: result))
+        async let code = loop.approve(with: StaticRunner(result: result), keys: staticKeys())
 
-        try handshake(peer)
+        try approveHandshake(peer)
         try peer.write(Messages.approve(approveBody()), timeout: 1)
         let reply = try peer.read(timeout: 1)
         let decoded = try Messages.decodeResult(reply)
@@ -226,7 +274,7 @@ final class HostLoopTests: XCTestCase {
             _ = try peer.read(timeout: 0.2)
             XCTFail("the host wrote a second frame")
         } catch {
-            XCTAssertEqual(error as? ChannelError, .timeout, "the host sent more than one result")
+            XCTAssertEqual(error, .timeout, "the host sent more than one result")
         }
     }
 
@@ -235,14 +283,14 @@ final class HostLoopTests: XCTestCase {
         let loop = HostLoop(channel: host, epoch: 2, timeout: 1)
         async let code = loop.approve(with: StaticRunner(
             result: ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
-        ))
+        ), keys: staticKeys())
         try peer.write(Messages.hello(epoch: 1), timeout: 1)
         let exitCode = await code
         XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode)
         do {
             let reply = try peer.read(timeout: 0.2)
             XCTFail("the host answered an old peer's hello: \(reply)")
-        } catch let error as ChannelError {
+        } catch {
             XCTAssertTrue(
                 error == .closed || error == .timeout,
                 "an old peer's hello was answered with something other than silence: \(error)"
@@ -254,9 +302,9 @@ final class HostLoopTests: XCTestCase {
         let (host, peer) = try hostPair()
         let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
         let runner = BlockingRunner()
-        async let code = loop.approve(with: runner)
+        async let code = loop.approve(with: runner, keys: staticKeys())
 
-        try handshake(peer)
+        try approveHandshake(peer)
         try peer.write(Messages.approve(approveBody()), timeout: 1)
         await waitUntilStarted(runner)
         try peer.write(Messages.cancel(), timeout: 1)
@@ -274,9 +322,9 @@ final class HostLoopTests: XCTestCase {
         let (host, peer) = try hostPair()
         let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
         let runner = BlockingRunner()
-        async let code = loop.approve(with: runner)
+        async let code = loop.approve(with: runner, keys: staticKeys())
 
-        try handshake(peer)
+        try approveHandshake(peer)
         try peer.write(Messages.approve(approveBody()), timeout: 1)
         await waitUntilStarted(runner)
         peer.close()
@@ -291,9 +339,9 @@ final class HostLoopTests: XCTestCase {
         let (host, peer) = try hostPair()
         let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
         let runner = BlockingRunner()
-        async let code = loop.approve(with: runner)
+        async let code = loop.approve(with: runner, keys: staticKeys())
 
-        try handshake(peer)
+        try approveHandshake(peer)
         try peer.write(Messages.approve(approveBody()), timeout: 1)
         await waitUntilStarted(runner)
         try peer.write(Messages.approve(approveBody()), timeout: 1)
@@ -309,8 +357,89 @@ final class HostLoopTests: XCTestCase {
         let loop = HostLoop(channel: host, epoch: 1, timeout: 0.15)
         let code = await loop.approve(with: StaticRunner(
             result: ApprovalResult(outcome: .notRun, keyClass: nil, signature: nil)
-        ))
+        ), keys: staticKeys())
         XCTAssertEqual(code, HostLoop.wireErrorExitCode)
+    }
+
+    /// Decision D1 and ruling C3: after its hello answer the helper writes
+    /// public_keys, and only then reads the approve frame. The peer writes no
+    /// plan until it has read the keys, so a host that waited for the plan
+    /// first would never send them and the read below would time out.
+    func testApproveSendsPublicKeysBetweenHelloAndTheApproveFrame() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let passcodePoint = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        let biometricPoint = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        let keys = StaticKeys(keys: [(.passcode, passcodePoint), (.biometric, biometricPoint)])
+        let runner = RecordingRunner()
+        async let code = loop.approve(with: runner, keys: keys)
+
+        try handshake(peer)
+        let sent = try Messages.decodePublicKeys(try peer.read(timeout: 1))
+        XCTAssertEqual(sent.map { $0.0 }, [.passcode, .biometric])
+        XCTAssertEqual(sent.map { $0.1 }, [passcodePoint, biometricPoint])
+        let before = await runner.runCount()
+        XCTAssertEqual(before, 0, "a session ran before the plan was sent")
+
+        try peer.write(Messages.approve(approveBody()), timeout: 1)
+        let decoded = try Messages.decodeResult(try peer.read(timeout: 1))
+        XCTAssertEqual(decoded.outcome, "not_run")
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        let runs = await runner.runCount()
+        XCTAssertEqual(runs, 1, "the approve frame did not start the session")
+    }
+
+    /// Decision D1: a helper that holds no keys answers one refused
+    /// not_configured result and reads no approve frame. The peer writes no
+    /// plan, so a host that went on to read one would end by its own timeout
+    /// with the wire-error code, not 0.
+    func testApproveWithNoKeysAnswersNotConfiguredAndReadsNoApprove() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let runner = RecordingRunner()
+        async let code = loop.approve(with: runner, keys: StaticKeys(keys: []))
+
+        try handshake(peer)
+        let decoded = try Messages.decodeResult(try peer.read(timeout: 1))
+        XCTAssertEqual(decoded.outcome, "refused")
+        XCTAssertEqual(decoded.refusal, "not_configured")
+        XCTAssertNil(decoded.keyClass)
+        XCTAssertNil(decoded.signature)
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0, "the host waited for an approve frame it was not going to run")
+        let runs = await runner.runCount()
+        XCTAssertEqual(runs, 0, "a helper with no keys started a session")
+
+        do {
+            _ = try peer.read(timeout: 0.2)
+            XCTFail("the host wrote a second frame")
+        } catch {
+            XCTAssertEqual(error, .timeout, "the host sent more than one frame")
+        }
+    }
+
+    /// Decision D1: a public_keys frame that cannot be written is a wire
+    /// error, and the plan the peer already wrote is never run. The frame
+    /// outgrows the socket buffer of a peer that never reads, so the write
+    /// fails by its deadline. A failed write leaves the peer mid-frame, so the
+    /// channel closes itself: the host reads no approve frame and starts no
+    /// session whatever it does with the error.
+    func testPublicKeysWriteFailureIsAWireError() async throws {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        let runner = RecordingRunner()
+        let point = Array(P256.Signing.PrivateKey().publicKey.x963Representation)
+        let keys = StaticKeys(keys: (0..<200).map { _ in (KeyClass.passcode, point) })
+        async let code = loop.approve(with: runner, keys: keys)
+
+        try handshake(peer)
+        try peer.write(Messages.approve(approveBody()), timeout: 1)
+
+        let exitCode = await code
+        XCTAssertEqual(exitCode, HostLoop.wireErrorExitCode, "a failed public_keys write was not a wire error")
+        let runs = await runner.runCount()
+        XCTAssertEqual(runs, 0, "the plan ran after the public_keys write failed")
     }
 
     func testSetupRepliesPublicKeys() async throws {
@@ -347,62 +476,91 @@ final class HostLoopTests: XCTestCase {
         XCTAssertEqual(exitCode, 0)
     }
 
-    /// The refusals the fix round added (review 2, I3 and I5, M2) leave the
-    /// helper not configured, so each travels as not_configured.
-    func testNewSetupRefusalsMapToNotConfigured() async throws {
-        for refusal in [SetupRefusal.alreadyConfigured, .proofFailed, .inProgress] {
-            let (host, peer) = try hostPair()
-            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
-            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
-
-            try handshake(peer)
-            try peer.write(Messages.setup(setupBody()), timeout: 1)
-            let reply = try peer.read(timeout: 1)
-            let decoded = try Messages.decodeResult(reply)
+    /// The refusals the fix round added (review 2, I3 and I5, M2) each travel
+    /// under their own name (ruling C9), not folded into not_configured.
+    func testNewSetupRefusalsTravelUnderTheirOwnNames() async throws {
+        let rows: [(SetupRefusal, String)] = [
+            (.alreadyConfigured, "already_configured"),
+            (.proofFailed, "proof_failed"),
+            (.inProgress, "in_progress"),
+        ]
+        for (refusal, name) in rows {
+            let decoded = try await setupReply(for: refusal)
             XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
-            XCTAssertEqual(decoded.refusal, "not_configured", "\(refusal) did not map to not_configured")
-            let exitCode = await code
-            XCTAssertEqual(exitCode, 0)
+            XCTAssertEqual(decoded.refusal, name, "\(refusal) did not travel as \(name)")
         }
     }
 
-    /// API-001: the two scope refusals that split off overScoped travel under
-    /// the name overScoped already uses, so Go and the conformance corpus see
-    /// no new wire name.
+    /// API-001: the three scope refusals that split off overScoped each travel
+    /// under their own name since ruling C9, so Go can say what the client's
+    /// scope was.
     func testScopeRefusalsMapToTheNameOverScopedUses() async throws {
-        for refusal in [SetupRefusal.overScoped, .scopeMissing, .wrongScope] {
-            let (host, peer) = try hostPair()
-            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
-            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
-
-            try handshake(peer)
-            try peer.write(Messages.setup(setupBody()), timeout: 1)
-            let reply = try peer.read(timeout: 1)
-            let decoded = try Messages.decodeResult(reply)
+        let rows: [(SetupRefusal, String)] = [
+            (.overScoped, "over_scoped"),
+            (.scopeMissing, "scope_missing"),
+            (.wrongScope, "wrong_scope"),
+        ]
+        for (refusal, name) in rows {
+            let decoded = try await setupReply(for: refusal)
             XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
-            XCTAssertEqual(decoded.refusal, "not_configured", "\(refusal) did not map to not_configured")
-            let exitCode = await code
-            XCTAssertEqual(exitCode, 0)
+            XCTAssertEqual(decoded.refusal, name, "\(refusal) did not travel as \(name)")
         }
     }
 
-    /// The wire names of the state failures (review 2, I4 host side): both a
-    /// store failure and an unsaved state travel as state_unsaved.
-    func testStoreFailedAndStateUnsavedMapToStateUnsaved() async throws {
-        for refusal in [SetupRefusal.storeFailed, .stateUnsaved] {
-            let (host, peer) = try hostPair()
-            let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
-            async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
-
-            try handshake(peer)
-            try peer.write(Messages.setup(setupBody()), timeout: 1)
-            let reply = try peer.read(timeout: 1)
-            let decoded = try Messages.decodeResult(reply)
+    /// The state failures keep two names (ruling C9): a store failure is
+    /// store_failed and an unsaved state is state_unsaved.
+    func testStoreFailedAndStateUnsavedTravelUnderTheirOwnNames() async throws {
+        let rows: [(SetupRefusal, String)] = [
+            (.storeFailed, "store_failed"),
+            (.stateUnsaved, "state_unsaved"),
+        ]
+        for (refusal, name) in rows {
+            let decoded = try await setupReply(for: refusal)
             XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
-            XCTAssertEqual(decoded.refusal, "state_unsaved", "\(refusal) did not map to state_unsaved")
-            let exitCode = await code
-            XCTAssertEqual(exitCode, 0)
+            XCTAssertEqual(decoded.refusal, name, "\(refusal) did not travel as \(name)")
         }
+    }
+
+    /// Every SetupRefusal travels under the name Messages.setupRefusalName
+    /// gives it, as a result frame Messages.decodeResult reads (ruling C9), and
+    /// no two cases share a name. A case that fell back to a shared name would
+    /// tell Go nothing about which step refused.
+    func testEverySetupRefusalTravelsUnderItsOwnName() async throws {
+        let rows: [(SetupRefusal, String)] = [
+            (.badPaste, "bad_paste"), (.notAuthenticated, "not_authenticated"),
+            (.overScoped, "over_scoped"), (.scopeMissing, "scope_missing"),
+            (.wrongScope, "wrong_scope"), (.tokenFailed, "token_failed"),
+            (.storeFailed, "store_failed"), (.keysFailed, "keys_failed"),
+            (.testDenied, "test_denied"), (.proofFailed, "proof_failed"),
+            (.stateUnsaved, "state_unsaved"), (.epochTooOld, "epoch_too_old"),
+            (.alreadyConfigured, "already_configured"), (.inProgress, "in_progress"),
+            (.cancelled, "cancelled"), (.undoIncomplete, "undo_incomplete"),
+        ]
+        XCTAssertEqual(rows.count, 16, "a SetupRefusal case has no row in this table")
+        var seen = Set<String>()
+        for (refusal, name) in rows {
+            let decoded = try await setupReply(for: refusal)
+            XCTAssertEqual(decoded.outcome, "refused", "\(refusal) did not travel as a refusal")
+            XCTAssertEqual(decoded.refusal, name, "\(refusal) did not travel as \(name)")
+            XCTAssertNil(decoded.signature)
+            XCTAssertTrue(seen.insert(decoded.refusal).inserted, "\(decoded.refusal) names two setup refusals")
+        }
+    }
+
+    /// setupReply runs one setup that the runner refuses and returns the result
+    /// the peer reads, after the launch exits 0.
+    private func setupReply(for refusal: SetupRefusal) async throws -> ResultBody {
+        let (host, peer) = try hostPair()
+        let loop = HostLoop(channel: host, epoch: 1, timeout: 1)
+        async let code = loop.setup(with: RefusingSetupRunner(refusal: refusal))
+
+        try handshake(peer)
+        try peer.write(Messages.setup(setupBody()), timeout: 1)
+        let reply = try peer.read(timeout: 1)
+        let decoded = try Messages.decodeResult(reply)
+        let exitCode = await code
+        XCTAssertEqual(exitCode, 0)
+        return decoded
     }
 
     func testWireErrorExitCodeIsPinnedTo65() {
@@ -426,7 +584,7 @@ final class HostLoopTests: XCTestCase {
         let reply = try peer.read(timeout: 3)
         let decoded = try Messages.decodeResult(reply)
         XCTAssertEqual(decoded.outcome, "refused", "a cancelled setup did not travel as a refusal")
-        XCTAssertEqual(decoded.refusal, "not_configured", "the cancelled refusal did not map to not_configured")
+        XCTAssertEqual(decoded.refusal, "cancelled", "the cancelled refusal did not travel as cancelled")
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
         let cancelled = await waitUntilSetupCancelled(runner)
@@ -466,7 +624,7 @@ final class HostLoopTests: XCTestCase {
         let reply = try peer.read(timeout: 5)
         let decoded = try Messages.decodeResult(reply)
         XCTAssertEqual(decoded.outcome, "refused", "the setup bound did not answer refused")
-        XCTAssertEqual(decoded.refusal, "not_configured", "the bound refusal did not map to not_configured")
+        XCTAssertEqual(decoded.refusal, "cancelled", "the bound refusal did not travel as cancelled")
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
         let cancelled = await waitUntilSetupCancelled(runner)
@@ -564,9 +722,9 @@ final class HostLoopTests: XCTestCase {
         let (host, peer) = try hostPair()
         let loop = HostLoop(channel: host, epoch: 1, timeout: 1, approveBound: 0.1)
         let runner = BlockingRunner()
-        async let code = loop.approve(with: runner)
+        async let code = loop.approve(with: runner, keys: staticKeys())
 
-        try handshake(peer)
+        try approveHandshake(peer)
         try peer.write(Messages.approve(approveBody()), timeout: 1)
 
         let reply = try peer.read(timeout: 5)
@@ -580,7 +738,7 @@ final class HostLoopTests: XCTestCase {
 
     /// Agy review I-1: when Go sends cancel while markConfigured is finishing
     /// and the runner returns keys, HostLoop.setup must undo and report
-    /// refused (not_configured) rather than writing public_keys or leaving
+    /// refused (cancelled) rather than writing public_keys or leaving
     /// configured = true behind a refusal.
     func testSetupCancelDuringMarkConfiguredUndoesAndReportsRefused() async throws {
         let (host, peer) = try hostPair()
@@ -604,7 +762,7 @@ final class HostLoopTests: XCTestCase {
         let reply = try peer.read(timeout: 5)
         let decoded = try Messages.decodeResult(reply)
         XCTAssertEqual(decoded.outcome, "refused", "cancel during markConfigured did not report refused")
-        XCTAssertEqual(decoded.refusal, "not_configured", "cancel during markConfigured did not report not_configured")
+        XCTAssertEqual(decoded.refusal, "cancelled", "cancel during markConfigured did not report cancelled")
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
         let undone = await undo.undone
@@ -613,7 +771,7 @@ final class HostLoopTests: XCTestCase {
 
     /// Agy review I-1: when the setup bound expires while markConfigured is
     /// finishing and the runner returns keys, HostLoop.setup must undo and
-    /// report refused (not_configured).
+    /// report refused (cancelled).
     func testSetupBoundDuringMarkConfiguredUndoesAndReportsRefused() async throws {
         let (host, peer) = try hostPair()
         let loop = HostLoop(channel: host, epoch: 1, timeout: 1, setupBound: 0.1)
@@ -631,7 +789,7 @@ final class HostLoopTests: XCTestCase {
         let reply = try peer.read(timeout: 5)
         let decoded = try Messages.decodeResult(reply)
         XCTAssertEqual(decoded.outcome, "refused", "bound during markConfigured did not report refused")
-        XCTAssertEqual(decoded.refusal, "not_configured", "bound during markConfigured did not report not_configured")
+        XCTAssertEqual(decoded.refusal, "cancelled", "bound during markConfigured did not report cancelled")
         let exitCode = await code
         XCTAssertEqual(exitCode, 0)
         let undone = await undo.undone

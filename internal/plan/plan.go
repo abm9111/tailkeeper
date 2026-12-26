@@ -105,7 +105,10 @@ type Result struct {
 }
 
 // The statuses a result may carry (design §9.5), and the states the files beside
-// a plan report.
+// a plan report. StatusNotRun and StatusDenied are audit statuses and plan states,
+// never results: an approval that ended with no write is audited not_run, and a
+// person's deny is the plan's state denied (ruling C14). NormaliseStatus maps both to
+// outcome_unknown, so neither can be saved as a result and read back as one.
 const (
 	StatusApplied        = "applied"
 	StatusFailed         = "failed"
@@ -114,6 +117,8 @@ const (
 	StatusPending        = "pending"
 	StatusUsed           = "used"
 	StatusExpired        = "expired"
+	StatusNotRun         = "not_run"
+	StatusDenied         = "denied"
 )
 
 // NormaliseStatus maps a status a child reported to one an apply may report. A

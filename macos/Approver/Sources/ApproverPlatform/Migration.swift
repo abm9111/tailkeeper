@@ -10,12 +10,13 @@
 // with the previous state when present so neither ledger, kill switch, epoch
 // nor rate-limit state is lost). The tier floor is a strengthening, so the
 // move keeps it: an added state carries the previous floor, and a merge takes
-// the stricter of the two. It then always deletes the previous group's
-// secrets and keys, and deletes the previous state last, as the marker that
-// the move is done. A previous state that is absent while previous secrets or
-// keys remain is swept. The whole run holds the same exclusive file lock a
-// state update takes. At epoch 1 there is no previous group and the move does
-// nothing at all.
+// the stricter of the two. The moved state holds no public keys: the Secure
+// Enclave keys they name do not move, so setup creates and stores new ones.
+// It then always deletes the previous group's secrets and keys, and deletes
+// the previous state last, as the marker that the move is done. A previous
+// state that is absent while previous secrets or keys remain is swept. The
+// whole run holds the same exclusive file lock a state update takes. At epoch
+// 1 there is no previous group and the move does nothing at all.
 
 import ApproverCore
 import Foundation
@@ -108,6 +109,7 @@ public enum EpochMigration {
             var moved = oldState
             moved.configured = false
             moved.passwordAsPresence = false
+            moved.publicKeys = []
             try addState(moved, api: api, group: current)
         }
         try sweep(api: api, keys: keys, epoch: epoch, previous: previous)

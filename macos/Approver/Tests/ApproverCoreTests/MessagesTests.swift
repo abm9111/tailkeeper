@@ -377,7 +377,12 @@ final class MessagesTests: XCTestCase {
             "kill_switch_on", "rate_limited", "suppressed_after_deny", "daily_cap",
             "busy", "already_used", "epoch_too_old", "not_configured",
             "wrong_key_class", "state_unsaved", "presence_unavailable",
+            "bad_paste", "not_authenticated", "over_scoped", "scope_missing",
+            "wrong_scope", "token_failed", "store_failed", "keys_failed",
+            "test_denied", "proof_failed", "already_configured", "in_progress",
+            "cancelled", "undo_incomplete",
         ]
+        XCTAssertEqual(goNames.count, 29)
         XCTAssertEqual(Messages.refusals, goNames)
         let cases: [Refusal] = [
             .unsupportedTool, .lifetimeTooLong, .expired, .preconditionDrift,
@@ -385,8 +390,38 @@ final class MessagesTests: XCTestCase {
             .suppressedAfterDeny(until: Date(timeIntervalSince1970: 0)), .dailyCap,
             .busy, .alreadyUsed, .epochTooOld, .notConfigured,
             .wrongKeyClass, .stateUnsaved, .presenceUnavailable,
+            .setup(.badPaste), .setup(.notAuthenticated), .setup(.overScoped),
+            .setup(.scopeMissing), .setup(.wrongScope), .setup(.tokenFailed),
+            .setup(.storeFailed), .setup(.keysFailed), .setup(.testDenied),
+            .setup(.proofFailed), .setup(.alreadyConfigured), .setup(.inProgress),
+            .setup(.cancelled), .setup(.undoIncomplete),
         ]
         XCTAssertEqual(cases.map(Messages.refusalName), goNames)
+    }
+
+    /// Every SetupRefusal case has a name of its own and every name is in the
+    /// closed set (ruling C9): epochTooOld and stateUnsaved keep the names the
+    /// Refusal cases already use, and the other fourteen are new.
+    func testSetupRefusalNamesAreTheirOwn() {
+        let rows: [(SetupRefusal, String)] = [
+            (.badPaste, "bad_paste"), (.notAuthenticated, "not_authenticated"),
+            (.overScoped, "over_scoped"), (.scopeMissing, "scope_missing"),
+            (.wrongScope, "wrong_scope"), (.tokenFailed, "token_failed"),
+            (.storeFailed, "store_failed"), (.keysFailed, "keys_failed"),
+            (.testDenied, "test_denied"), (.proofFailed, "proof_failed"),
+            (.stateUnsaved, "state_unsaved"), (.epochTooOld, "epoch_too_old"),
+            (.alreadyConfigured, "already_configured"), (.inProgress, "in_progress"),
+            (.cancelled, "cancelled"), (.undoIncomplete, "undo_incomplete"),
+        ]
+        XCTAssertEqual(rows.count, 16, "a SetupRefusal case has no row in this table")
+        var seen = Set<String>()
+        for (refusal, name) in rows {
+            XCTAssertEqual(Messages.setupRefusalName(refusal), name, "\(refusal) travels under the wrong name")
+            XCTAssertEqual(Messages.refusalName(.setup(refusal)), name, "\(refusal) is named differently as a Refusal")
+            XCTAssertTrue(Messages.refusals.contains(name), "\(name) is not in the closed set")
+            XCTAssertTrue(seen.insert(name).inserted, "\(name) names two setup refusals")
+        }
+        XCTAssertNotEqual(Messages.refusalName(.setup(.cancelled)), Messages.refusalName(.notConfigured))
     }
 
     func testOutcomeNames() {

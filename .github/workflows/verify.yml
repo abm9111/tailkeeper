@@ -40,7 +40,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod # uses its toolchain line (go1.27.4)
+          go-version-file: go.mod # uses its toolchain line (go1.27.5)
       - run: make verify
       - run: make actionlint # the workflow files (syntax, expressions, permissions, shell) and scripts/
       - run: make cover # fails below 90% statement coverage, end-to-end runs included, and below 95% for internal/acl and internal/guard measured from their own tests

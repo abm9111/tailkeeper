@@ -186,10 +186,11 @@ public struct TailscaleClient: Sendable {
 
     /// tokenGrant asks for one OAuth token and keeps the scope the answer
     /// reports (B7). scope is readScope, which takes no tags and only reads, or
-    /// writeScope, which carries the plan's tags. The body is
-    /// application/x-www-form-urlencoded: space is "+", and "&", "=", "+" and
-    /// "%" are escaped. A read scope with tags, or a scope this client does not
-    /// know, is refused before anything is sent.
+    /// writeScope, which carries tags only for setup's tag-ownership check and
+    /// omits tags for approval-time writes so the token keeps the client's own
+    /// owner tag. The body is application/x-www-form-urlencoded: space is "+",
+    /// and "&", "=", "+" and "%" are escaped. A read scope with tags, or a
+    /// scope this client does not know, is refused before anything is sent.
     public func tokenGrant(
         clientID: String,
         secret: String,
@@ -344,22 +345,24 @@ public struct TailscaleClient: Sendable {
         guard let nameValue = member("name"), case let .string(name) = nameValue else {
             throw .badBody
         }
-        // A missing user is unknown ownership, which fails closed: the caller
-        // would otherwise treat the device as tagged and take the weaker key.
-        guard let userValue = member("user"), case let .string(user) = userValue else {
+        // A missing or non-string user is a malformed device answer.
+        guard let userValue = member("user"), case .string = userValue else {
             throw .badBody
         }
         var tags: [String] = []
-        if let tagsValue = member("tags") {
+        if let tagsValue = member("tags"), tagsValue != .null {
             guard case let .array(items) = tagsValue else { throw .badBody }
             for item in items {
                 guard case let .string(tag) = item else { throw .badBody }
                 tags.append(tag)
             }
         }
+        // A device carrying tags is already tag-owned even when Tailscale
+        // reports the enrolling login in user; empty tags fail closed as
+        // user-owned.
         return Facts(
             currentTags: tags,
-            userOwned: user != "tagged-devices",
+            userOwned: tags.isEmpty,
             deviceName: name,
             deviceID: nodeID
         )

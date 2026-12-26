@@ -82,14 +82,17 @@ func Markdown(reg *registry.Registry) string {
 	return b.String()
 }
 
-// writeLines renders what a plan-gated write tool adds: its credential class and
-// the asynchronous approval it returns.
+// writeLines renders what a plan-gated write tool adds, its credential class and the
+// asynchronous approval it returns, and what a setup tool says about itself.
 func writeLines(b *strings.Builder, m registry.Meta) {
+	if m.Setup {
+		b.WriteString("- Changes this machine's configuration; macOS only.\n")
+	}
 	if m.Credential == registry.CredWrite {
 		b.WriteString("- Credential: write; resolved only in the per-plan child\n")
 	}
 	if m.Plans {
-		b.WriteString("- Returns a plan receipt: approve the plan with `tailkeeper plan sign`, then run it with `tailkeeper plan apply`\n")
+		b.WriteString("- Returns a plan receipt: approve the plan with `tailkeeper plan sign`, then run it with `tailkeeper plan apply`; with the Touch ID approver set up, run it with `plan_apply` or `tailkeeper plan apply` and answer the helper's window instead\n")
 	}
 }
 

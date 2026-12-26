@@ -100,8 +100,8 @@ func (s Store) SaveOnce(p Plan) (Plan, bool, error) {
 const MaxPendingPerRequester = 50
 
 // pendingFor counts the plans kind/client has waiting for approval: not expired,
-// not run and not signed. A plan that cannot be read is not counted; Save reports
-// it when it is the plan being written.
+// not run, not denied and not signed. A plan that cannot be read is not counted; Save
+// reports it when it is the plan being written.
 func (s Store) pendingFor(kind, client string) int {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
@@ -121,7 +121,7 @@ func (s Store) pendingFor(kind, client string) int {
 		if !p.Expires.IsZero() && !now.Before(p.Expires) {
 			continue
 		}
-		if s.Used(id) || fileExists(s.SignedPath(id)) {
+		if s.Used(id) || s.Denied(id) || fileExists(s.SignedPath(id)) {
 			continue
 		}
 		n++
@@ -156,7 +156,7 @@ func (s Store) sweep() {
 // is not an error.
 func (s Store) remove(id string) error {
 	paths := []string{s.path(id)}
-	for _, suffix := range []string{".json.sig", ".used", ".intent", ".ran", ".result.json"} {
+	for _, suffix := range []string{".json.sig", ".used", ".intent", ".ran", ".result.json", ".denied"} {
 		paths = append(paths, filepath.Join(s.Dir, id+suffix))
 	}
 	for _, path := range paths {
@@ -266,15 +266,16 @@ func (s Store) loadFile(id string) (Plan, error) {
 }
 
 // State is a plan's state as the files beside it report it: its last result, the
-// used marker, expiry, or pending. Plan is the loaded plan only while the state is
-// pending, because that is the one state in which a caller reads it.
+// denied marker, the used marker, expiry, or pending. Plan is the loaded plan only
+// while the state is pending, because that is the one state in which a caller reads it.
 type State struct {
 	Status string
 	Plan   Plan
 }
 
 // State reads a plan's state from the files beside it, never from the plan file's
-// approval: a persisted result wins, then the used marker, then expiry.
+// approval: a persisted result wins, then the denied marker, then the used marker,
+// then expiry.
 func (s Store) State(id string) (State, error) {
 	if results, err := s.LoadResult(id); err == nil {
 		if len(results) > 0 {
@@ -282,6 +283,9 @@ func (s Store) State(id string) (State, error) {
 		}
 	} else if e, ok := tkerr.As(err); !ok || e.Code != tkerr.PlanInvalid {
 		return State{}, err
+	}
+	if s.Denied(id) {
+		return State{Status: StatusDenied}, nil
 	}
 	if s.Used(id) {
 		return State{Status: StatusUsed}, nil
@@ -589,6 +593,39 @@ func (s Store) ReleaseUsed(id string) error {
 		return tkerr.Wrap(tkerr.Internal, err, "cannot release the plan's used marker", "")
 	}
 	return nil
+}
+
+// MarkDenied records that a person denied the plan (ruling C14, design §8.1): a deny is
+// final, so the marker is a private file in the plans directory that stays until
+// remove takes the plan's files away, and a restarted process still finds it. A marker
+// that is already there is not an error. A malformed ID names no path and is
+// plan_invalid.
+func (s Store) MarkDenied(id string) error {
+	if !idPattern.MatchString(id) {
+		return invalidID(id)
+	}
+	if err := s.prepareDir(); err != nil {
+		return err
+	}
+	marker := filepath.Join(s.Dir, id+".denied")
+	err := safefile.WritePrivate(marker, []byte("denied\n"), nil)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Lstat(marker); statErr == nil {
+		return nil
+	}
+	return err
+}
+
+// Denied reports whether a person denied the plan. A malformed ID names no marker and
+// so no denied plan.
+func (s Store) Denied(id string) bool {
+	if !idPattern.MatchString(id) {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(s.Dir, id+".denied"))
+	return err == nil
 }
 
 func (s Store) path(id string) string { return filepath.Join(s.Dir, id+".json") }

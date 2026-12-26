@@ -141,6 +141,8 @@ public enum PlanParser {
         "pre_image", "undo", "summary", "operations",
     ]
     private static let argsKeys = ["device", "tags"]
+    /// The longest tag name, the part after "tag:", Go's plan.MaxTagName.
+    private static let maxTagNameBytes = 64
     private static let preconditionKeys = ["kind", "value"]
 
     /// parse reads a sealed plan. The order is the brief's: strict JSON, then the
@@ -346,10 +348,14 @@ public enum PlanParser {
         text == "reversible" || text == "escalation" || text == "irreversible"
     }
 
+    /// isTag is Go's plan.ValidTag (ruling C10): "tag:" and 1 to 64 name bytes
+    /// of a-z, 0-9 or -. 64 is the length the setup window and the popup
+    /// accept, not Tailscale's own limit.
     private static func isTag(_ text: String) -> Bool {
         let prefix = Array("tag:".utf8)
         let bytes = Array(text.utf8)
-        guard bytes.count > prefix.count, Array(bytes.prefix(prefix.count)) == prefix else { return false }
+        guard bytes.count > prefix.count, bytes.count <= prefix.count + maxTagNameBytes,
+              Array(bytes.prefix(prefix.count)) == prefix else { return false }
         for byte in bytes.dropFirst(prefix.count) {
             let lower = byte >= 0x61 && byte <= 0x7A
             let digit = byte >= 0x30 && byte <= 0x39

@@ -103,12 +103,17 @@ public enum Messages {
     ]
 
     /// Refusals is the closed set of refusal names (S6): the Refusal cases in
-    /// snake_case, plus presence_unavailable (R7), Go's Refusals.
+    /// snake_case, presence_unavailable (R7), and the fourteen setup refusals
+    /// that travel under their own names (ruling C9), Go's Refusals.
     public static let refusals = [
         "unsupported_tool", "lifetime_too_long", "expired", "precondition_drift",
         "kill_switch_on", "rate_limited", "suppressed_after_deny", "daily_cap",
         "busy", "already_used", "epoch_too_old", "not_configured",
         "wrong_key_class", "state_unsaved", "presence_unavailable",
+        "bad_paste", "not_authenticated", "over_scoped", "scope_missing",
+        "wrong_scope", "token_failed", "store_failed", "keys_failed",
+        "test_denied", "proof_failed", "already_configured", "in_progress",
+        "cancelled", "undo_incomplete",
     ]
 
     /// maxRetryAfterSeconds caps the delay a result may name, Go's
@@ -483,6 +488,49 @@ public enum Messages {
             return "state_unsaved"
         case .presenceUnavailable, .tierFloorRaised:
             return "presence_unavailable"
+        case let .setup(refusal):
+            return setupRefusalName(refusal)
+        }
+    }
+
+    /// setupRefusalName is the wire name of a setup refusal (ruling C9): the
+    /// case in snake_case. epochTooOld and stateUnsaved keep the names the
+    /// Refusal cases of the same meaning already use, and every other case has a
+    /// name of its own, so Go can tell the step that failed.
+    public static func setupRefusalName(_ r: SetupRefusal) -> String {
+        switch r {
+        case .badPaste:
+            return "bad_paste"
+        case .notAuthenticated:
+            return "not_authenticated"
+        case .overScoped:
+            return "over_scoped"
+        case .scopeMissing:
+            return "scope_missing"
+        case .wrongScope:
+            return "wrong_scope"
+        case .tokenFailed:
+            return "token_failed"
+        case .storeFailed:
+            return "store_failed"
+        case .keysFailed:
+            return "keys_failed"
+        case .testDenied:
+            return "test_denied"
+        case .proofFailed:
+            return "proof_failed"
+        case .stateUnsaved:
+            return "state_unsaved"
+        case .epochTooOld:
+            return "epoch_too_old"
+        case .alreadyConfigured:
+            return "already_configured"
+        case .inProgress:
+            return "in_progress"
+        case .cancelled:
+            return "cancelled"
+        case .undoIncomplete:
+            return "undo_incomplete"
         }
     }
 
