@@ -449,7 +449,9 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestStateReadsTheResultThenTheMarkers` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
 - `TestStateReportsAnExpiredPlan` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
 - `TestStoreModes` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestConsoleTaggedDeviceIsNotUserOwned` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestTaggingAUserOwnedDeviceIsIrreversible` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestUntaggedDeviceWithTaggedDevicesUserStillFailsClosed` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestTheFiftyFirstPlanIsWriteLimitExceeded` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestTheWholeCeremonyAgainstTheFake` (`cmd/tailkeeper`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestUnsignedChildRunLeavesNoRunMarker` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
