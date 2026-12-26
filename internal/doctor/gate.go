@@ -24,7 +24,7 @@ import (
 )
 
 // gateRowNames are the checks gateChecks reports.
-var gateRowNames = []string{"ssh-keygen", "allowed_signers", "write credential", "write scopes", "kill switch", "plans directory"}
+var gateRowNames = []string{"ssh-keygen", "allowed_signers", "write credential", "write scopes", "kill switch", "plans directory", "approver", "approver opt-in"}
 
 // writeClientScope is the one write scope this slice's tools need (design §7.2):
 // a write client that holds more can do more than the plans tailkeeper builds.
@@ -56,24 +56,34 @@ func sshVersion(ctx context.Context, keygen string) (string, error) {
 
 // gateChecks reports the write gate's state (design §7.5, §8): the signer binary,
 // the signer list, the write credential and the scopes it should hold, the kill
-// switch and the plans directory. It never resolves the write credential, so it
-// cannot print a value from it.
+// switch, the plans directory and the Touch ID approver. It never resolves the write
+// credential and never runs the helper, so it cannot print a value from the one or
+// start the other.
 func gateChecks(ctx context.Context, r *Report, a *app.App) {
 	if a == nil || a.Loaded == nil {
 		return
 	}
 	cfg := a.Loaded.Config.Gate
 	provider, write := a.WriteProvider()
-	if !write && cfg.AllowedSigners == "" {
-		r.skipped("no write credential and no allowed_signers; writes are off, and docs/recipes/write-setup.md sets one up", gateRowNames...)
+	_, touchID := cfg.TouchID()
+	if !write && !touchID && cfg.AllowedSigners == "" {
+		r.skipped("no write credential, no allowed_signers and no Touch ID approver; writes are off, and docs/recipes/write-setup.md sets one up", gateRowNames...)
 		return
 	}
-	keygenCheck(ctx, r, cfg.SSHKeygen)
-	allowedSignersCheck(r, cfg.AllowedSigners, write, cfg)
-	writeClassCheck(r, provider, write)
-	writeScopesCheck(ctx, r, a, provider, write)
+	if touchID && cfg.AllowedSigners == "" {
+		// No SSH-signed plan can be approved without a signer list, so OpenSSH is not needed.
+		r.add("ssh-keygen", NA, "not used: the Touch ID approver signs the plans", "")
+		r.add("allowed_signers", NA, "not used: the Touch ID approver signs the plans", "")
+	} else {
+		keygenCheck(ctx, r, cfg.SSHKeygen)
+		allowedSignersCheck(r, cfg.AllowedSigners, write, cfg)
+	}
+	writeClassCheck(r, provider, write, cfg)
+	writeScopesCheck(ctx, r, a, provider, write, touchID)
 	killSwitchCheck(r, a.Loaded.Dirs.State)
 	plansDirCheck(r, a, cfg)
+	approverCheck(ctx, r, cfg)
+	optInCheck(r, a, cfg)
 }
 
 // keygenCheck reports whether ssh-keygen is there and which OpenSSH version it
@@ -168,8 +178,18 @@ func sessionMinimum(cfg config.Gate) []string {
 
 // writeClassCheck reports the selected context's write credential. The provider
 // was validated at load; a value never leaves it, because this process resolves
-// none.
-func writeClassCheck(r *Report, p config.Provider, ok bool) {
+// none. With no provider and a Touch ID approver, the helper holds the credential, but only
+// where it can run and setup has pinned it: otherwise the row is n/a with the approver
+// row's reason, never OK (R2-3).
+func writeClassCheck(r *Report, p config.Provider, ok bool, cfg config.Gate) {
+	if ap, touchID := cfg.TouchID(); !ok && touchID {
+		if why := approverBlock(ap); why != "" {
+			r.add("write credential", NA, why+", so the helper holds no write credential here", "run setup_writes in Claude on a Mac")
+			return
+		}
+		r.add("write credential", OK, "held by the Touch ID helper; it never reaches tailkeeper", "")
+		return
+	}
 	if !ok {
 		r.add("write credential", Info, "not configured: write tools are hidden and no plan can run",
 			"set credentials.write to exec or oidc; docs/recipes/write-setup.md has the owner steps")
@@ -186,9 +206,14 @@ func writeClassCheck(r *Report, p config.Provider, ok bool) {
 
 // writeScopesCheck reads the write client's key record when it names a client ID.
 // An exec provider keeps the client identity out of this process, so its scopes
-// cannot be read here, and the row says what the client should hold instead.
-func writeScopesCheck(ctx context.Context, r *Report, a *app.App, p config.Provider, ok bool) {
+// cannot be read here, and the row says what the client should hold instead. The Touch
+// ID helper's client is checked by setup, which refuses an over-scoped one.
+func writeScopesCheck(ctx context.Context, r *Report, a *app.App, p config.Provider, ok, touchID bool) {
 	const name = "write scopes"
+	if !ok && touchID {
+		r.add(name, Info, "checked by setup: the helper refuses a write client that holds more than "+writeClientScope+"; it is not read again here", "")
+		return
+	}
 	if !ok {
 		r.add(name, NA, "no write credential is configured", "")
 		return

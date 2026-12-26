@@ -70,6 +70,7 @@ const (
 	KillSwitch              Code = "kill_switch"
 	ApprovalRequired        Code = "approval_required"
 	ApprovalDenied          Code = "approval_denied"
+	ApprovalTimeout         Code = "approval_timeout"
 	CredentialClassDisabled Code = "credential_class_disabled" //nolint:gosec // G101: an error code, not a credential
 
 	// Write outcomes and preconditions (design §9.2, §9.5).
@@ -162,7 +163,7 @@ func ExitCode(err error) int {
 		return 7
 	case FindingsPresent:
 		return 8
-	case SignatureRequired, SignatureInvalid, ApprovalDenied:
+	case SignatureRequired, SignatureInvalid, ApprovalDenied, ApprovalTimeout:
 		return 3
 	case PlanExpired, PlanUsed, PlanInvalid, PreconditionFailed, TargetGone:
 		return 4

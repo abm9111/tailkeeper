@@ -1,0 +1,52 @@
+{
+  "input": {
+    "additionalProperties": false,
+    "properties": {
+      "check": {
+        "description": "only report the state of a setup that is running or has finished; start nothing",
+        "type": "boolean"
+      },
+      "tags": {
+        "description": "the tags tailkeeper may manage, each tag:name in lowercase, 1 to 16; the policy's tagOwners must let tag:tailkeeper own every one of them",
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "null",
+          "array"
+        ]
+      }
+    },
+    "type": "object"
+  },
+  "output": {
+    "additionalProperties": false,
+    "properties": {
+      "message": {
+        "type": "string"
+      },
+      "restartRequired": {
+        "type": "boolean"
+      },
+      "status": {
+        "description": "setup_pending or configured",
+        "type": "string"
+      },
+      "tags": {
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "null",
+          "array"
+        ]
+      }
+    },
+    "required": [
+      "status",
+      "message"
+    ],
+    "type": "object"
+  },
+  "tool": "setup_writes"
+}

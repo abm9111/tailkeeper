@@ -308,8 +308,8 @@ func TestHarnessWithNothingToAnswer(t *testing.T) {
 	l := newLiveRun(bin, env, nil)
 	l.all()
 	counts := l.counts()
-	if total := len(l.results); total != len(liveRegistry().All()) {
-		t.Errorf("%d results for %d tools", total, len(liveRegistry().All()))
+	if want := len(liveRegistry().All()) - len(liveExempt); len(l.results) != want {
+		t.Errorf("%d results for %d tools", len(l.results), want)
 	}
 	// Two tools answer: the build metadata, and the security scan, whose failed sources are
 	// gaps in a partial result (exit 1) and not an error. That is an answer, with every gap named.
@@ -642,12 +642,15 @@ func TestEveryToolMustBeExercised(t *testing.T) {
 	complete := func() *liveRun {
 		l := newLiveRun("/nonexistent/tailkeeper", nil, nil)
 		for _, tool := range l.reg.All() {
+			if _, exempt := liveExempt[tool.Meta.Name]; exempt {
+				continue
+			}
 			l.ran[tool.Meta.Name] = true
 			l.results = append(l.results, liveOutcome{tool: tool.Meta.Name, outcome: outcomeNone})
 		}
 		return l
 	}
-	total := len(liveRegistry().All())
+	total := len(liveRegistry().All()) - len(liveExempt)
 
 	l := complete()
 	l.verifyCoverage()
@@ -676,6 +679,50 @@ func TestEveryToolMustBeExercised(t *testing.T) {
 	l.verifyCoverage()
 	if len(l.problems) != 1 || !strings.Contains(l.problems[0], "results for") {
 		t.Errorf("one tool run twice: problems %q", l.problems)
+	}
+}
+
+// TestLiveRunExemptsOnlyTheToolsItNames: a tool the live run must not call is named in
+// liveExempt with its reason. The list holds registered tools only, the run refuses to call an
+// exempt tool before it starts a process, and a tool that is not on the list still has to be
+// exercised.
+func TestLiveRunExemptsOnlyTheToolsItNames(t *testing.T) {
+	reg := liveRegistry()
+	for name, reason := range liveExempt {
+		if _, ok := reg.Get(name); !ok {
+			t.Errorf("%s is exempt from the live run and is not a registered tool", name)
+		}
+		if reason == "" {
+			t.Errorf("%s is exempt from the live run with no reason", name)
+		}
+	}
+	if got := liveExempt["setup_writes"]; got != "opens a window on the owner's Mac" {
+		t.Errorf("setup_writes is exempt with the reason %q, want that it opens a window on the owner's Mac", got)
+	}
+	// The exemption is the setup tools, all of them and no other: the Makefile's count of the
+	// live calls (TestTheCountsInTheReadmeAndTheMakefileAreTheRegistrys) leaves them out by that rule.
+	for _, tool := range reg.All() {
+		if _, exempt := liveExempt[tool.Meta.Name]; exempt != tool.Meta.Setup {
+			t.Errorf("%s: exempt %v, setup tool %v: the live run exempts exactly the setup tools", tool.Meta.Name, exempt, tool.Meta.Setup)
+		}
+	}
+	l := newLiveRun("/nonexistent/tailkeeper", nil, nil)
+	if doc := l.call("setup_writes", "--check"); doc != nil {
+		t.Errorf("an exempt tool answered: %v", doc)
+	}
+	if l.calls != 0 || l.ran["setup_writes"] || len(l.results) != 0 {
+		t.Errorf("the run started %d processes and recorded %v and %d results for an exempt tool", l.calls, l.ran, len(l.results))
+	}
+	if !slices.ContainsFunc(l.problems, func(p string) bool { return strings.HasPrefix(p, "setup_writes: is exempt") }) {
+		t.Errorf("calling an exempt tool left no problem: %q", l.problems)
+	}
+	l = newLiveRun("/nonexistent/tailkeeper", nil, nil)
+	l.verifyCoverage()
+	if slices.ContainsFunc(l.problems, func(p string) bool { return strings.HasPrefix(p, "setup_writes:") }) {
+		t.Errorf("an exempt tool left out of the run is a coverage problem: %q", l.problems)
+	}
+	if !slices.ContainsFunc(l.problems, func(p string) bool { return strings.HasPrefix(p, "dns_get: was not exercised") }) {
+		t.Errorf("a tool that is not exempt and was left out is not a coverage problem: %q", l.problems)
 	}
 }
 
@@ -1534,8 +1581,8 @@ func TestEveryRegisteredToolHasARowInTheLiveRunIncludingACLHistory(t *testing.T)
 			t.Errorf("%s", p)
 		}
 	}
-	if len(l.results) != len(l.reg.All()) {
-		t.Errorf("%d results for %d tools", len(l.results), len(l.reg.All()))
+	if want := len(l.reg.All()) - len(liveExempt); len(l.results) != want {
+		t.Errorf("%d results for %d tools", len(l.results), want)
 	}
 }
 

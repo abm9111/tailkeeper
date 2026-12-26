@@ -276,3 +276,116 @@ func TestGateTouchIDPasswordAsPresenceAcceptedOnPresenceTier(t *testing.T) {
 		t.Fatalf("Check = %v, want nil", err)
 	}
 }
+
+// CheckPlan is the part of Check that needs no approval: the touchid route asks
+// it before the helper is asked, so the first refusal is the kill switch.
+func TestCheckPlanStopsOnTheKillSwitch(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(gate.KillSwitchPath(dir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := gate.CheckPlan(approved(), now, dir)
+	e := wantCode(t, err, tkerr.KillSwitch)
+	if !strings.Contains(e.Message, gate.KillSwitchPath(dir)) {
+		t.Errorf("message %q does not name the kill switch marker", e.Message)
+	}
+}
+
+func TestCheckPlanStopsAnExpiredPlan(t *testing.T) {
+	p := approved()
+	p.Expires = now.Add(-time.Second)
+	err := gate.CheckPlan(p, now, t.TempDir())
+	_ = wantCode(t, err, tkerr.PlanExpired)
+	p.Expires = now
+	err = gate.CheckPlan(p, now, t.TempDir())
+	_ = wantCode(t, err, tkerr.PlanExpired)
+}
+
+// A live plan with no approval passes CheckPlan, and the same plan still stops
+// in Check: CheckPlan must never stand in for Check before a write.
+func TestCheckPlanPassesALivePlanWithoutAnApproval(t *testing.T) {
+	dir := t.TempDir()
+	if err := gate.CheckPlan(approved(), now, dir); err != nil {
+		t.Fatalf("CheckPlan = %v, want nil", err)
+	}
+	err := gate.Check(approved(), plan.Approval{}, now, config.Gate{}, dir)
+	_ = wantCode(t, err, tkerr.SignatureRequired)
+}
+
+func TestCheckPlanFailsClosedWithoutAStateDirectory(t *testing.T) {
+	err := gate.CheckPlan(approved(), now, "")
+	_ = wantCode(t, err, tkerr.KillSwitch)
+}
+
+// Check runs CheckPlan first and returns its refusal unchanged, so a plan that
+// fails both the kill switch and the expiry reports the same code and message
+// from either, and an expired plan reports the expiry from either.
+func TestCheckAndCheckPlanReportTheSameRefusal(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(gate.KillSwitchPath(dir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := approved()
+	p.Expires = now.Add(-time.Second)
+	fromCheck := wantCode(t, gate.Check(p, approval(), now, config.Gate{}, dir), tkerr.KillSwitch)
+	fromPlan := wantCode(t, gate.CheckPlan(p, now, dir), tkerr.KillSwitch)
+	if fromCheck.Message != fromPlan.Message || fromCheck.Hint != fromPlan.Hint {
+		t.Errorf("Check says %q (%q), CheckPlan says %q (%q)", fromCheck.Message, fromCheck.Hint, fromPlan.Message, fromPlan.Hint)
+	}
+	noMarker := t.TempDir()
+	fromCheck = wantCode(t, gate.Check(p, approval(), now, config.Gate{}, noMarker), tkerr.PlanExpired)
+	fromPlan = wantCode(t, gate.CheckPlan(p, now, noMarker), tkerr.PlanExpired)
+	if fromCheck.Message != fromPlan.Message || fromCheck.Hint != fromPlan.Hint {
+		t.Errorf("Check says %q (%q), CheckPlan says %q (%q)", fromCheck.Message, fromCheck.Hint, fromPlan.Message, fromPlan.Hint)
+	}
+}
+
+// CheckApproval is the part of Check that needs the approval and nothing else. The
+// touchid route asks it after the helper has written, when a kill switch or an
+// expiry that arrived during the approval can no longer stop the write: an expired
+// plan with a good approval passes it, and the same plan still stops in Check.
+func TestCheckApprovalIgnoresTheExpiry(t *testing.T) {
+	p := approved()
+	p.Expires = now.Add(-time.Second)
+	if err := gate.CheckApproval(p, touchIDApproval(), config.Gate{}); err != nil {
+		t.Fatalf("CheckApproval = %v, want nil: the plan's expiry is CheckPlan's to judge", err)
+	}
+	_ = wantCode(t, gate.Check(p, touchIDApproval(), now, config.Gate{}, t.TempDir()), tkerr.PlanExpired)
+}
+
+// CheckApproval keeps every refusal Check makes about the approval, with the same
+// code and the same words, so the touchid route loses no check by asking it.
+func TestCheckApprovalRefusesWhatCheckRefusesAboutTheApproval(t *testing.T) {
+	presence := config.Gate{MinAssurance: map[string]string{"escalation": config.AssurancePresence}}
+	session := touchIDApproval()
+	session.Assurance = "session"
+	flagged := approval()
+	flagged.PasswordAsPresence = true
+	unknown := approval()
+	unknown.Approver = "dialog"
+	identity := touchIDApproval()
+	identity.Assurance = "identity"
+	for _, c := range []struct {
+		name string
+		a    plan.Approval
+		cfg  config.Gate
+		want tkerr.Code
+	}{
+		{"no approval", plan.Approval{}, config.Gate{}, tkerr.SignatureRequired},
+		{"an approver the gate does not accept", unknown, config.Gate{}, tkerr.ApprovalDenied},
+		{"an assurance below the tier's minimum", session, presence, tkerr.ApprovalDenied},
+		{"an assurance no touchid key carries", identity, config.Gate{}, tkerr.ApprovalDenied},
+		{"password-as-presence on a signature approval", flagged, config.Gate{}, tkerr.ApprovalDenied},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fromApproval := wantCode(t, gate.CheckApproval(approved(), c.a, c.cfg), c.want)
+			fromCheck := wantCode(t, gate.Check(approved(), c.a, now, c.cfg, t.TempDir()), c.want)
+			if fromApproval.Message != fromCheck.Message || fromApproval.Hint != fromCheck.Hint {
+				t.Errorf("CheckApproval says %q (%q), Check says %q (%q)", fromApproval.Message, fromApproval.Hint, fromCheck.Message, fromCheck.Hint)
+			}
+		})
+	}
+	if err := gate.CheckApproval(approved(), session, config.Gate{}); err != nil {
+		t.Errorf("CheckApproval with a session approval at the default minimum = %v, want nil", err)
+	}
+}

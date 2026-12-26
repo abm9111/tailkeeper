@@ -249,6 +249,48 @@ func TestAnUntaggedDeviceIsUserOwnedEvenWithNoUser(t *testing.T) {
 	}
 }
 
+// A console-tagged device carries tags even when Tailscale still reports the
+// enrolling user's login in user rather than "tagged-devices": it is already
+// tag-owned, so adding a tag is escalation and removing a tag is reversible.
+func TestConsoleTaggedDeviceIsNotUserOwned(t *testing.T) {
+	_, env, st := planEnv(t, "owner@example.com", []string{"tag:phone"})
+	r := setTags(t, env, "tag:desktop", "tag:phone")
+	p := mustPlan(t, st, r.PlanID)
+	wantTier(t, p, registry.TierEscalation)
+	if !hasEffect(p, "access_grant") || hasEffect(p, "identity_change") {
+		t.Errorf("add effects = %v, want access_grant only", p.Steps[0].Effects)
+	}
+	if p.Steps[0].Undo != "restore_pre_image" {
+		t.Errorf("add undo = %q, want restore_pre_image", p.Steps[0].Undo)
+	}
+
+	_, env, st = planEnv(t, "owner@example.com", []string{"tag:desktop", "tag:phone"})
+	r = setTags(t, env, "tag:phone")
+	p = mustPlan(t, st, r.PlanID)
+	wantTier(t, p, registry.TierReversible)
+	if !hasEffect(p, "access_revoke") || hasEffect(p, "identity_change") {
+		t.Errorf("remove effects = %v, want access_revoke only", p.Steps[0].Effects)
+	}
+	if p.Steps[0].Undo != "restore_pre_image" {
+		t.Errorf("remove undo = %q, want restore_pre_image", p.Steps[0].Undo)
+	}
+}
+
+// A device reporting no tags fails closed as user-owned (irreversible), even if
+// user happens to say "tagged-devices".
+func TestUntaggedDeviceWithTaggedDevicesUserStillFailsClosed(t *testing.T) {
+	_, env, st := planEnv(t, "tagged-devices", nil)
+	r := setTags(t, env, "tag:prod")
+	p := mustPlan(t, st, r.PlanID)
+	wantTier(t, p, registry.TierIrreversible)
+	if !hasEffect(p, "identity_change") {
+		t.Errorf("effects = %v, want identity_change", p.Steps[0].Effects)
+	}
+	if p.Steps[0].Undo != "not_possible" {
+		t.Errorf("undo = %q, want not_possible", p.Steps[0].Undo)
+	}
+}
+
 // A tag is not a free field: uppercase, spaces, dots and text outside ASCII never
 // reach a plan.
 func TestHostileTagStringsAreRefusedBeforeAPlan(t *testing.T) {
@@ -280,6 +322,68 @@ func TestHostileTagStringsAreRefusedBeforeAPlan(t *testing.T) {
 	}
 	if _, err := call(t, newRegistry(t), env, "device_set_tags", string(in)); code(err) != tkerr.CredentialClassDisabled {
 		t.Fatalf("no write credential = %v, want credential_class_disabled", err)
+	}
+}
+
+// A device that carries a tag longer than the helper's parser accepts has no change the
+// helper could approve: the tag sits in the plan's pre-image, and the parser would refuse
+// the whole plan. The planner says so before it seals anything and never repeats the
+// tag; a tag of exactly the cap is still a device it can plan for.
+func TestDeviceSetTagsRefusesADeviceWithALongTag(t *testing.T) {
+	long := "tag:" + strings.Repeat("a", plan.MaxTagName+1)
+	_, env, st := planEnv(t, "tagged-devices", []string{"tag:a", long})
+	_, err := call(t, newRegistry(t), env, "device_set_tags", `{"device":"`+planDevice+`","tags":["tag:a"]}`)
+	if code(err) != tkerr.ValidationFailed {
+		t.Fatalf("err = %v, want validation_failed", err)
+	}
+	const want = "the device carries a tag tailkeeper cannot approve a change to"
+	if got := tkerr.From(err).Message; got != want {
+		t.Errorf("message = %q, want %q", got, want)
+	}
+	if entries, _ := os.ReadDir(st.Dir); len(entries) != 0 {
+		t.Errorf("plans directory holds %d entries, want none: a refused request makes no plan", len(entries))
+	}
+	edge := "tag:" + strings.Repeat("a", plan.MaxTagName)
+	_, env, st = planEnv(t, "tagged-devices", []string{"tag:a", edge})
+	r := setTags(t, env, "tag:a")
+	if got := mustPlan(t, st, r.PlanID).Steps[0].PreImage; !strings.Contains(string(got), edge) {
+		t.Errorf("pre-image = %s, want it to hold the tag of exactly 64 characters", got)
+	}
+}
+
+// The cap is not the only rule of the helper's parser: it reads the tags the device
+// carries with plan.ValidTag, and refuses the whole plan for any tag that fails it. A
+// device that carries upper case, an underscore, a dot, a space, no prefix or an empty
+// name is refused by the planner, before anything is sealed and returned, with the
+// words of the long tag's refusal, and the tag is never repeated.
+func TestDeviceSetTagsRefusesADeviceWithAnInvalidTag(t *testing.T) {
+	const want = "the device carries a tag tailkeeper cannot approve a change to"
+	for _, c := range []struct{ name, tag string }{
+		{"upper case", "tag:Prod"},
+		{"an underscore", "tag:ci_bot"},
+		{"a dot", "tag:ci.bot"},
+		{"a space", "tag:ci bot"},
+		{"no prefix", "ci-bot"},
+		{"an empty name", "tag:"},
+		{"a name past the cap", "tag:" + strings.Repeat("a", plan.MaxTagName+1)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, env, st := planEnv(t, "tagged-devices", []string{"tag:a", c.tag})
+			_, err := call(t, newRegistry(t), env, "device_set_tags", `{"device":"`+planDevice+`","tags":["tag:a"]}`)
+			if code(err) != tkerr.ValidationFailed {
+				t.Fatalf("err = %v, want validation_failed", err)
+			}
+			got := tkerr.From(err).Message
+			if got != want {
+				t.Errorf("message = %q, want %q", got, want)
+			}
+			if c.tag != "tag:" && strings.Contains(got, c.tag) {
+				t.Errorf("message %q repeats the device's tag", got)
+			}
+			if entries, _ := os.ReadDir(st.Dir); len(entries) != 0 {
+				t.Errorf("plans directory holds %d entries, want none: a refused request makes no plan", len(entries))
+			}
+		})
 	}
 }
 

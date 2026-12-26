@@ -421,6 +421,10 @@ func (l *liveRun) invoke(name string, record bool, extra ...string) map[string]a
 		l.problem(name, "is not a registered tool")
 		return nil
 	}
+	if _, exempt := liveExempt[name]; exempt {
+		l.problem(name, "is exempt from the live run and must not be called")
+		return nil
+	}
 	l.ran[name] = true
 	l.calls++
 	if tool.Meta.Tier == registry.TierOffline && tool.Meta.Credential == registry.CredNone {
@@ -994,18 +998,27 @@ func envValue(env []string, key string) string {
 	return ""
 }
 
-// verifyCoverage adds a problem for every registered tool the run did not exercise,
-// and one if the results are not exactly one per tool. A tool added to the registry
-// without a line in all() is caught here, not left out of the acceptance run unseen.
+// liveExempt are the registered tools the live run must not call, each with its reason. The
+// run calls every other tool once. setup_writes opens the Touch ID helper's setup window on
+// the owner's Mac, which an acceptance run must never do; the owner runs it by hand.
+var liveExempt = map[string]string{"setup_writes": "opens a window on the owner's Mac"}
+
+// verifyCoverage adds a problem for every registered tool the run did not exercise that is
+// not exempt, and one if the results are not exactly one per such tool. A tool added to the
+// registry without a line in all() is caught here, not left out of the acceptance run unseen.
 func (l *liveRun) verifyCoverage() {
-	all := l.reg.All()
-	for _, tool := range all {
+	want := 0
+	for _, tool := range l.reg.All() {
+		if _, exempt := liveExempt[tool.Meta.Name]; exempt {
+			continue
+		}
+		want++
 		if !l.ran[tool.Meta.Name] {
 			l.problem(tool.Meta.Name, "was not exercised: add it to liveRun.all")
 		}
 	}
-	if len(l.results) != len(all) {
-		l.problem("all", fmt.Sprintf("%d results for %d tools", len(l.results), len(all)))
+	if len(l.results) != want {
+		l.problem("all", fmt.Sprintf("%d results for %d tools", len(l.results), want))
 	}
 }
 

@@ -39,15 +39,17 @@ type Writer struct {
 }
 
 // NewWriter builds a Writer for tailnet using cred, whose token request carries
-// scopes and tags (§7.4). allowed holds the operations the plan's steps need, each
+// scopes and optional tags (§7.4). allowed holds the operations the plan's steps need, each
 // "METHOD escapedPath", such as "POST /api/v2/device/nAAAA11CNTRL/tags"; GET is
 // always allowed. It makes no network call. ctx must outlive the Writer: token
 // requests made on its behalf stop when ctx ends.
 //
-// For an OAuth client the token request asks for the plan's scopes and tags, and
-// the token endpoint refuses more than the client holds. For a federated identity
-// the token is unscoped: whether the exchange endpoint accepts narrower scopes is
-// unverified, so the identity must be one per class until it is.
+// For an OAuth client the token request carries scopes and optional tags; when
+// tags is empty the token inherits the client's own tags (needed for device tag
+// writes, where the client's owner tag must remain on the token for tagOwners).
+// For a federated identity the token is unscoped: whether the exchange endpoint
+// accepts narrower scopes is unverified, so the identity must be one per class
+// until it is.
 func NewWriter(ctx context.Context, tailnet string, cred creds.Write, scopes, tags, allowed []string, opt Options) (*Writer, error) {
 	if opt.BaseURL == "" {
 		opt.BaseURL = DefaultBaseURL

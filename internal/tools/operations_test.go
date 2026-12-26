@@ -150,9 +150,11 @@ func TestEveryToolSendsExactlyTheOperationsItDeclares(t *testing.T) {
 	seen := map[string]bool{}
 	for _, tool := range reg.All() {
 		declared := tool.Meta.Operations
-		if len(declared) == 0 || tool.Meta.Plans {
+		if len(declared) == 0 || tool.Meta.Plans || tool.Meta.Setup {
 			// A plan-gated tool sends GETs and makes a plan; its declared operations
-			// are the ones the plan's child may send, checked where the child runs.
+			// are the ones the plan's child may send, checked where the child runs. A setup
+			// tool hands its request to the surface's setup, which makes the policy read
+			// (TestSetupWritesSendsTheSetupFrameWithTheSelectedTailnet checks it in internal/app).
 			continue
 		}
 		seen[tool.Meta.Name] = true

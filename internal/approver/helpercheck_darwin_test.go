@@ -309,3 +309,84 @@ func TestExecRunnerReportsExitCode(t *testing.T) {
 		t.Fatal("ExecRunner started a missing absolute path, want an error")
 	}
 }
+
+// signedProbeFile builds helperprobe, signs a copy ad-hoc (with the hardened
+// runtime when asked) and returns the copy's path and CDHash. It does not start
+// it: the bundle checks read the file on disk.
+func signedProbeFile(t *testing.T, hardened bool) (path, cdhash string) {
+	t.Helper()
+	if _, err := os.Stat(CodesignPath); err != nil {
+		t.Skipf("skipping: %s is not installed: %v", CodesignPath, err)
+	}
+	dir := t.TempDir()
+	built := filepath.Join(dir, "helperprobe")
+	build := exec.Command("go", "build", "-o", built, "./testdata/helperprobe")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build helperprobe: %v\n%s", err, out)
+	}
+	path = filepath.Join(dir, "helper")
+	copyFile(t, built, path)
+	signProbe(t, path, hardened)
+	cdhash, err := readCDHash(context.Background(), path)
+	if err != nil {
+		t.Fatalf("read the CDHash of %s: %v", path, err)
+	}
+	return path, cdhash
+}
+
+// The bundle check's real command lines are accepted by the real codesign: a
+// hardened ad-hoc signed file satisfies the requirement that names its own cdhash.
+func TestDarwinCheckBundleAcceptsAHardenedFileByCdhash(t *testing.T) {
+	path, cdhash := signedProbeFile(t, true)
+	if err := checkBundle(context.Background(), path, Expect{Requirement: cdhashRequirement(cdhash)}, ExecRunner); err != nil {
+		t.Fatalf("checkBundle = %v, want the hardened ad-hoc signed file accepted", err)
+	}
+}
+
+// A file changed after it was signed fails the strict verify, though the cdhash
+// requirement still names the signature it carries.
+func TestDarwinCheckBundleRefusesAFileChangedAfterSigning(t *testing.T) {
+	path, cdhash := signedProbeFile(t, true)
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatalf("open the signed file: %v", err)
+	}
+	if _, err := file.WriteString("changed after signing"); err != nil {
+		t.Fatalf("append to the signed file: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close the signed file: %v", err)
+	}
+	err = checkBundle(context.Background(), path, Expect{Requirement: cdhashRequirement(cdhash)}, ExecRunner)
+	e := requireCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "not the signed tailkeeper helper") {
+		t.Fatalf("message %q does not name the unsigned helper", e.Message)
+	}
+}
+
+// A file signed without the hardened runtime satisfies its own cdhash requirement
+// and is refused by the flag check.
+func TestDarwinCheckBundleRefusesAnUnhardenedFile(t *testing.T) {
+	path, cdhash := signedProbeFile(t, false)
+	err := checkBundle(context.Background(), path, Expect{Requirement: cdhashRequirement(cdhash)}, ExecRunner)
+	e := requireCode(t, err, tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "hardened runtime") {
+		t.Fatalf("message %q does not say the hardened runtime is missing", e.Message)
+	}
+}
+
+// The production requirement refuses an ad-hoc signed file, whose signature is not
+// anchored to Apple's Developer ID chain, and such a file has no Team ID to pin.
+func TestDarwinProductionBundleChecksRefuseAnAdHocFile(t *testing.T) {
+	path, _ := signedProbeFile(t, true)
+	e := requireCode(t, CheckBundle(context.Background(), path, "ABCDE12345"), tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "not the signed tailkeeper helper") {
+		t.Fatalf("message %q does not name the unsigned helper", e.Message)
+	}
+	teamID, err := TeamIDOf(context.Background(), path)
+	e = requireCode(t, err, tkerr.ApprovalDenied)
+	if teamID != "" || !strings.Contains(e.Message, "no Team ID") {
+		t.Fatalf("TeamIDOf = %q, %v, want no Team ID for an ad-hoc signed file", teamID, err)
+	}
+	_ = requireCode(t, CheckBundle(context.Background(), path, "abcde12345"), tkerr.ConfigInvalid)
+}

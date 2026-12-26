@@ -363,3 +363,185 @@ func TestCheckHelperAcceptsSignedHelper(t *testing.T) {
 		})
 	}
 }
+
+// testBundle is where the helper app is installed, the path the bundle checks
+// are given in the tests.
+const testBundle = "/Applications/tailkeeper Approver.app"
+
+// teamIDOutput is what codesign -d --verbose=4 wrote to stderr for a signed
+// helper app: the lines are the real ones from an ad-hoc signed Mach-O on macOS 27,
+// with a made-up path, identifier, name and Team ID, and the digest lines left out.
+const teamIDOutput = `Executable=/Applications/tailkeeper Approver.app/Contents/MacOS/approver
+Identifier=dev.example.helper
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20500 size=3859 flags=0x10000(runtime) hashes=115+2 location=embedded
+VersionPlatform=1
+Hash type=sha256 size=32
+Executable Segment base=0
+Page size=16384
+Authority=Developer ID Application: Example Developer (ABCDE12345)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Info.plist entries=12
+TeamIdentifier=ABCDE12345
+Runtime Version=26.2.0
+Sealed Resources version=2 rules=13 files=3
+Internal requirements count=1 size=180
+Total signatures=1
+`
+
+// The bundle check asks codesign two things, about the path: a strict verify
+// against the requirement and a read of the flags. Both use the absolute codesign
+// path, and the path with its space in it is one argument.
+func TestCheckBundleArgsExact(t *testing.T) {
+	run := &fakeRunner{results: passingResults(runtimeFlags)}
+	if err := checkBundle(context.Background(), testBundle, Expect{Requirement: testRequirement}, run.run); err != nil {
+		t.Fatalf("checkBundle = %v, want the fake bundle accepted", err)
+	}
+	want := []recordedCall{
+		{path: CodesignPath, args: []string{"--verify", "--strict", "-R=" + testRequirement, testBundle}},
+		{path: CodesignPath, args: []string{"-d", "--verbose=2", testBundle}},
+	}
+	if !reflect.DeepEqual(run.calls, want) {
+		t.Fatalf("checkBundle ran %+v, want %+v", run.calls, want)
+	}
+}
+
+// A bundle whose signature does not satisfy the requirement is refused with the
+// plain message, and its flags are never read.
+func TestCheckBundleRefusesAFailedVerify(t *testing.T) {
+	run := &fakeRunner{results: []runResult{{
+		stderr:   []byte("a sealed resource is missing or invalid\n"),
+		exitCode: 3,
+	}}}
+	e := requireCode(t, checkBundle(context.Background(), testBundle, Expect{Requirement: testRequirement}, run.run),
+		tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "the Touch ID helper is not the signed tailkeeper helper") {
+		t.Fatalf("message %q does not name the unsigned helper", e.Message)
+	}
+	if len(run.calls) != 1 {
+		t.Fatalf("checkBundle ran %d commands after a failed verify, want 1", len(run.calls))
+	}
+}
+
+// The hardened runtime is required of the bundle unless the caller allows
+// otherwise.
+func TestCheckBundleRefusesUnhardened(t *testing.T) {
+	run := &fakeRunner{results: passingResults(plainFlags)}
+	e := requireCode(t, checkBundle(context.Background(), testBundle, Expect{Requirement: testRequirement}, run.run),
+		tkerr.ApprovalDenied)
+	if !strings.Contains(e.Message, "hardened runtime") {
+		t.Fatalf("message %q does not say the hardened runtime is missing", e.Message)
+	}
+	allowed := &fakeRunner{results: passingResults(plainFlags)}
+	if err := checkBundle(context.Background(), testBundle, Expect{Requirement: testRequirement, AllowUnhardened: true}, allowed.run); err != nil {
+		t.Fatalf("checkBundle with the exception = %v, want the unhardened bundle accepted", err)
+	}
+}
+
+// A relative path depends on the working directory and a path that begins with a
+// dash is an option to codesign: both are refused before codesign runs, for the
+// check and for the Team ID read.
+func TestCheckBundleRefusesARelativePathAndADashPath(t *testing.T) {
+	for _, path := range []string{"tailkeeper Approver.app", "./Approver.app", "-R=anchor apple", "--verify", ""} {
+		run := &fakeRunner{}
+		err := checkBundle(context.Background(), path, Expect{Requirement: testRequirement}, run.run)
+		_ = requireCode(t, err, tkerr.ConfigInvalid)
+		_, err = readTeamID(context.Background(), path, run.run)
+		_ = requireCode(t, err, tkerr.ConfigInvalid)
+		if len(run.calls) != 0 {
+			t.Fatalf("codesign ran for the path %q", path)
+		}
+	}
+}
+
+// A runner that cannot start codesign is a refusal that keeps the cause, whichever
+// of the two commands it was.
+func TestCheckBundleRunnerError(t *testing.T) {
+	cause := errors.New("exec: codesign: no such file or directory")
+	for _, tc := range []struct {
+		name    string
+		results []runResult
+	}{
+		{"verify", []runResult{{err: cause}}},
+		{"flags", []runResult{{}, {err: cause}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := &fakeRunner{results: tc.results}
+			err := checkBundle(context.Background(), testBundle, Expect{Requirement: testRequirement}, run.run)
+			_ = requireCode(t, err, tkerr.ApprovalDenied)
+			if !errors.Is(err, cause) {
+				t.Fatalf("error = %v, want the runner failure in its chain", err)
+			}
+		})
+	}
+}
+
+// The Team ID is the value of the one TeamIdentifier= line, and codesign is asked
+// for it by path with one command.
+func TestReadTeamIDParsesTheLine(t *testing.T) {
+	run := &fakeRunner{results: []runResult{{stderr: []byte(teamIDOutput)}}}
+	got, err := readTeamID(context.Background(), testBundle, run.run)
+	if err != nil || got != "ABCDE12345" {
+		t.Fatalf("readTeamID = %q, %v, want ABCDE12345", got, err)
+	}
+	want := []recordedCall{{path: CodesignPath, args: []string{"-d", "--verbose=4", testBundle}}}
+	if !reflect.DeepEqual(run.calls, want) {
+		t.Fatalf("readTeamID ran %+v, want %+v", run.calls, want)
+	}
+}
+
+// An ad-hoc or unsigned build prints no Team ID line, or prints "not set": there
+// is nothing to pin.
+func TestReadTeamIDRefusesNoLine(t *testing.T) {
+	for name, stderr := range map[string]string{
+		"no line":   strings.ReplaceAll(teamIDOutput, "TeamIdentifier=ABCDE12345\n", ""),
+		"not set":   strings.ReplaceAll(teamIDOutput, "TeamIdentifier=ABCDE12345", "TeamIdentifier=not set"),
+		"no output": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := &fakeRunner{results: []runResult{{stderr: []byte(stderr)}}}
+			_, err := readTeamID(context.Background(), testBundle, run.run)
+			e := requireCode(t, err, tkerr.ApprovalDenied)
+			if !strings.Contains(e.Message, "no Team ID") {
+				t.Fatalf("message %q does not say there is no Team ID", e.Message)
+			}
+		})
+	}
+}
+
+// A directory name with a line break can carry a TeamIdentifier= line of its own
+// choosing, so a second such line is a refusal, not a second opinion.
+func TestReadTeamIDRefusesTwoLines(t *testing.T) {
+	decoy := "Executable=/tmp/x\nTeamIdentifier=ZZZZZ99999\n" + teamIDOutput
+	run := &fakeRunner{results: []runResult{{stderr: []byte(decoy)}}}
+	_, err := readTeamID(context.Background(), testBundle, run.run)
+	_ = requireCode(t, err, tkerr.ApprovalDenied)
+}
+
+// The value is ten upper-case letters or digits, the whole of it: anything else is
+// not a Team ID the requirement builder would accept either.
+func TestReadTeamIDRefusesAMalformedID(t *testing.T) {
+	for _, value := range []string{"abcde12345", "ABCDE1234", "ABCDE123456", "ABCDE12345 ", " ABCDE12345", "ABCDE-2345", ""} {
+		run := &fakeRunner{results: []runResult{{stderr: []byte("TeamIdentifier=" + value + "\n")}}}
+		_, err := readTeamID(context.Background(), testBundle, run.run)
+		if err == nil {
+			t.Errorf("readTeamID accepted the value %q", value)
+		}
+	}
+}
+
+// A runner that cannot start codesign keeps its cause; codesign exiting non-zero
+// leaves nothing to read.
+func TestReadTeamIDRunnerError(t *testing.T) {
+	cause := errors.New("exec: codesign: no such file or directory")
+	run := &fakeRunner{results: []runResult{{err: cause}}}
+	_, err := readTeamID(context.Background(), testBundle, run.run)
+	_ = requireCode(t, err, tkerr.ApprovalDenied)
+	if !errors.Is(err, cause) {
+		t.Fatalf("error = %v, want the runner failure in its chain", err)
+	}
+	failed := &fakeRunner{results: []runResult{{stderr: []byte(teamIDOutput), exitCode: 1}}}
+	_, err = readTeamID(context.Background(), testBundle, failed.run)
+	_ = requireCode(t, err, tkerr.ApprovalDenied)
+}

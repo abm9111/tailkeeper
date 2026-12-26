@@ -408,6 +408,8 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestPlanApplyReportsAnUnknownOutcomeAsExit11` (`internal/cli`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlanHelpNamesEveryCommand` (`internal/cli`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlanIDsThatCouldNameAPathAreRefused` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestDeviceSetTagsRefusesADeviceWithALongTag` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestDeviceSetTagsRefusesADeviceWithAnInvalidTag` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlannerRefusesWithoutAWriteCredential` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlannerSendsNoWrite` (`internal/tools`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
 - `TestPlanPruneIsACLICommandOnly` (`internal/cli`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
@@ -533,4 +535,138 @@ The extracted MCPB process tests carry `//go:build darwin` and execute only on m
 - `TestXDarwinDecoyPathUnhardenedRefused` (`internal/approver`): the helper check runs the macOS code-signing tool against a live process, which Windows does not have.
 - `TestXDarwinProductionRequirementCompiles` (`internal/approver`): the test runs the macOS requirement parser, which Windows does not have.
 - `TestXExecRunnerStartsWithAnEmptyEnvironment` (`internal/approver`): the test exercises the Darwin-only code-signing runner, which Windows does not have.
+- `TestDarwinLauncherPassesTheSocketAsDescriptorThree` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherArgvIsExactlyTheMode` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherChecksThePidBeforeWritingAnything` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestLauncherKillsTheChildWhenTheCheckFails` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherRefusesAnAdHocHelperWithTheRealRunner` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherRefusesARelativePathAMissingExecutableAndASymlink` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherRefusesABadTeamID` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherStartsWithAnEmptyEnvironmentAndNoStandardIO` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherStartsTheHelperInItsOwnProcessGroup` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherCapturesTheHelpersStandardError` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherCapsTheHelpersStandardError` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinWaitReturnsTheHelpersExitCode` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinLauncherRefusesAnExecutableThatCannotStart` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestDarwinKillReapsTheChild` (`internal/approver`): the test runs the macOS helper launcher, which starts a stand-in helper over a Unix socket pair, and Windows has neither.
+- `TestRefuseAfterKillSaysWhenTheHelperDidNotStop` (`internal/approver`): the test runs the macOS helper launcher's kill-and-refuse step, which Windows does not have.
+- `TestDarwinCheckBundleAcceptsAHardenedFileByCdhash` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
+- `TestDarwinCheckBundleRefusesAFileChangedAfterSigning` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
+- `TestDarwinCheckBundleRefusesAnUnhardenedFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
+- `TestDarwinProductionBundleChecksRefuseAnAdHocFile` (`internal/approver`): the bundle check runs the macOS code-signing tool against a file the test signed, which Windows does not have.
+- `TestFakeOverARealSocketpair` (`internal/approver/helpertest`): the test runs the fake helper over a real Unix socket pair, which Windows does not have.
+- `TestTouchIDAppliesAndRecordsTheVerifiedApproval` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDWritesNoSignatureFile` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDIntentCarriesNoApproval` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDSendsTheTiersMinimumAssurance` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDExplainerModelledOnlyForDeviceSetTags` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDPasswordAsPresenceReachesTheResult` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDPreconditionFailedIsAFailedResultWithTheCode` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDSignedFailedWith4xxIsAFinishedFailure` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDFailedWithSignatureIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDFailedWithoutSignatureReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDOutcomeUnknownIsKept` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDBadSignatureOnAnAppliedResultIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDWrongKeysSendNoPlan` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDGateRecheckFailureAfterAWriteIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDKillSwitchFlippedDuringThePopupStillRecordsTheWrite` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDWriteDuringThePopupIsAppliedEvenIfThePlanExpiredMeanwhile` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRefusesAnUnpinnedApprover` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRefusesWithoutAService` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRefusesALongTagPlanBeforeLaunching` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDKillSwitchStopsBeforeTheHelperIsLaunched` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRecordIntentFailureReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDClosedServiceReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDStopsWhenTheClaimCannotBeTaken` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDSecondApplyAfterAWriteIsPlanUsed` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDLaunchUsesThePinnedTeamIDAndPath` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestSignedPlanKeepsTheSSHRouteEvenWithAnApprover` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApplyWithBlocksOnTheHelper` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApplyPendingWithReturnsErrPendingAndALaterCallWaits` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDDeniedMarksThePlanDeniedAndAuditsDenied` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDDeniedMarkerFailureKeepsTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDDeniedPlanIsRefusedOnApplyAgainWithoutLaunching` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDRefusedNamesTheRefusal` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDBusyHelperIsAPlainError` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDCancelledSessionLeavesThePlanPending` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDHelperBoundIsApprovalTimeout` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDApprovedNotRunIsUpstreamUnavailable` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDChannelFailureBeforeTheApproveFrameReleasesTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDClosedServiceAuditsNotRun` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDChannelFailureAfterTheApproveFrameIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDGoSideTimeoutKeepsTheClaim` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDUnansweredCancelAfterSendIsOutcomeUnknown` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDDeniedBeforeThePlanWasSentIsNotFinal` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDCancelledOrRefusedPlanCanBeAppliedAgain` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDNoWriteOutcomesSaveNoResultFile` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestTouchIDCancelBeforeThePlanIsSentSendsNothing` (`internal/executor`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestSSHRouteRefusesADeniedPlan` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestApplyWithRefusesADeniedPlanBeforeTheSignatureCheck` (`internal/executor`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestMarkDeniedWritesAPrivateMarker` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestMarkDeniedIsIdempotentAndRefusesAMalformedID` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestStateReportsDeniedAfterAResultAndBeforeUsed` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestStateResultWinsOverDenied` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestRemoveDeletesTheDeniedMarker` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestADeniedPlanIsNotCountedAsPending` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestNotRunAndDeniedAreNeverResultStatuses` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestMarkDeniedReportsAMarkerItCannotWrite` (`internal/plan`): plan files need private POSIX modes, which Windows does not report, and this slice does not support plans there.
+- `TestPlanStatusAndApplyReportADeniedPlan` (`internal/cli`): the write path needs private plan files and ssh-keygen, which this slice does not support on Windows.
+- `TestPlannerAcceptsATouchIDApproverAsAWriteRoute` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestReceiptOffersPlanApplyForTouchID` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanStatusShowsTheLastAttempt` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanStatusDescribesAPlanWhoseWindowIsOpen` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanStatusReportsADeniedPlanAsDenied` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanApplyAnswersApprovalPendingForAnErrPending` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestApprovalPendingMessageSaysNoLaterCallClosesTheWindow` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestApprovalStatusOfUnknownPlan` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApplyPlanTwiceWhileLiveIsStillPending` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApprovalStatusOfReportsTheOpenWindowThenTheLastAttempt` (`internal/app`): the Touch ID write path needs private plan files, which this slice does not support on Windows.
+- `TestApplyPlanOverMCPReturnsApprovalPendingAfterThirtySeconds` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanStatusReportsApprovalPendingThenTheOutcome` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlanApplyOfADeniedPlanIsApprovalDenied` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestWriteToolsAreAdvertisedWithOnlyAnApprover` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestSetupWritesRefusesATagWithoutAnOwnerEntry` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesRefusesWhenTailkeeperHasNoOwnerEntryItself` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesRefusesWhenTailkeeperOwnsMoreThanChosen` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestCheckSetupPolicyNamesEachProblemAndTheLinesToAdd` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesSendsTheSetupFrameWithTheSelectedTailnet` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesPinsTheKeysAndTheTeamID` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesKeepsACustomHelperPath` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesTeamIDComesFromTheBundleOnce` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesNamesEachRefusal` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesPendingThenCheck` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesWithOtherTagsWhileRunningIsAConflict` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesCheckWithNothingRunning` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesCheckAfterSuccessSaysConfiguredAgain` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesRefusesASystemConfiguration` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesRefusesOffMac` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesNeedsAServiceAndAConfiguration` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesLeavesTheConfigurationWhenTheHelperRefuses` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesConfigWriteFailureShowsTheBlock` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesBlocksForTheCommandLine` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesCancelOverMCPSendsCancel` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupFailureMapsEachEndOfASetup` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestBuildWiresSetupWrites` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupResultCopiesTheTagsItReports` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestSetupWritesAnswerOfAFinishedSetupSharesNoTagsWithALaterCheck` (`internal/app`): setup writes the owner's user configuration, which needs private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestMCPCancelledPlanApplySendsCancelAndLeavesThePlanPending` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPCancelledJoinedPlanApplyLeavesTheWindowOpen` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPPlanApplyAnswersApprovalPendingThenPlanStatusReportsTheOutcome` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPPlanApplyDeniedIsApprovalDeniedAndPlanStatusSaysDenied` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPShutdownCancelsALiveSession` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPApprovalPendingResultHasNoSecret` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestMCPSetupWritesPendingThenCheck` (`internal/mcpserver`): the setup_writes tool is advertised on macOS only, and the test runs a setup against the owner's user configuration, which needs private POSIX files that Windows does not report.
+- `TestTouchIDCeremonyAgainstTheFakes` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestTouchIDDeniedPlanStaysDeniedAndNeedsANewPlan` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestTouchIDBusyHelperLeavesThePlanPending` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestTouchIDBusyHelperIsAPlainErrorAtTheCommandLine` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestTouchIDSetupRefusalIsNamed` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestTouchIDOffMacRefusesWithUnsupportedTarget` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestTouchIDOldPlanWithALongTagIsRefusedBeforeTheHelper` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestTouchIDWriteThatFailsVerificationIsOutcomeUnknown` (`cmd/tailkeeper`): the Touch ID ceremony writes the owner's user configuration, plan files and the audit log, which need private POSIX files that Windows does not report, and the helper is a macOS app.
+- `TestPlannerRefusalNamesTheTouchIDRouteToo` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestHiddenReasonForAWriteToolNamesBothWriteRoutes` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestPlannerRefusesAnApproverThatCannotRunHere` (`internal/tools`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestUnpinnedApproverHidesTheWriteToolsButNotSetup` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
+- `TestHiddenReasonNamesAnApproverThatCannotRun` (`internal/mcpserver`): the write path needs private plan files, which this slice does not support on Windows.
 <!-- windows-excluded:end -->

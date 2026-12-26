@@ -50,6 +50,7 @@ var programHints = map[Code]string{
 	KillSwitch:              "Do not retry: the owner turned writes off with the DISABLED marker; ask them to remove it.",
 	ApprovalRequired:        "Do not retry now: the plan is waiting for the owner's signature; show them the plan ID and digest, and apply it once they have signed it.",
 	ApprovalDenied:          "Do not retry: the approval does not meet the plan's tier or its signature requirement; make a new plan and approve it as the message says.",
+	ApprovalTimeout:         "Do not retry on your own: nobody answered the approval window in time; tell the owner, and call plan_apply again only when they are at the Mac.",
 	CredentialClassDisabled: "Do not retry: the credential class this tool needs is not configured; report it to the owner.",
 
 	PlanExpired: "Do not retry: the plan is older than its lifetime; make a new plan from the current state.",

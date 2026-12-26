@@ -69,13 +69,19 @@ type SetupBody struct {
 var Outcomes = []string{"applied", "precondition_failed", "failed", "outcome_unknown", "not_run", "denied", "refused"}
 
 // Refusals is the closed set of refusal names: the Swift Refusal cases in
-// snake_case, plus presence_unavailable for a presence tier on a Mac without
-// usable biometry and without the opt-in (R7).
+// snake_case, presence_unavailable for a presence tier on a Mac without usable
+// biometry and without the opt-in (R7), and the fourteen setup refusals that
+// travel under their own names (ruling C9). not_configured stays in the set:
+// an older helper build still folds a failed setup into it.
 var Refusals = []string{
 	"unsupported_tool", "lifetime_too_long", "expired", "precondition_drift",
 	"kill_switch_on", "rate_limited", "suppressed_after_deny", "daily_cap",
 	"busy", "already_used", "epoch_too_old", "not_configured",
 	"wrong_key_class", "state_unsaved", "presence_unavailable",
+	"bad_paste", "not_authenticated", "over_scoped", "scope_missing",
+	"wrong_scope", "token_failed", "store_failed", "keys_failed",
+	"test_denied", "proof_failed", "already_configured", "in_progress",
+	"cancelled", "undo_incomplete",
 }
 
 // signatureOutcomes is the closed set of outcomes whose result may carry a

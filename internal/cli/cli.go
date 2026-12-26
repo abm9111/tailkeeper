@@ -862,7 +862,13 @@ func (r *Runner) mcp(ctx context.Context, g globals, args []string) int {
 	if err != nil {
 		return r.fail(err, false)
 	}
-	if err := r.ServeMCP(ctx, srv); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) {
+	err = r.ServeMCP(ctx, srv)
+	if a.Approval != nil {
+		// The client may go away without the serving context ending (stdin closes): a window
+		// still open then is cancelled before the process exits. Closing twice is harmless.
+		a.Approval.Close()
+	}
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) {
 		return r.fail(tkerr.Wrap(tkerr.Internal, err, "the MCP session ended with an error: "+err.Error(), ""), false)
 	}
 	return 0
