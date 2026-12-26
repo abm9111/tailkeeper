@@ -39,7 +39,7 @@ type Writer struct {
 }
 
 // NewWriter builds a Writer for tailnet using cred, whose token request carries
-// scopes and tags (§7.4). allowed holds the operations the plan's steps need, each
+// scopes and optional tags (§7.4). allowed holds the operations the plan's steps need, each
 // "METHOD escapedPath", such as "POST /api/v2/device/nAAAA11CNTRL/tags"; GET is
 // always allowed. It makes no network call. ctx must outlive the Writer: token
 // requests made on its behalf stop when ctx ends.

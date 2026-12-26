@@ -451,6 +451,14 @@ final class TailscaleTests: XCTestCase {
         let omittedFacts = try await omittedClient.device("nAAAA11CNTRL", token: testAccessToken)
         XCTAssertTrue(omittedFacts.userOwned)
         XCTAssertEqual(omittedFacts.currentTags, [])
+
+        let nullTags = Array(
+            #"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":null,"user":"tagged-devices"}"#.utf8
+        )
+        let nullClient = TailscaleClient(transport: TailscaleFakeTransport([response(200, nullTags)]))
+        let nullFacts = try await nullClient.device("nAAAA11CNTRL", token: testAccessToken)
+        XCTAssertTrue(nullFacts.userOwned, "JSON null tags matches Go and fails closed as user-owned")
+        XCTAssertEqual(nullFacts.currentTags, [])
     }
 
     func testMissingUserIsBadBody() async throws {

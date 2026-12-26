@@ -481,7 +481,7 @@ Rules:
 
 ### 7.4 Per-plan tokens
 
-For OAuth clients, the child mints a fresh token for each plan with exactly the plan's scopes and, where relevant, tags. The OAuth token endpoint accepts `scope` and `tags` and refuses more than the client holds (`docs: features/oauth-clients`). A token copied from the child's memory is useful only for that plan's operations and only for an hour.
+For OAuth clients, the child mints a fresh token for each plan with the plan's scopes and, where relevant, tags. The OAuth token endpoint accepts `scope` and `tags` and refuses more than the client holds (`docs: features/oauth-clients`). For `device_set_tags`, the token request omits `tags` so the write token keeps the client's own owner tag (`tag:tailkeeper`): passing the plan's target tags replaces `tag:tailkeeper` on the token and causes `POST /api/v2/device/{id}/tags` to fail HTTP 400 under `tagOwners` (observed live 2026-12-26); setup still passes `tags` on its separate ownership-check token request. A token copied from the child's memory is useful only for that plan's operations and only for an hour.
 
 The guarantee is weaker elsewhere, and the spec says so:
 - For `oidc`, whether the exchange endpoint accepts narrower scopes is unverified (live acceptance item 9). Until it passes, configure one federated identity per class, and `doctor` reports the token as unscoped.

@@ -350,7 +350,7 @@ public struct TailscaleClient: Sendable {
             throw .badBody
         }
         var tags: [String] = []
-        if let tagsValue = member("tags") {
+        if let tagsValue = member("tags"), tagsValue != .null {
             guard case let .array(items) = tagsValue else { throw .badBody }
             for item in items {
                 guard case let .string(tag) = item else { throw .badBody }
