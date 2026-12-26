@@ -2356,10 +2356,11 @@ final class SessionTests: XCTestCase {
         }
     }
 
-    // Final review F1, M6: the write-token request must carry the write scope
-    // and the plan's tags — a token for narrower tags cannot make the write,
-    // and a token for wider tags would exceed what was approved.
-    func testWriteTokenRequestCarriesThePlanScopeAndTags() async throws {
+    // Live probe (2026-12-26): the approval-time write token must ask for the
+    // write scope without a tags parameter. Passing target tags replaces the
+    // OAuth client's own owner tag (tag:tailkeeper), which makes Tailscale
+    // reject POST /device/{id}/tags with HTTP 400.
+    func testWriteTokenRequestCarriesWriteScopeAndNoTags() async throws {
         let sealed = sealedPlanBytes(before: ["tag:ci"], after: ["tag:ci", "tag:deploy"])
         let transport = SessionTransport([
             tokenResponse(fakeReadAccess),
@@ -2384,7 +2385,10 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(writeTokens.count, 1, "the happy path sent exactly one write-token request")
         let fields = formFields(writeTokens[0].body)
         XCTAssertEqual(fields["scope"], "devices:core", "the write token did not ask for the write scope")
-        XCTAssertEqual(fields["tags"], "tag:ci tag:deploy", "the write token did not carry the plan's tags")
+        XCTAssertNil(
+            fields["tags"],
+            "the write token carried target tags instead of keeping the client's own owner tag"
+        )
     }
 
     // Review 4, n-3: the race tests covered the apply path only. A deny during

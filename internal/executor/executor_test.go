@@ -298,8 +298,8 @@ func TestChildSendsOnlyThePlansOperation(t *testing.T) {
 	if got := form.Get("scope"); got != "devices:core" {
 		t.Errorf("token scope = %q, want devices:core", got)
 	}
-	if got := form.Get("tags"); got != "tag:b" {
-		t.Errorf("token tags = %q, want tag:b", got)
+	if form.Has("tags") {
+		t.Errorf("token tags = %q, want absent: passing target tags replaces the client's own owner tag", form.Get("tags"))
 	}
 }
 

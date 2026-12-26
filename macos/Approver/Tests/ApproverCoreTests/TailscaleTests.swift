@@ -415,23 +415,42 @@ final class TailscaleTests: XCTestCase {
         )
     }
 
-    func testUserOwnedFromUserField() async throws {
-        let body = Array(
+    func testUserOwnedComesFromEmptyTags() async throws {
+        let consoleTagged = Array(
             #"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":["tag:ci"],"user":"alice@example.com"}"#.utf8
         )
-        let transport = TailscaleFakeTransport([response(200, body)])
-        let client = TailscaleClient(transport: transport)
-        let facts = try await client.device("nAAAA11CNTRL", token: testAccessToken)
-        XCTAssertTrue(facts.userOwned, "a tagged device can still belong to a person")
-        XCTAssertEqual(facts.currentTags, ["tag:ci"])
+        let consoleClient = TailscaleClient(transport: TailscaleFakeTransport([response(200, consoleTagged)]))
+        let consoleFacts = try await consoleClient.device("nAAAA11CNTRL", token: testAccessToken)
+        XCTAssertFalse(
+            consoleFacts.userOwned,
+            "a device carrying tags is already tag-owned even when user names the enrolling login"
+        )
+        XCTAssertEqual(consoleFacts.currentTags, ["tag:ci"])
 
         let tagged = Array(
             #"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":["tag:ci"],"user":"tagged-devices"}"#.utf8
         )
-        let taggedTransport = TailscaleFakeTransport([response(200, tagged)])
-        let taggedClient = TailscaleClient(transport: taggedTransport)
+        let taggedClient = TailscaleClient(transport: TailscaleFakeTransport([response(200, tagged)]))
         let taggedFacts = try await taggedClient.device("nAAAA11CNTRL", token: testAccessToken)
         XCTAssertFalse(taggedFacts.userOwned)
+
+        let emptyTaggedUser = Array(
+            #"{"name":"build-box","nodeId":"nAAAA11CNTRL","tags":[],"user":"tagged-devices"}"#.utf8
+        )
+        let emptyClient = TailscaleClient(transport: TailscaleFakeTransport([response(200, emptyTaggedUser)]))
+        let emptyFacts = try await emptyClient.device("nAAAA11CNTRL", token: testAccessToken)
+        XCTAssertTrue(
+            emptyFacts.userOwned,
+            "a device with no tags fails closed as user-owned even if user is tagged-devices"
+        )
+
+        let omittedTags = Array(
+            #"{"name":"build-box","nodeId":"nAAAA11CNTRL","user":"alice@example.com"}"#.utf8
+        )
+        let omittedClient = TailscaleClient(transport: TailscaleFakeTransport([response(200, omittedTags)]))
+        let omittedFacts = try await omittedClient.device("nAAAA11CNTRL", token: testAccessToken)
+        XCTAssertTrue(omittedFacts.userOwned)
+        XCTAssertEqual(omittedFacts.currentTags, [])
     }
 
     func testMissingUserIsBadBody() async throws {

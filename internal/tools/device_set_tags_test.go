@@ -249,6 +249,48 @@ func TestAnUntaggedDeviceIsUserOwnedEvenWithNoUser(t *testing.T) {
 	}
 }
 
+// A console-tagged device carries tags even when Tailscale still reports the
+// enrolling user's login in user rather than "tagged-devices": it is already
+// tag-owned, so adding a tag is escalation and removing a tag is reversible.
+func TestConsoleTaggedDeviceIsNotUserOwned(t *testing.T) {
+	_, env, st := planEnv(t, "owner@example.com", []string{"tag:phone"})
+	r := setTags(t, env, "tag:desktop", "tag:phone")
+	p := mustPlan(t, st, r.PlanID)
+	wantTier(t, p, registry.TierEscalation)
+	if !hasEffect(p, "access_grant") || hasEffect(p, "identity_change") {
+		t.Errorf("add effects = %v, want access_grant only", p.Steps[0].Effects)
+	}
+	if p.Steps[0].Undo != "restore_pre_image" {
+		t.Errorf("add undo = %q, want restore_pre_image", p.Steps[0].Undo)
+	}
+
+	_, env, st = planEnv(t, "owner@example.com", []string{"tag:desktop", "tag:phone"})
+	r = setTags(t, env, "tag:phone")
+	p = mustPlan(t, st, r.PlanID)
+	wantTier(t, p, registry.TierReversible)
+	if !hasEffect(p, "access_revoke") || hasEffect(p, "identity_change") {
+		t.Errorf("remove effects = %v, want access_revoke only", p.Steps[0].Effects)
+	}
+	if p.Steps[0].Undo != "restore_pre_image" {
+		t.Errorf("remove undo = %q, want restore_pre_image", p.Steps[0].Undo)
+	}
+}
+
+// A device reporting no tags fails closed as user-owned (irreversible), even if
+// user happens to say "tagged-devices".
+func TestUntaggedDeviceWithTaggedDevicesUserStillFailsClosed(t *testing.T) {
+	_, env, st := planEnv(t, "tagged-devices", nil)
+	r := setTags(t, env, "tag:prod")
+	p := mustPlan(t, st, r.PlanID)
+	wantTier(t, p, registry.TierIrreversible)
+	if !hasEffect(p, "identity_change") {
+		t.Errorf("effects = %v, want identity_change", p.Steps[0].Effects)
+	}
+	if p.Steps[0].Undo != "not_possible" {
+		t.Errorf("undo = %q, want not_possible", p.Steps[0].Undo)
+	}
+}
+
 // A tag is not a free field: uppercase, spaces, dots and text outside ASCII never
 // reach a plan.
 func TestHostileTagStringsAreRefusedBeforeAPlan(t *testing.T) {

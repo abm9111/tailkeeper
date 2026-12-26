@@ -483,7 +483,10 @@ func runStep(ctx context.Context, cfg *config.Loaded, p plan.Plan, getenv func(s
 	if err != nil {
 		return failed(codeOf(err))
 	}
-	w, err := api.NewWriter(ctx, p.TailnetID, cred, step.Scopes, in.Tags, step.Operations, opt)
+	// Omit tags on the token request so the write token keeps the OAuth client's
+	// own owner tag (tag:tailkeeper); requesting the target tags replaces it and
+	// makes Tailscale reject POST /device/{id}/tags with HTTP 400.
+	w, err := api.NewWriter(ctx, p.TailnetID, cred, step.Scopes, nil, step.Operations, opt)
 	if err != nil {
 		return failed(codeOf(err))
 	}

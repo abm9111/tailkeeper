@@ -576,7 +576,7 @@ public actor ApprovalSession {
                 clientID: approved.prepared.fetched.credentials.clientID,
                 secret: approved.prepared.fetched.credentials.secret,
                 scope: TailscaleClient.writeScope,
-                tags: plan.step.tags
+                tags: [] // keep client's own owner tag (tag:tailkeeper) for tagOwners
             )
         } catch {
             await recordLedger(approved, outcome: "not_run")

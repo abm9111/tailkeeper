@@ -106,11 +106,13 @@ func readDeviceForPlan(ctx context.Context, env *registry.Env, id string) (devic
 	return d, nil
 }
 
-// userOwned reports whether the device still belongs to a person. A device with no
-// user is still not owned by the tag set, and tagging it may drop the identity it
-// had, so it is treated as user-owned: an irreversible change (design §5.2).
+// userOwned reports whether the device still belongs to a person. A device with
+// no tags belongs to a person (or has unknown ownership, failing closed as an
+// irreversible identity change); a device carrying tags is already tag-owned
+// even when Tailscale reports the enrolling user's login in User rather than
+// "tagged-devices" (design §5.2).
 func userOwned(d deviceForPlan) bool {
-	return d.User != "tagged-devices"
+	return len(d.Tags) == 0
 }
 
 // statusApprovalPending is the status of a plan whose approval window is open on the owner's
