@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/abm9111/tailkeeper/internal/tkerr"
 )
 
@@ -212,15 +214,34 @@ func firstPid(t *testing.T, calls []recordedCall) int {
 	return pid
 }
 
+// expectedChildFDs returns the descriptors in [0, 32) a child started by spawn is
+// expected to hold: 0, 1, 2, descriptor 3 (the socketpair end), plus any descriptor
+// in [4, 32) that the test process itself already inherited without close-on-exec.
+// On macOS os/exec does not close descriptors Go's parent left unflagged (threat
+// model R1-4; the real helper closes them itself), whereas snapshotting before
+// launch still catches any descriptor spawn or socketPair opens without close-on-exec.
+func expectedChildFDs() string {
+	fds := []string{"0", "1", "2", "3"}
+	for fd := 4; fd < 32; fd++ {
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if err == nil && flags&unix.FD_CLOEXEC == 0 {
+			fds = append(fds, strconv.Itoa(fd))
+		}
+	}
+	return strings.Join(fds, ",")
+}
+
 // C12: the child gets the socket as descriptor 3 and nothing else of ours: its
-// descriptors are the three standard ones and the socket, so Go's own end of the
+// descriptors are the three standard ones, the socket, and only whatever unflagged
+// descriptors the test runner itself handed this process, so Go's own end of the
 // pair, which is close-on-exec, did not follow it.
 func TestDarwinLauncherPassesTheSocketAsDescriptorThree(t *testing.T) {
+	wantFDs := expectedChildFDs()
 	run := &fakeRunner{results: passingResults(runtimeFlags)}
 	proc := startEcho(t, echoLauncher(t, run.run), ModeApprove)
 	report := readReport(t, proc.Conn)
-	if report["socket"] != "true" || report["fds"] != "0,1,2,3" {
-		t.Fatalf("the helper's report = %v, want a socket on descriptor 3 and descriptors 0,1,2,3 only", report)
+	if report["socket"] != "true" || report["fds"] != wantFDs {
+		t.Fatalf("the helper's report = %v, want a socket on descriptor 3 and descriptors %s only", report, wantFDs)
 	}
 	echoes(t, proc.Conn, "ping")
 }

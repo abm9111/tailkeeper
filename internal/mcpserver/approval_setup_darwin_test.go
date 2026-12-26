@@ -130,6 +130,13 @@ func TestMCPSetupWritesPendingThenCheck(t *testing.T) {
 	if checked["status"] != "setup_pending" {
 		t.Errorf("setup_writes with check while the window is open = %v, want setup_pending", checked)
 	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(f.Launches()) == 0 {
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if got := f.Launches(); !slices.Equal(got, []approver.Mode{approver.ModeSetup}) {
 		t.Errorf("launches = %v, want the one setup the first call started", got)
 	}

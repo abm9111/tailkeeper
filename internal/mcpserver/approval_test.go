@@ -182,6 +182,7 @@ func TestMCPPlanApplyAnswersApprovalPendingThenPlanStatusReportsTheOutcome(t *te
 	if again["status"] != "approval_pending" {
 		t.Errorf("a second plan_apply while the window is open = %v, want approval_pending", again)
 	}
+	reached(t, "the helper to hold the plan", f.ApproveReceived())
 	if got := f.Launches(); len(got) != 1 {
 		t.Errorf("launches = %v, want one helper for both calls", got)
 	}
@@ -293,6 +294,7 @@ func TestMCPApprovalPendingResultHasNoSecret(t *testing.T) {
 			}
 		}
 	}
+	reached(t, "the helper to hold the plan", f.ApproveReceived())
 	if got := f.Launches(); !slices.Equal(got, []approver.Mode{approver.ModeApprove}) {
 		t.Errorf("launches = %v, want one approve", got)
 	}
