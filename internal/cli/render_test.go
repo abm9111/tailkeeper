@@ -45,7 +45,7 @@ func TestUsageNamesTheFlagsOfEveryCommand(t *testing.T) {
 	var b strings.Builder
 	(&Runner{}).usage(&b)
 	for _, want := range []string{
-		"tailkeeper mcp [--context NAME] [--profile reads|core|full] [--enable-alpha]\n",
+		"tailkeeper mcp [--context NAME] [--profile reads|core|full] [--areas AREA[,AREA...]] [--enable-alpha]\n",
 		"tailkeeper doctor [--context NAME] [--json] [--probe | --policy --out FILE [--tag TAG] [--admin-group GROUP] [--with-logins]]\n",
 		"tailkeeper scopes [--json] [--alpha]\n",
 		"tailkeeper audit verify [--json] | audit tail [-n N] [--json] | audit rotate [--json]\n",

@@ -170,11 +170,36 @@ func run(ctx context.Context, in Input) Report {
 		credentialChecks(ctx, &r, a, in)
 		privacyCheck(&r, a)
 		gateChecks(ctx, &r, a)
+		mcpAreasCheck(&r, a)
 	}
 	localChecks(ctx, &r, a)
 	catalogChecks(ctx, &r, a, in.Now)
 	auditChecks(&r, a, rl.err)
 	return r
+}
+
+// mcpAreasCheck validates mcp.areas against the live tool registry when configured.
+func mcpAreasCheck(r *Report, a *app.App) {
+	if a.Loaded == nil || a.Registry == nil || len(a.Loaded.Config.MCP.Areas) == 0 {
+		return
+	}
+	cfg := a.Loaded.Config
+	profile := cfg.MCP.Profile
+	if profile == "" {
+		profile = "reads"
+	}
+	helperRuns := a.Env != nil && a.Env.TouchID
+	writeOK := cfg.WriteRoute(a.Context, helperRuns)
+	list, err := a.Registry.ProfileFiltered(profile, cfg.MCP.EnableAlpha, writeOK, cfg.MCP.Areas)
+	if err != nil {
+		r.addErr("mcp areas", Fail, err)
+		return
+	}
+	if len(list) == 0 {
+		r.add("mcp areas", Fail, "mcp.areas advertises no tools under the configured profile and platform", "adjust mcp.areas, mcp.profile, mcp.enableAlpha, or the write route")
+		return
+	}
+	r.add("mcp areas", OK, fmt.Sprintf("%d tool(s) advertised across %s", len(list), strings.Join(cfg.MCP.Areas, ", ")), "")
 }
 
 // privacyCheck reports the privacy key (spec §7.6). It never shows key material.

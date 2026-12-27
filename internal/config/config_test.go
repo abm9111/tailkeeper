@@ -58,6 +58,13 @@ func TestParseRejects(t *testing.T) {
 		{"oidc no client", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"oidc"}}}}}`, "the oidc provider needs \"clientId\""},
 		{"bad default", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"defaultContext":"q"}`, "defaultContext \"q\" is not a defined context"},
 		{"bad profile", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"profile":"all"}}`, "mcp.profile \"all\" must be reads, core or full"},
+		{"empty areas", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":[]}}`, "mcp.areas must not be empty"},
+		{"all area", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":["all"]}}`, `mcp.areas must not contain "all"`},
+		{"upper area", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":["ACL"]}}`, "mcp.areas entry \"ACL\" must match"},
+		{"blank area", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":[""]}}`, "mcp.areas entry \"\" must match"},
+		{"space area", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":["acl devices"]}}`, "mcp.areas entry \"acl devices\" must match"},
+		{"dup area", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":["acl","acl"]}}`, "mcp.areas lists \"acl\" more than once"},
+		{"too many areas", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":[` + sixtyFiveAreas() + `]}}`, "mcp.areas lists more than 64 areas"},
 		{"relative tailscale", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"local":{"tailscaleBinary":"tailscale"}}`, "local.tailscaleBinary must be an absolute path"},
 		{"trailing data", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}}} {}`, "after top-level value"},
 		{"bad personalData", `{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"personalData":"all"}`, "personalData \"all\" must be mask or show"},
@@ -384,4 +391,36 @@ func TestReadSecretFileChecksAndReadsTheSameFile(t *testing.T) {
 func isCode(err error, c tkerr.Code) bool {
 	e, ok := tkerr.As(err)
 	return ok && e.Code == c
+}
+
+func sixtyFiveAreas() string {
+	parts := make([]string, 65)
+	for i := range parts {
+		parts[i] = `"a` + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26)) + `"`
+	}
+	return strings.Join(parts, ",")
+}
+
+func TestParseMCPAreasValidAndOmitted(t *testing.T) {
+	omitted, err := Parse([]byte(`{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}}}`))
+	if err != nil {
+		t.Fatalf("omitted: %v", err)
+	}
+	if omitted.MCP.Areas != nil {
+		t.Errorf("omitted areas = %v, want nil", omitted.MCP.Areas)
+	}
+	nullAreas, err := Parse([]byte(`{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":null}}`))
+	if err != nil {
+		t.Fatalf("null areas: %v", err)
+	}
+	if nullAreas.MCP.Areas != nil {
+		t.Errorf("null areas = %v, want nil (treated as omitted)", nullAreas.MCP.Areas)
+	}
+	cfg, err := Parse([]byte(`{"contexts":{"p":{"tailnetId":"T1CNTRL","credentials":{"read":{"provider":"env"}}}},"mcp":{"areas":["acl","devices","oauth-apps"]}}`))
+	if err != nil {
+		t.Fatalf("valid areas: %v", err)
+	}
+	if got := strings.Join(cfg.MCP.Areas, ","); got != "acl,devices,oauth-apps" {
+		t.Errorf("areas = %q, want acl,devices,oauth-apps", got)
+	}
 }
