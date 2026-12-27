@@ -81,6 +81,20 @@ func TestTheDocsMarkSliceThreeA(t *testing.T) {
 	if !strings.Contains(string(changelog), "- Touch ID approver, slice 3a: the Touch ID path works end to end on macOS.") {
 		t.Error("CHANGELOG.md has no unreleased bullet for slice 3a")
 	}
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdoc := string(readme)
+	if strings.Contains(rdoc, "and S3, the Go↔helper session that makes it usable, is open, so nothing of it ships yet") {
+		t.Error("README.md still says S3 is open as a whole and nothing of it ships yet")
+	}
+	if !strings.Contains(rdoc, "slices S1, S2a, S2b and S3a have landed") {
+		t.Error("README.md does not say slices S1, S2a, S2b and S3a have landed")
+	}
+	if !strings.Contains(rdoc, "Slice S3b (bundling the app in the macOS `.mcpb`, extra popup fields with the audit cross-check, the policy ETag, and ledger pruning) remains open.") {
+		t.Error("README.md does not name S3b as open")
+	}
 }
 
 // TestTheRunbookCommandsWorkAsWritten holds the runbook's fix round

@@ -6,7 +6,7 @@ A Tailscale command line and MCP server for agents and the people who supervise 
 
 **Personal mode protects against misuse through tool calls, not against code that runs as you.** tailkeeper runs as your user, so an agent with an unsandboxed shell can rewrite its configuration and audit log, edit `allowed_signers` and the gate configuration, remove the kill switch and run the whole approval ceremony itself. Code that holds the write secret can also call the Tailscale API directly, outside tailkeeper. The gate stops misuse that arrives through tailkeeper's tools; hardened mode (M6) stops the rest. Personal mode does not stop code running as you. Run your agent in a sandbox that cannot write tailkeeper's configuration directory or reach the secret store, and keep the read and write credentials separate. Hardened mode (M6), which moves tailkeeper's write credentials, gate configuration and audit key into a service account, is the answer to same-user code.
 
-A Touch ID approver for macOS is in progress: slices S1, S2a and S2b have landed — the helper's core, its platform adapters and its macOS app, which the owner builds and accepts by the runbook (`docs/approver-acceptance.md`) — and S3, the Go↔helper session that makes it usable, is open, so nothing of it ships yet.
+A Touch ID approver for macOS is built and wired: slices S1, S2a, S2b and S3a have landed — the helper's core, its platform adapters, its owner-built macOS app (`/Applications/tailkeeper Approver.app`), and the Go↔helper session (`setup_writes` and `plan_apply` checking the helper's code signature and pinned keys; runbook: `docs/approver-acceptance.md`; owner-built app, not yet run with a fingerprint). Slice S3b (bundling the app in the macOS `.mcpb`, extra popup fields with the audit cross-check, the policy ETag, and ledger pruning) remains open.
 
 This build also has one credential-free build-info tool.
 To identify the installed Tailkeeper build without loading configuration or credentials,
@@ -15,6 +15,42 @@ an MCP session can load its configured providers when it starts.
 It distinguishes this binary from `local version`, which reports Tailscale versions.
 The schema and capability lists name only published schemas; they are empty in 0.7.0 to 0.7.2 because the security report schema is not yet published, although `security scan` ships.
 See [security coverage](docs/security/coverage.md) for evidence and deployment limits.
+
+## Common workflows
+
+1. **Audit and lock down a tailnet** ([docs/recipes/lockdown-audit.md](docs/recipes/lockdown-audit.md)). Find stale nodes and clients older than `1.106` (post-quantum key exchange), check reviewed security bulletins, and test whether the live policy matches your intent:
+
+   ```
+   tailkeeper devices list --stale-days 30
+   tailkeeper security scan fleet
+   tailkeeper doctor --policy --out invariants.hujson --admin-group group:admin --tag tag:prod
+   tailkeeper security explain --invariants invariants.hujson
+   ```
+
+2. **Prove who can reach what before changing policy** ([docs/recipes/isolate-ai-agent.md](docs/recipes/isolate-ai-agent.md), [docs/recipes/share-one-service.md](docs/recipes/share-one-service.md), [docs/acl.md](docs/acl.md)). Verify one-way AI agent isolation or single-port family sharing against invariants before editing anything in the admin console:
+
+   ```
+   tailkeeper acl validate --from policy.hujson --invariants invariants.hujson
+   tailkeeper acl diff --against live --from policy.hujson
+   tailkeeper acl test tag:agent --deny tag:personal:22 --deny tag:prod:443
+   ```
+
+3. **Retag a device behind a human approval gate** ([docs/recipes/write-setup.md](docs/recipes/write-setup.md)). An agent proposes `device_set_tags`, which writes nothing and returns a sealed `approval_required` plan. Nothing is written to Tailscale until you sign with an SSH key or approve in the macOS Touch ID / password sheet:
+
+   ```
+   tailkeeper devices set-tags nAAAA11CNTRL --tags tag:agent
+   tailkeeper plan show <planId>
+   tailkeeper plan sign <planId> --key ~/.ssh/id_ed25519_sk   # owner terminal; skipped with macOS Touch ID helper
+   tailkeeper plan apply <planId>
+   ```
+
+## Trust and scope
+
+- **Independent project:** tailkeeper is not affiliated with, endorsed by, or sponsored by Tailscale Inc.
+- **Tailscale API v2 only:** tailkeeper talks only to `api.tailscale.com` (plus the configured platform identity-token endpoint when `credentials.*.provider` is `oidc`, such as GitHub Actions OIDC, and the local `tailscale` CLI for `local_*` tools). **Headscale is not supported.**
+- **Read-only by default, gated writes:** the resident process holds only a read credential; personal-mode boundaries and threat actors are documented in [docs/threat-model.md](docs/threat-model.md) and [docs/security/coverage.md](docs/security/coverage.md).
+- **Verifiable builds and test gates:** CI enforces 90%+ statement coverage (95%+ on `internal/acl` and `internal/guard`), and the release workflow enforces cross-runner binary reproducibility, keyless `cosign` signatures, CycloneDX SBOMs, and GitHub build-provenance attestations ([Verify a release](#verify-a-release)).
+- **Zero-MCP-token CLI skill:** if you prefer not to load ~50 MCP tool schemas into an agent's context, install [skills/tailkeeper/SKILL.md](skills/tailkeeper/SKILL.md) (included in this repository, and in the platform `.tar.gz` / `.zip` release archives starting in 0.8.0) and let your agent call the CLI directly.
 
 ## Quick start
 
@@ -118,7 +154,7 @@ tar -xzOf /path/to/"$ARCHIVE" tailkeeper | cmp - dist/tailkeeper_darwin_arm64*/t
 }
 ```
 
-`docs/recipes/` shows wrappers for two secret managers, a GitHub Actions check of a policy change, and a scheduled policy check. A wrapper is any program that puts the two variables (and `TAILKEEPER_PRIVACY_KEY`, below) in the environment of the command it runs, without printing them.
+`docs/recipes/` shows wrappers for two secret managers, a GitHub Actions check of a policy change, and a scheduled policy check. It also includes `write-setup.md` and three end-user workflow recipes. A wrapper is any program that puts the two variables (and `TAILKEEPER_PRIVACY_KEY`, below) in the environment of the command it runs, without printing them.
 
 tailkeeper refuses a key it does not know, a key written twice and a key whose letter case differs, so a typo is an error, not a setting that does nothing.
 
@@ -325,7 +361,8 @@ The three tools listed as unavailable were not exercised: `user_invites_list` an
 - `docs/acl.md`: how an agent checks a policy, and what the owner does after a pass.
 - `docs/scopes.md`: every OAuth scope and the tools that need it (generated; `tailkeeper scopes` prints it). The third column is the tools that read part of a result with that scope, and the fourth is the tools that use it optionally. `tailkeeper scopes --json` names those in `optionalTools`.
 - `docs/dependencies.md`: every package the binary links (generated; `make deps-check` fails on any change until it is reviewed).
-- `docs/recipes/`: credential wrappers for two secret managers, a GitHub Actions check of a policy change, and a scheduled policy check.
+- `docs/recipes/`: credential wrappers for two secret managers, a GitHub Actions check of a policy change, and a scheduled policy check. Also includes `write-setup.md` and the end-user workflow recipes (`lockdown-audit.md`, `isolate-ai-agent.md`, `share-one-service.md`).
+- `skills/tailkeeper/SKILL.md`: portable CLI agent skill (included in the platform release archives starting in 0.8.0) for using tailkeeper with zero MCP schema tokens.
 - `CHANGELOG.md`: what each release changed. `SECURITY.md`: how to report a vulnerability. `CONTRIBUTING.md`: how to work on the code.
 - `AGENTS.md`: the rules for agents working in this repository. `CLAUDE.md` imports it and adds the Claude-specific MCP smoke test.
 

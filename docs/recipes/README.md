@@ -1,4 +1,4 @@
-# Credential recipes
+# Credential and workflow recipes
 
 tailkeeper's `exec` credential provider re-runs tailkeeper under a wrapper command you name in the configuration. The wrapper must put `TAILKEEPER_READ_CLIENT_ID` and `TAILKEEPER_READ_CLIENT_SECRET` (and, if you use one, `TAILKEEPER_PRIVACY_KEY`) in the environment of the command it runs, then run it. It must not print them. The secret then reaches tailkeeper's process only, never your shell.
 
@@ -7,8 +7,13 @@ tailkeeper's `exec` credential provider re-runs tailkeeper under a wrapper comma
 - `github-actions.md`: check a policy change on a pull request.
 - `cron.md`: check the live policy on a schedule.
 - `write-setup.md`: set up the first gated write, `device_set_tags`, with its own write client, signing key and `allowed_signers` file.
+- `lockdown-audit.md`: audit stale nodes, clients older than `1.106` (post-quantum key exchange), shipped security bulletins, and live policy invariants.
+- `isolate-ai-agent.md`: isolate an AI agent VM or container with tags, one-way `grants`, invariants, and gated retagging.
+- `share-one-service.md`: grant access to one service port without exposing the rest of the tailnet.
 
 Any secret manager with an equivalent "run with secrets in the environment" command works the same way.
+
+The workflow recipes (`lockdown-audit.md`, `isolate-ai-agent.md`, and `share-one-service.md`) use no credential wrapper; any `sh` or `bash` fences in them (such as the client-version check in `lockdown-audit.md`) are extracted by `scripts/recipes.go` and linted with `shellcheck` during `make actionlint`.
 
 ## What every wrapper recipe follows
 

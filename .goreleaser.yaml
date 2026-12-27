@@ -54,6 +54,7 @@ archives:
       - README.md
       - CHANGELOG.md
       - SECURITY.md
+      - skills/tailkeeper/SKILL.md
 
 checksum:
   name_template: checksums.txt
