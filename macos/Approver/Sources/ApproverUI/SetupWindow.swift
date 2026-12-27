@@ -86,6 +86,9 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
         window.contentView = container
         window.delegate = self
         self.window = window
+        model.onChange = { [weak self] in
+            self?.syncFromModel()
+        }
     }
 
     public required init?(coder: NSCoder) {
@@ -148,7 +151,10 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
     /// model's owned run has been cancelled and its undo awaited (review 4,
     /// D-I1) — and the runner stops waiting instead of polling a dead window.
     public func windowWillClose(_ notification: Notification) {
-        Task { await model.windowClosed() }
+        model.beginClosing()
+        Task { [model] in
+            await model.windowClosed()
+        }
     }
 
     public override func showWindow(_ sender: Any?) {
@@ -160,20 +166,42 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
     }
 
     @objc private func setUpClicked(_ sender: NSButton) {
+        guard model.canStart else { return }
+        window?.makeFirstResponder(nil)
         model.clientID = clientField.stringValue
         model.secret = secretField.stringValue
         setUpButton.isEnabled = false
-        Task {
+        clientField.isEnabled = false
+        secretField.isEnabled = false
+        Task { [model] in
             await model.setUp()
-            // The status label carries the model's message (final F2, M-4's
-            // U5). Once the run is finished for good, Set up stays disabled
-            // (final F2, M-5) and both fields are cleared with the model's
-            // credentials (VIGIL SEC-001); a recoverable refusal keeps the
-            // fields for the retry and re-enables the button.
-            statusLabel.stringValue = model.message
-            setUpButton.isEnabled = !model.finished
+        }
+    }
+
+    private func syncFromModel() {
+        // The status label carries the model's message (final F2, M-4's
+        // U5). Once closing starts or the run finishes for good, Set up and
+        // both fields stay disabled (final F2, M-5), any active field editor
+        // is ended, and both fields plus previousText are cleared (VIGIL
+        // SEC-001); a recoverable refusal keeps the fields for the retry,
+        // refreshes previousText defensively, and re-enables the controls.
+        statusLabel.stringValue = model.message
+        let canEdit = model.canStart
+        if !canEdit {
+            window?.makeFirstResponder(nil)
+        }
+        setUpButton.isEnabled = canEdit
+        clientField.isEnabled = canEdit
+        secretField.isEnabled = canEdit
+        if !canEdit {
+            clientField.stringValue = ""
+            secretField.stringValue = ""
+            previousText.removeAll()
+        } else {
             clientField.stringValue = model.clientID
             secretField.stringValue = model.secret
+            previousText[ObjectIdentifier(clientField)] = clientField.stringValue
+            previousText[ObjectIdentifier(secretField)] = secretField.stringValue
         }
     }
 
