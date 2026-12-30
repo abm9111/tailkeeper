@@ -36,7 +36,7 @@ public final class WindowSetupRunner: SetupRunner {
     /// request routes to the model's own close path instead of ending the
     /// launch.
     private let termination: (any TerminationRouting)?
-    private var controller: SetupWindowController?
+    private(set) var controller: SetupWindowController?
 
     public init(session: SetupSession, termination: (any TerminationRouting)? = nil) {
         self.session = session
@@ -50,7 +50,10 @@ public final class WindowSetupRunner: SetupRunner {
         // ⌘Q routes to the model's own close path (final F2, I-1): the owned
         // run is cancelled, its undo is awaited, and the launch is not
         // terminated.
-        termination?.route { Task { await model.windowClosed() } }
+        termination?.route {
+            model.beginClosing()
+            Task { await model.windowClosed() }
+        }
         // The window controller activates the app when the window is shown
         // (review 4, D-I5): the helper is exec'd without window-server focus.
         controller.showWindow(nil)

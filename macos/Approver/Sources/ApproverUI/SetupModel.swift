@@ -108,10 +108,10 @@ public final class SetupModel {
     private let session: SetupSession
     private let body: SetupBody
     private let pasteboard: any PasteboardClearing
-    /// The run the model owns: the window close and the host's cancel both
-    /// cancel it and wait for its undo (review 4, D-I1). It is never cleared
-    /// when it finishes, so a close after a finished run still finds it.
-    private var running: Task<Void, Never>?
+    /// All runs the model owns, keyed by ID so concurrent direct setUp()
+    /// calls never overwrite an earlier in-flight task before windowClosed()
+    /// cancels and awaits it.
+    private var runs: [UUID: Task<Void, Never>] = [:]
     /// Set as soon as windowClosed() or cancelRunning() begins, before it
     /// awaits the owned run's undo, so no new run can start while closing and
     /// a recoverable refusal from the cancelled run cannot re-enable controls.
@@ -153,23 +153,29 @@ public final class SetupModel {
     /// async wait, clears pasted credentials, and notifies the attached window
     /// so no queued start or recoverable refusal can re-enable controls or
     /// repopulate fields.
-    func beginClosing() {
+    public func beginClosing() {
         closing = true
         clearCredentials()
         onChange?()
     }
 
     /// windowClosed is the close path (review 2, I4, review 4, D-I1): the
-    /// person abandoned setup, so closing starts at once, the owned run is
+    /// person abandoned setup, so closing starts at once, every owned run is
     /// cancelled and its undo — the stored secret and the created keys — is
     /// waited for before the close sets the cancelled refusal and message,
     /// clears credentials, marks finished, and notifies the attached window.
     /// A run that already finished keeps its own answer.
     public func windowClosed() async {
         beginClosing()
-        if let running {
-            running.cancel()
-            await running.value
+        let pending = Array(runs)
+        for (_, task) in pending {
+            task.cancel()
+        }
+        for (_, task) in pending {
+            await task.value
+        }
+        for (id, _) in pending {
+            runs.removeValue(forKey: id)
         }
         closeReported = true
         guard !finished else { return }
@@ -209,10 +215,12 @@ public final class SetupModel {
     /// confirmation, the test approval — keeps the window up for a retry;
     /// success and every other refusal finish the run (review 2, I4).
     public func setUp() async {
-        guard canStart else { return }
-        let task = Task { await self.runSession() }
-        running = task
+        guard canStart, runs.isEmpty else { return }
+        let id = UUID()
+        let task = Task { await self.runSession(id: id) }
+        runs[id] = task
         await task.value
+        runs.removeValue(forKey: id)
     }
 
     /// runSession is one session run with its reporting. A refusal or result
@@ -222,16 +230,18 @@ public final class SetupModel {
     /// success or a non-recoverable refusal — clears the pasted client ID
     /// and secret (VIGIL SEC-001); a recoverable refusal keeps them, because
     /// the retry needs them.
-    private func runSession() async {
+    private func runSession(id: UUID) async {
         guard canStart else { return }
         refusal = nil
         do {
             let keys = try await session.run(body: body, clientID: clientID, secret: secret)
             guard !closeReported else { return }
+            refusal = nil
             publicKeys = keys
             message = Self.successMessage
             clearCredentials()
             finished = true
+            runs.removeValue(forKey: id)
             onChange?()
         } catch {
             guard !closeReported else { return }
@@ -242,6 +252,7 @@ public final class SetupModel {
             if finished {
                 clearCredentials()
             }
+            runs.removeValue(forKey: id)
             onChange?()
         }
     }

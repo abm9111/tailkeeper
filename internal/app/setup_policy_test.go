@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -95,4 +96,64 @@ func TestSetupPolicyCountsNestedOwnership(t *testing.T) {
 	if err := checkSetupPolicy(cycle, []string{"tag:a", "tag:b"}); err != nil {
 		t.Errorf("a policy whose owners point at each other: %v", err)
 	}
+}
+
+func TestOwnedTagsTieBreakingCyclesAndDeepChain(t *testing.T) {
+	t.Run("diamond, duplicates, mutual cycle, and self-loop", func(t *testing.T) {
+		owners := map[string][]string{
+			"tag:tailkeeper": {"autogroup:admin", "tag:tailkeeper"},
+			"tag:m":          {"tag:tailkeeper", "tag:tailkeeper"},
+			"tag:a":          {"tag:tailkeeper"},
+			"tag:leaf":       {"tag:m", "tag:a", "tag:a"},
+			"tag:deep":       {"tag:leaf", "tag:m"},
+			"tag:self":       {"tag:self", "tag:leaf"},
+			"tag:c1":         {"tag:a", "tag:c2"},
+			"tag:c2":         {"tag:c1"},
+		}
+		got := ownedTags(owners)
+		if _, hasSelf := got["tag:tailkeeper"]; hasSelf {
+			t.Fatal("tag:tailkeeper must not appear in ownedTags")
+		}
+		want := map[string]string{
+			"tag:a":    "tag:tailkeeper",
+			"tag:m":    "tag:tailkeeper",
+			"tag:leaf": "tag:a",
+			"tag:deep": "tag:m",
+			"tag:self": "tag:leaf",
+			"tag:c1":   "tag:a",
+			"tag:c2":   "tag:c1",
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %d entries (%v), want %d (%v)", len(got), got, len(want), want)
+		}
+		for tag, parent := range want {
+			if got[tag] != parent {
+				t.Errorf("via[%s] = %q, want %q", tag, got[tag], parent)
+			}
+		}
+	})
+
+	t.Run("4000-deep chain maps every tag to its predecessor", func(t *testing.T) {
+		const depth = 4000
+		owners := make(map[string][]string, depth+1)
+		owners["tag:tailkeeper"] = []string{"autogroup:admin"}
+		prev := "tag:tailkeeper"
+		for i := range depth {
+			tag := fmt.Sprintf("tag:n%04d", i)
+			owners[tag] = []string{prev}
+			prev = tag
+		}
+		got := ownedTags(owners)
+		if len(got) != depth {
+			t.Fatalf("len(got) = %d, want %d", len(got), depth)
+		}
+		prev = "tag:tailkeeper"
+		for i := range depth {
+			tag := fmt.Sprintf("tag:n%04d", i)
+			if got[tag] != prev {
+				t.Fatalf("via[%s] = %q, want %q", tag, got[tag], prev)
+			}
+			prev = tag
+		}
+	})
 }

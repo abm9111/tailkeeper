@@ -1468,4 +1468,116 @@ final class MigrationTests: XCTestCase {
         XCTAssertFalse(moved.configured)
         XCTAssertFalse(moved.passwordAsPresence, "the opt-in still resets on the move")
     }
+
+    func testMergeUnionsLegacySpentIDsWithoutProtectingUnrelatedEntries() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let oldAt = now.addingTimeInterval(-80 * 24 * 3600)
+        let currentAt = now.addingTimeInterval(-1 * 24 * 3600)
+        let stalePostUpgradeAt = now.addingTimeInterval(-35 * 24 * 3600)
+        let digest = String(repeating: "cc", count: 32)
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+
+        var old = HelperState()
+        old.ledger = [
+            LedgerEntry(planID: "plan-equal-legacy", sealedSHA256Hex: digest, at: oldAt, keyClass: .passcode, outcome: "applied"),
+            LedgerEntry(planID: "plan-diff-legacy", sealedSHA256Hex: digest, at: oldAt, keyClass: .passcode, outcome: "failed"),
+            LedgerEntry(planID: "plan-nonspend", sealedSHA256Hex: digest, at: oldAt, keyClass: .passcode, outcome: "denied"),
+        ]
+        old.legacySpentIDs = ["plan-diff-legacy", "plan-equal-legacy"]
+
+        var current = HelperState()
+        current.ledger = [
+            LedgerEntry(planID: "plan-equal-legacy", sealedSHA256Hex: digest, at: currentAt, keyClass: .passcode, outcome: "applied"),
+            LedgerEntry(planID: "plan-diff-legacy", sealedSHA256Hex: digest, at: currentAt, keyClass: .passcode, outcome: "applied"),
+            LedgerEntry(planID: "plan-nonspend", sealedSHA256Hex: digest, at: stalePostUpgradeAt, keyClass: .passcode, outcome: "applied"),
+        ]
+        for index in 0..<255 {
+            current.ledger.append(LedgerEntry(
+                planID: String(format: "post-%012x", index),
+                sealedSHA256Hex: digest,
+                at: stalePostUpgradeAt,
+                keyClass: .passcode,
+                outcome: "applied"
+            ))
+        }
+        current.legacySpentIDs = ["plan-current-only"]
+
+        keychain.seed(service: KeychainNames.stateService, account: "state", group: previousGroup, data: try JSONEncoder().encode(old))
+        keychain.seed(service: KeychainNames.stateService, account: "state", group: currentGroup, data: try JSONEncoder().encode(current))
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+        let data = try XCTUnwrap(keychain.data(service: KeychainNames.stateService, account: "state", group: currentGroup))
+        var merged = try JSONDecoder().decode(HelperState.self, from: data)
+
+        XCTAssertEqual(merged.legacySpentIDs, ["plan-current-only", "plan-diff-legacy", "plan-equal-legacy"])
+        merged.pruneLedger(now: now)
+        XCTAssertEqual(merged.ledger.count, 2, "unrelated >30d post-upgrade entries must still prune")
+        XCTAssertTrue(merged.used(planID: "plan-equal-legacy"))
+        XCTAssertTrue(merged.used(planID: "plan-diff-legacy"))
+        XCTAssertTrue(merged.used(planID: "plan-current-only"))
+        XCTAssertFalse(merged.used(planID: "plan-nonspend"))
+        XCTAssertNoThrow(try merged.checkLedgerCapacity(now: now))
+    }
+
+    func testMergePreservesNewerSpendingTimestampOnNonLegacyOverlap() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let staleAt = now.addingTimeInterval(-40 * 24 * 3600)
+        let recentAt = now.addingTimeInterval(-60)
+        let digest = String(repeating: "dd", count: 32)
+
+        func mergePair(oldOutcome: String, oldAt: Date, currentOutcome: String, currentAt: Date) async throws -> HelperState {
+            let recorder = MigrationRecorder()
+            let keychain = FakeMigrationKeychain(recorder: recorder)
+            let keys = FakeMigrationKeys(recorder: recorder)
+            var old = HelperState()
+            old.ledger = [LedgerEntry(planID: "overlap-plan", sealedSHA256Hex: digest, at: oldAt, keyClass: .passcode, outcome: oldOutcome)]
+            var current = HelperState()
+            current.ledger = [LedgerEntry(planID: "overlap-plan", sealedSHA256Hex: digest, at: currentAt, keyClass: .passcode, outcome: currentOutcome)]
+            keychain.seed(service: KeychainNames.stateService, account: "state", group: previousGroup, data: try JSONEncoder().encode(old))
+            keychain.seed(service: KeychainNames.stateService, account: "state", group: currentGroup, data: try JSONEncoder().encode(current))
+            _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+            let data = try XCTUnwrap(keychain.data(service: KeychainNames.stateService, account: "state", group: currentGroup))
+            return try JSONDecoder().decode(HelperState.self, from: data)
+        }
+
+        // Old applied (-40d) + current in_flight (-60s): keeps applied outcome with recent timestamp.
+        var oldApplied = try await mergePair(oldOutcome: "applied", oldAt: staleAt, currentOutcome: "in_flight", currentAt: recentAt)
+        XCTAssertEqual(oldApplied.ledger.first?.outcome, "applied")
+        XCTAssertEqual(oldApplied.ledger.first?.at, recentAt)
+        oldApplied.pruneLedger(now: now)
+        XCTAssertTrue(oldApplied.used(planID: "overlap-plan"))
+
+        // Current applied (-40d) + old in_flight (-60s): keeps applied outcome with recent timestamp.
+        var currentApplied = try await mergePair(oldOutcome: "in_flight", oldAt: recentAt, currentOutcome: "applied", currentAt: staleAt)
+        XCTAssertEqual(currentApplied.ledger.first?.outcome, "applied")
+        XCTAssertEqual(currentApplied.ledger.first?.at, recentAt)
+        currentApplied.pruneLedger(now: now)
+        XCTAssertTrue(currentApplied.used(planID: "overlap-plan"))
+
+        // Non-spending denial at -60s does not pull a stale applied timestamp forward.
+        var withDenied = try await mergePair(oldOutcome: "applied", oldAt: staleAt, currentOutcome: "denied", currentAt: recentAt)
+        XCTAssertEqual(withDenied.ledger.first?.outcome, "applied")
+        XCTAssertEqual(withDenied.ledger.first?.at, staleAt)
+        withDenied.pruneLedger(now: now)
+        XCTAssertFalse(withDenied.used(planID: "overlap-plan"))
+    }
+
+    func testMergeKeepsLaterPrunedSpendingThrough() async throws {
+        let recorder = MigrationRecorder()
+        let keychain = FakeMigrationKeychain(recorder: recorder)
+        let keys = FakeMigrationKeys(recorder: recorder)
+        let earlier = Date(timeIntervalSince1970: 1_700_000_000)
+        let later = Date(timeIntervalSince1970: 1_750_000_000)
+        var old = legacyState()
+        old.prunedSpendingThrough = later
+        var current = HelperState()
+        current.prunedSpendingThrough = earlier
+        keychain.seed(service: KeychainNames.stateService, account: "state", group: previousGroup, data: try JSONEncoder().encode(old))
+        keychain.seed(service: KeychainNames.stateService, account: "state", group: currentGroup, data: try JSONEncoder().encode(current))
+        _ = try await run(keychain: keychain, keys: keys, epoch: 2)
+        let data = try XCTUnwrap(keychain.data(service: KeychainNames.stateService, account: "state", group: currentGroup))
+        let merged = try JSONDecoder().decode(HelperState.self, from: data)
+        XCTAssertEqual(merged.prunedSpendingThrough, later, "the merge weakened prunedSpendingThrough")
+    }
 }

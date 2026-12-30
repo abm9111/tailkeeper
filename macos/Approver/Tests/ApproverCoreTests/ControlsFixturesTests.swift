@@ -340,12 +340,12 @@ actor CtlSpyStateStore: StateStore {
 func ctlLedgerEntry(
     plan index: Int,
     outcome: String = "applied",
-    at seconds: TimeInterval = 1_700_000_000
+    at seconds: TimeInterval = ctlNow.timeIntervalSince1970
 ) -> LedgerEntry {
     LedgerEntry(
         planID: ctlPlanID(index),
         sealedSHA256Hex: String(repeating: "ab", count: 32),
-        at: Date(timeIntervalSince1970: seconds + Double(index)),
+        at: Date(timeIntervalSince1970: seconds + Double(index % 1000)),
         keyClass: .passcode,
         outcome: outcome
     )

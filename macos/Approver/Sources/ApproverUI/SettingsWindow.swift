@@ -57,10 +57,16 @@ public final class SettingsWindowController: NSWindowController {
     let removeButton = NSButton(title: SettingsModel.removeTitle, target: nil, action: nil)
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let removeConfirm: any RemoveConfirming
+    private let activator: any AppActivating
 
-    public init(model: SettingsModel, removeConfirm: any RemoveConfirming = RemoveAlert()) {
+    public init(
+        model: SettingsModel,
+        removeConfirm: any RemoveConfirming = RemoveAlert(),
+        activator: any AppActivating = SystemActivator()
+    ) {
         self.model = model
         self.removeConfirm = removeConfirm
+        self.activator = activator
         super.init(window: nil)
         removeButton.bezelStyle = .rounded
         removeButton.target = self
@@ -111,6 +117,7 @@ public final class SettingsWindowController: NSWindowController {
         )
         window.title = "tailkeeper settings"
         window.contentView = container
+        window.collectionBehavior.insert(.moveToActiveSpace)
         self.window = window
     }
 
@@ -123,7 +130,9 @@ public final class SettingsWindowController: NSWindowController {
     public func show() async {
         await model.refresh()
         refreshControls()
+        window?.center()
         window?.makeKeyAndOrderFront(nil)
+        activator.activate()
     }
 
     @objc private func optInChanged(_ sender: NSButton) {
