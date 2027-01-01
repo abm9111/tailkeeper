@@ -112,8 +112,9 @@ type Local struct {
 
 // MCP configures the stdio MCP server.
 type MCP struct {
-	Profile     string `json:"profile,omitempty"` // "reads" (default), "core", "full"
-	EnableAlpha bool   `json:"enableAlpha,omitempty"`
+	Profile     string   `json:"profile,omitempty"` // "reads" (default), "core", "full"
+	EnableAlpha bool     `json:"enableAlpha,omitempty"`
+	Areas       []string `json:"areas,omitempty"` // strictly literal tool areas to advertise; omitted means all
 }
 
 // Audit configures tailkeeper's own audit log.
@@ -158,7 +159,18 @@ func (a ACL) ValidateRate() int {
 var (
 	contextNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 	tailnetIDRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]{0,252}$`)
+	mcpAreaRE     = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 )
+
+const (
+	// MaxMCPAreas bounds the number of entries in mcp.areas and --areas.
+	MaxMCPAreas = 64
+)
+
+// ValidMCPAreaName reports whether s matches the syntax allowed for an MCP area name.
+func ValidMCPAreaName(s string) bool {
+	return mcpAreaRE.MatchString(s)
+}
 
 // Parse decodes HuJSON configuration bytes strictly and validates them.
 func Parse(data []byte) (Config, error) {
@@ -215,10 +227,8 @@ func (c Config) Validate() error {
 			return invalid(fmt.Sprintf("defaultContext %q is not a defined context", c.DefaultContext))
 		}
 	}
-	switch c.MCP.Profile {
-	case "", "reads", "core", "full":
-	default:
-		return invalid(fmt.Sprintf("mcp.profile %q must be reads, core or full", c.MCP.Profile))
+	if err := validateMCP(c.MCP); err != nil {
+		return err
 	}
 	switch c.PersonalData {
 	case "", PersonalDataMask, PersonalDataShow:
@@ -244,6 +254,44 @@ func (c Config) Validate() error {
 	}
 	if c.Local.Socket != "" && !filepath.IsAbs(c.Local.Socket) {
 		return invalid("local.socket must be an absolute path")
+	}
+	return nil
+}
+
+// validateMCP checks the mcp section of the configuration.
+func validateMCP(m MCP) error {
+	switch m.Profile {
+	case "", "reads", "core", "full":
+	default:
+		return invalid(fmt.Sprintf("mcp.profile %q must be reads, core or full", m.Profile))
+	}
+	if m.Areas != nil {
+		return validateMCPAreas(m.Areas)
+	}
+	return nil
+}
+
+// validateMCPAreas checks syntax, uniqueness and bounds for mcp.areas without
+// importing internal/registry; registry and doctor check names against live tools.
+func validateMCPAreas(areas []string) error {
+	if len(areas) == 0 {
+		return invalid("mcp.areas must not be empty; omit it to advertise all areas")
+	}
+	if len(areas) > MaxMCPAreas {
+		return invalid(fmt.Sprintf("mcp.areas lists more than %d areas", MaxMCPAreas))
+	}
+	seen := make(map[string]bool, len(areas))
+	for _, a := range areas {
+		if a == "all" {
+			return invalid(`mcp.areas must not contain "all"; omit mcp.areas to advertise all areas`)
+		}
+		if !mcpAreaRE.MatchString(a) {
+			return invalid(fmt.Sprintf("mcp.areas entry %q must match %s", a, mcpAreaRE))
+		}
+		if seen[a] {
+			return invalid(fmt.Sprintf("mcp.areas lists %q more than once", a))
+		}
+		seen[a] = true
 	}
 	return nil
 }

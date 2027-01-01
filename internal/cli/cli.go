@@ -411,7 +411,7 @@ func (r *Runner) usage(w io.Writer) {
 
 Usage:
   tailkeeper [--context NAME] [--json] <area> <verb> [flags] [argument]
-  tailkeeper mcp [--context NAME] [--profile reads|core|full] [--enable-alpha]
+  tailkeeper mcp [--context NAME] [--profile reads|core|full] [--areas AREA[,AREA...]] [--enable-alpha]
   tailkeeper doctor [--context NAME] [--json] [--probe | --policy --out FILE [--tag TAG] [--admin-group GROUP] [--with-logins]]
   tailkeeper scopes [--json] [--alpha]
   tailkeeper audit verify [--json] | audit tail [-n N] [--json] | audit rotate [--json]
@@ -833,12 +833,21 @@ func writeScopes(w io.Writer, uses []docsgen.ScopeUse, heldBack, asJSON bool) er
 func (r *Runner) mcp(ctx context.Context, g globals, args []string) int {
 	fs := newFlags("tailkeeper mcp")
 	profile := fs.String("profile", "", "reads, core or full (default: mcp.profile from the configuration, else reads)")
+	var areasFlag listValue
+	fs.Var(&areasFlag, "areas", "comma-separated or repeatable tool areas to advertise, or \"all\" to override mcp.areas (default: mcp.areas from the configuration, else all)")
 	alpha := fs.Bool("enable-alpha", false, "also advertise tools for alpha Tailscale features")
 	ctxName := fs.String("context", g.context, "configuration context to use")
 	// stdout belongs to the protocol: the mcp command reports its errors as text on
 	// stderr only, whatever --json says.
 	if code, done := r.parse("mcp", func() bool { return false }, r.usageOf(fs), func() error { return fs.Parse(args) }); done {
 		return code
+	}
+	if areasFlag.big > 0 {
+		return r.fail(tkerr.New(tkerr.Usage, longFlagValue("--areas", areasFlag.big), "name comma-separated areas or pass \"all\""), false)
+	}
+	areas, areasSet, err := r.parseAndCheckMCPAreas(areasFlag.v)
+	if err != nil {
+		return r.fail(err, false)
 	}
 	a, err := r.Build(ctx, *ctxName)
 	if err != nil {
@@ -847,18 +856,8 @@ func (r *Runner) mcp(ctx context.Context, g globals, args []string) int {
 	if code, done := r.reexecIfNeeded(a, false); done {
 		return code
 	}
-	p, enableAlpha := *profile, *alpha
-	if a.Loaded != nil {
-		if p == "" {
-			p = a.Loaded.Config.MCP.Profile
-		}
-		enableAlpha = enableAlpha || a.Loaded.Config.MCP.EnableAlpha
-	}
-	if p == "" {
-		p = "reads"
-	}
-	srv, err := mcpserver.New(a, mcpserver.Options{Profile: p, EnableAlpha: enableAlpha,
-		Warn: r.warn, Shutdown: ctx})
+	opts := r.mcpOptions(ctx, a, *profile, *alpha, areas, areasSet)
+	srv, err := mcpserver.New(a, opts)
 	if err != nil {
 		return r.fail(err, false)
 	}
@@ -872,6 +871,91 @@ func (r *Runner) mcp(ctx context.Context, g globals, args []string) int {
 		return r.fail(tkerr.Wrap(tkerr.Internal, err, "the MCP session ended with an error: "+err.Error(), ""), false)
 	}
 	return 0
+}
+
+func (r *Runner) mcpOptions(ctx context.Context, a *app.App, profile string, alpha bool, areas []string, areasSet bool) mcpserver.Options {
+	if a.Loaded != nil {
+		if profile == "" {
+			profile = a.Loaded.Config.MCP.Profile
+		}
+		if !areasSet {
+			areas = a.Loaded.Config.MCP.Areas
+		}
+		alpha = alpha || a.Loaded.Config.MCP.EnableAlpha
+	}
+	if profile == "" {
+		profile = "reads"
+	}
+	return mcpserver.Options{Profile: profile, EnableAlpha: alpha, Areas: areas, Warn: r.warn, Shutdown: ctx}
+}
+
+// parseAndCheckMCPAreas parses --areas flags and checks each name against the
+// static MCP registry before config load or secret-manager unlock.
+func (r *Runner) parseAndCheckMCPAreas(values []string) ([]string, bool, error) {
+	areas, set, err := parseMCPAreas(values)
+	if err != nil || len(areas) == 0 {
+		return areas, set, err
+	}
+	reg := newRegistry()
+	if r.Registry != nil {
+		reg = r.Registry()
+	}
+	return areas, set, checkKnownMCPAreas(areas, reg.Areas())
+}
+
+// checkKnownMCPAreas refuses area names absent from known before r.Build runs.
+func checkKnownMCPAreas(areas, known []string) error {
+	knownSet := make(map[string]bool, len(known))
+	for _, k := range known {
+		knownSet[k] = true
+	}
+	for _, a := range areas {
+		if !knownSet[a] {
+			return tkerr.New(tkerr.Usage, fmt.Sprintf("unknown area %q; valid areas: %s", a, strings.Join(known, ", ")), "check --areas or mcp.areas")
+		}
+	}
+	return nil
+}
+
+// parseMCPAreas parses repeated/comma-separated --areas flags before config load or
+// secret-manager unlock. Passing "all" alone returns (nil, true, nil) to clear mcp.areas.
+func parseMCPAreas(values []string) ([]string, bool, error) {
+	if len(values) == 0 {
+		return nil, false, nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	sawAll := false
+	for _, raw := range values {
+		for _, tok := range strings.Split(raw, ",") {
+			if tok == "" {
+				return nil, false, tkerr.New(tkerr.Usage, "--areas must not contain an empty entry", "pass comma-separated area names, or \"all\"")
+			}
+			if tok != strings.TrimSpace(tok) {
+				return nil, false, tkerr.New(tkerr.Usage, fmt.Sprintf("--areas entry %q must not contain surrounding whitespace", tok), "remove spaces around area names")
+			}
+			if tok == "all" {
+				sawAll = true
+			} else if !config.ValidMCPAreaName(tok) {
+				return nil, false, tkerr.New(tkerr.Usage, fmt.Sprintf("--areas entry %q must be lowercase letters, digits or hyphens", tok), "use lowercase area names separated by commas")
+			}
+			if seen[tok] {
+				return nil, false, tkerr.New(tkerr.Usage, fmt.Sprintf("--areas lists %q more than once", tok), "list each area once")
+			}
+			seen[tok] = true
+			out = append(out, tok)
+			if len(out) > config.MaxMCPAreas {
+				return nil, false, tkerr.New(tkerr.Usage, fmt.Sprintf("--areas lists more than %d areas", config.MaxMCPAreas), "")
+			}
+		}
+	}
+	if sawAll {
+		if len(out) > 1 {
+			return nil, false, tkerr.New(tkerr.Usage, `--areas "all" cannot be combined with other areas`, `pass --areas all alone to clear mcp.areas`)
+		}
+		return nil, true, nil
+	}
+	return out, true, nil
 }
 
 // warn prints one warning line from the MCP server to stderr. The warnings quote

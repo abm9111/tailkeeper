@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -78,6 +79,7 @@ const maxMCPResult = 7 << 20
 type Options struct {
 	Profile     string
 	EnableAlpha bool
+	Areas       []string     // strictly literal tool areas to advertise; empty means all in profile
 	Warn        func(string) // one-line warnings, for example to stderr; may run more than once and concurrently; nil discards them
 	// Shutdown ends every in-flight call when it ends (the serving context, which a
 	// signal cancels); nil never does. The SDK leaves a running handler's context
@@ -102,7 +104,7 @@ var resources = []resourceDef{
 // expressed exactly, for example an untrusted path missing from its schema.
 func New(a *app.App, o Options) (*mcp.Server, error) {
 	route := writeRouteOf(a)
-	list, err := a.Registry.ProfileWith(o.Profile, o.EnableAlpha, route.ok)
+	list, err := selectTools(a, o, route)
 	if err != nil {
 		return nil, err
 	}
@@ -236,32 +238,121 @@ func hiddenReason(m registry.Meta, o Options, route writeRoute) string {
 	if m.Stage == registry.StageAlpha && !o.EnableAlpha {
 		return "it is an alpha tool; start the server with --enable-alpha, or set mcp.enableAlpha"
 	}
+	return profileOrAreaReason(m, o)
+}
+
+// profileOrAreaReason prefers the profile explanation over the area explanation so
+// a caller is not told to add an area when mcp.profile would still hide the tool.
+func profileOrAreaReason(m registry.Meta, o Options) string {
 	p := o.Profile
 	if p == "" {
 		p = "reads"
 	}
+	inReads := !registry.IsWriteTier(m.Tier) && !m.CoreOnly &&
+		(m.Tier == registry.TierRead || m.Tier == registry.TierLocal || m.Tier == registry.TierOffline)
+	if p == "reads" && !inReads {
+		return "its tier, " + string(m.Tier) + ", is not in the " + p + " profile; set mcp.profile to core or full"
+	}
+	if len(o.Areas) > 0 && !slices.Contains(o.Areas, m.Area) {
+		areas := slices.Clone(o.Areas)
+		slices.Sort(areas)
+		return "its area, " + m.Area + ", is not in the advertised areas (" + strings.Join(areas, ", ") + "); add it to --areas or mcp.areas"
+	}
 	return "its tier, " + string(m.Tier) + ", is not in the " + p + " profile; set mcp.profile to core or full"
 }
 
-// hiddenLine names the hidden tools for the instructions, grouped by reason.
-func hiddenLine(hidden []registry.Tool, o Options, route writeRoute) string {
-	if len(hidden) == 0 {
-		return ""
+// selectTools filters the registry for o and fails fast when explicit areas match no tools.
+func selectTools(a *app.App, o Options, route writeRoute) ([]registry.Tool, error) {
+	list, err := a.Registry.ProfileFiltered(o.Profile, o.EnableAlpha, route.ok, o.Areas)
+	if err != nil {
+		return nil, err
 	}
+	if len(o.Areas) == 0 || len(list) > 0 {
+		return list, nil
+	}
+	sorted := slices.Clone(o.Areas)
+	slices.Sort(sorted)
+	var matched []registry.Tool
+	for _, t := range a.Registry.All() {
+		if slices.Contains(o.Areas, t.Meta.Area) {
+			matched = append(matched, t)
+		}
+	}
+	detail := groupByHiddenReason(matched, o, route)
+	return nil, tkerr.New(tkerr.Usage, "no tools are advertised for areas "+strings.Join(sorted, ", ")+": "+detail,
+		"adjust --areas, --profile, or --enable-alpha")
+}
+
+// groupByHiddenReason formats tools grouped by their hiddenReason in first-seen order.
+func groupByHiddenReason(tools []registry.Tool, o Options, route writeRoute) string {
 	groups, order := map[string][]string{}, []string{}
-	for _, t := range hidden {
+	for _, t := range tools {
 		r := hiddenReason(t.Meta, o, route)
 		if groups[r] == nil {
 			order = append(order, r)
 		}
 		groups[r] = append(groups[r], t.Meta.Name)
 	}
+	parts := make([]string, 0, len(order))
+	for _, r := range order {
+		parts = append(parts, strings.Join(groups[r], ", ")+" ("+r+")")
+	}
+	return strings.Join(parts, "; ")
+}
+
+// isAreaOnlyHidden reports whether m would be advertised except for o.Areas.
+func isAreaOnlyHidden(m registry.Meta, o Options, route writeRoute) bool {
+	if len(o.Areas) == 0 || slices.Contains(o.Areas, m.Area) {
+		return false
+	}
+	return strings.HasPrefix(hiddenReason(m, o, route), "its area, ")
+}
+
+// hiddenLine names the hidden tools for the instructions, grouped by reason.
+// Tools hidden solely by o.Areas are summarized in one sentence so area filtering
+// does not bloat the instructions with dozens of excluded tool names.
+func hiddenLine(hidden []registry.Tool, o Options, route writeRoute) string {
+	if len(hidden) == 0 {
+		return ""
+	}
+	var other []registry.Tool
+	areaCount := 0
+	for _, t := range hidden {
+		if isAreaOnlyHidden(t.Meta, o, route) {
+			areaCount++
+			continue
+		}
+		other = append(other, t)
+	}
 	var b strings.Builder
 	b.WriteString("This server hides some tools, and calling one returns tool_hidden:")
+	appendReasonGroups(&b, other, o, route)
+	if areaCount > 0 {
+		sorted := slices.Clone(o.Areas)
+		slices.Sort(sorted)
+		noun := "tools"
+		if areaCount == 1 {
+			noun = "tool"
+		}
+		fmt.Fprintf(&b, " %d %s in other areas (outside --areas / mcp.areas %s; add an area to --areas or mcp.areas).",
+			areaCount, noun, strings.Join(sorted, ", "))
+	}
+	return b.String()
+}
+
+// appendReasonGroups writes tools grouped by hiddenReason with ". " group separators.
+func appendReasonGroups(b *strings.Builder, tools []registry.Tool, o Options, route writeRoute) {
+	groups, order := map[string][]string{}, []string{}
+	for _, t := range tools {
+		r := hiddenReason(t.Meta, o, route)
+		if groups[r] == nil {
+			order = append(order, r)
+		}
+		groups[r] = append(groups[r], t.Meta.Name)
+	}
 	for _, r := range order {
 		b.WriteString(" " + strings.Join(groups[r], ", ") + " (" + r + ").")
 	}
-	return b.String()
 }
 
 // Describe converts a registry tool into its MCP definition.
