@@ -98,6 +98,31 @@ private struct SetupWindowTransport: Transport {
     }
 }
 
+private actor SetupWindowGatedHTTP: Transport {
+    private(set) var requestCount = 0
+    private var released = false
+    private var waiting: [CheckedContinuation<HTTPResponse, Error>] = []
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        requestCount += 1
+        if released {
+            throw TailscaleError.badBody
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            waiting.append(continuation)
+        }
+    }
+
+    func releaseWithFailure() {
+        released = true
+        let pending = waiting
+        waiting.removeAll()
+        for continuation in pending {
+            continuation.resume(throwing: TailscaleError.badBody)
+        }
+    }
+}
+
 @MainActor
 private final class RecordingActivator: AppActivating {
     private(set) var activateCount = 0
@@ -152,6 +177,29 @@ private func makeSucceedingController(
         pasteboard: pasteboard
     )
     return (SetupWindowController(model: model, activator: activator), pasteboard)
+}
+
+@MainActor
+private func makeGatedController(
+    transport: SetupWindowGatedHTTP,
+    activator: any AppActivating = SystemActivator()
+) -> SetupWindowController {
+    let pasteboard = SetupWindowPasteboard()
+    let session = SetupSession(
+        owner: SetupWindowOwner(),
+        auth: SetupWindowAuthenticator(),
+        signer: SetupWindowSigner(),
+        keys: SetupWindowKeyMaker(),
+        secrets: SetupWindowWriter(),
+        state: SetupWindowState(),
+        tailscale: TailscaleClient(transport: transport)
+    )
+    let model = SetupModel(
+        session: session,
+        body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: "T1234CNTRL"),
+        pasteboard: pasteboard
+    )
+    return SetupWindowController(model: model, activator: activator)
 }
 
 final class SetupWindowTests: XCTestCase {
@@ -425,5 +473,185 @@ final class SetupWindowTests: XCTestCase {
         XCTAssertTrue(model.finished, "the routed close did not finish the setup run")
         XCTAssertEqual(model.refusal, .cancelled, "the routed close did not answer the cancelled refusal")
         watcher.cancel()
+    }
+
+    /// Regression for the @MainActor task-hop race: polling `model.finished`
+    /// with tight `Task.yield()` calls must immediately observe cleared fields,
+    /// the disabled button, and the success message.
+    @MainActor
+    func testFinishedRunClearsFieldsSynchronouslyBeforeMainActorHops() async throws {
+        try Self.requireWindowSession()
+        let (controller, _) = makeSucceedingController()
+        controller.clientField.stringValue = setupWindowFakeClientID
+        controller.secretField.stringValue = setupWindowFakePasteSecret
+
+        controller.setUpButton.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while !controller.model.finished, Date() < deadline {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(controller.model.finished, "the succeeding run never finished")
+        XCTAssertEqual(controller.model.clientID, "", "the client ID stayed in the model after setup ended")
+        XCTAssertEqual(controller.model.secret, "", "the secret stayed in the model after setup ended")
+        XCTAssertFalse(controller.setUpButton.isEnabled, "Set up was re-enabled after the run finished")
+        XCTAssertFalse(controller.clientField.isEnabled, "client field stayed enabled after setup ended")
+        XCTAssertFalse(controller.secretField.isEnabled, "secret field stayed enabled after setup ended")
+        XCTAssertEqual(controller.clientField.stringValue, "", "the client ID stayed in the field after setup ended")
+        XCTAssertEqual(controller.secretField.stringValue, "", "the secret stayed in the field after setup ended")
+        XCTAssertEqual(controller.statusLabel.stringValue, SetupModel.successMessage)
+    }
+
+    /// A recoverable refusal syncs the status text, keeps both fields for the
+    /// retry, and re-enables Set up and the fields synchronously on @MainActor.
+    /// The trailing replace-paste checks end-to-end paste clearing after the
+    /// retry re-enables the field (controlTextDidBeginEditing also snapshots
+    /// previousText when editing resumes).
+    @MainActor
+    func testRecoverableRefusalReEnablesSetUpAndKeepsFields() async throws {
+        try Self.requireWindowSession()
+        let (controller, pasteboard) = makeSetupController()
+        let window = try XCTUnwrap(controller.window)
+        controller.clientField.stringValue = setupWindowFakeClientID
+        controller.secretField.stringValue = setupWindowFakePasteSecret
+
+        controller.setUpButton.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while controller.model.refusal == nil, Date() < deadline {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(controller.model.refusal, .tokenFailed)
+        XCTAssertFalse(controller.model.finished, "a recoverable refusal must not finish the run")
+        XCTAssertTrue(controller.setUpButton.isEnabled, "Set up stayed disabled after a recoverable refusal")
+        XCTAssertTrue(controller.clientField.isEnabled, "client field stayed disabled after a recoverable refusal")
+        XCTAssertTrue(controller.secretField.isEnabled, "secret field stayed disabled after a recoverable refusal")
+        XCTAssertEqual(controller.clientField.stringValue, setupWindowFakeClientID)
+        XCTAssertEqual(controller.secretField.stringValue, setupWindowFakePasteSecret)
+        XCTAssertEqual(controller.statusLabel.stringValue, SetupMessage.text(for: .tokenFailed))
+
+        window.makeFirstResponder(controller.secretField)
+        let editor = try XCTUnwrap(controller.secretField.currentEditor() as? NSTextView)
+        editor.selectAll(nil)
+        editor.insertText("different-secret-of-same", replacementRange: editor.selectedRange())
+        XCTAssertEqual(controller.secretField.stringValue, "different-secret-of-same")
+        XCTAssertEqual(pasteboard.clears, 1, "a replace-paste after a recoverable refusal did not clear the pasteboard")
+    }
+
+    /// Cancelling after a recoverable refusal clears credentials from both the
+    /// model and the fields, disables controls, and shows the cancelled text.
+    @MainActor
+    func testCancelAfterRecoverableRefusalClearsModelAndWindowCredentials() async throws {
+        try Self.requireWindowSession()
+        let (controller, _) = makeSetupController()
+        controller.clientField.stringValue = setupWindowFakeClientID
+        controller.secretField.stringValue = setupWindowFakePasteSecret
+
+        controller.setUpButton.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while controller.model.refusal == nil, Date() < deadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(controller.model.refusal, .tokenFailed)
+        XCTAssertEqual(controller.model.clientID, setupWindowFakeClientID)
+        XCTAssertEqual(controller.model.secret, setupWindowFakePasteSecret)
+
+        await controller.model.cancelRunning()
+
+        XCTAssertTrue(controller.model.finished, "cancelRunning must finish the run")
+        XCTAssertEqual(controller.model.refusal, .cancelled)
+        XCTAssertEqual(controller.model.clientID, "", "the client ID stayed in the model after cancel")
+        XCTAssertEqual(controller.model.secret, "", "the secret stayed in the model after cancel")
+        XCTAssertFalse(controller.setUpButton.isEnabled, "Set up stayed enabled after cancellation")
+        XCTAssertFalse(controller.clientField.isEnabled, "client field stayed enabled after cancel")
+        XCTAssertFalse(controller.secretField.isEnabled, "secret field stayed enabled after cancel")
+        XCTAssertEqual(controller.clientField.stringValue, "", "the client ID stayed in the field after cancel")
+        XCTAssertEqual(controller.secretField.stringValue, "", "the secret stayed in the field after cancel")
+        XCTAssertEqual(controller.statusLabel.stringValue, SetupMessage.text(for: .cancelled))
+    }
+
+    /// Cancelling an in-flight run blocks restarting while closing, clears
+    /// model and window credentials, disables controls, and shows cancelled.
+    @MainActor
+    func testCancellingInFlightRunClearsCredentialsAndBlocksRestart() async throws {
+        try Self.requireWindowSession()
+        let transport = SetupWindowGatedHTTP()
+        let controller = makeGatedController(transport: transport)
+        controller.clientField.stringValue = setupWindowFakeClientID
+        controller.secretField.stringValue = setupWindowFakePasteSecret
+
+        controller.setUpButton.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while await transport.requestCount < 1, Date() < deadline {
+            await Task.yield()
+        }
+        let sentBeforeCancel = await transport.requestCount
+        XCTAssertEqual(sentBeforeCancel, 1, "the setup run never reached the transport")
+        XCTAssertFalse(controller.setUpButton.isEnabled, "Set up stayed enabled while running")
+        XCTAssertFalse(controller.clientField.isEnabled, "client field stayed enabled while running")
+        XCTAssertFalse(controller.secretField.isEnabled, "secret field stayed enabled while running")
+
+        let cancel = Task { await controller.model.cancelRunning() }
+        let closeDeadline = Date().addingTimeInterval(5)
+        while controller.model.canStart, Date() < closeDeadline {
+            await Task.yield()
+        }
+        XCTAssertFalse(controller.model.canStart, "canStart stayed true after cancelRunning began")
+        XCTAssertEqual(controller.model.clientID, "", "the model kept the client ID while closing")
+        XCTAssertEqual(controller.model.secret, "", "the model kept the secret while closing")
+        XCTAssertEqual(controller.clientField.stringValue, "", "the client field kept text while closing")
+        XCTAssertEqual(controller.secretField.stringValue, "", "the secret field kept text while closing")
+        let restart = Task { await controller.model.setUp() }
+        await Task.yield()
+        await transport.releaseWithFailure()
+        await restart.value
+        await cancel.value
+
+        let totalRequests = await transport.requestCount
+        XCTAssertEqual(totalRequests, 1, "expected only the original in-flight request to reach the transport")
+        XCTAssertTrue(controller.model.finished, "cancelRunning must finish the run")
+        XCTAssertEqual(controller.model.refusal, .cancelled)
+        XCTAssertEqual(controller.model.clientID, "", "the client ID stayed in the model after cancel")
+        XCTAssertEqual(controller.model.secret, "", "the secret stayed in the model after cancel")
+        XCTAssertFalse(controller.setUpButton.isEnabled, "Set up stayed enabled after cancellation")
+        XCTAssertFalse(controller.clientField.isEnabled, "client field stayed enabled after cancel")
+        XCTAssertFalse(controller.secretField.isEnabled, "secret field stayed enabled after cancel")
+        XCTAssertEqual(controller.clientField.stringValue, "", "the client ID stayed in the field after cancel")
+        XCTAssertEqual(controller.secretField.stringValue, "", "the secret stayed in the field after cancel")
+        XCTAssertEqual(controller.statusLabel.stringValue, SetupMessage.text(for: .cancelled))
+    }
+
+    /// windowWillClose begins closing synchronously on @MainActor: before any
+    /// Task hop, canStart is false, any active field editor is ended, controls
+    /// are disabled, and credentials are cleared in both model and window.
+    @MainActor
+    func testWindowWillCloseBeginsClosingAndClearsCredentialsSynchronously() async throws {
+        try Self.requireWindowSession()
+        let (controller, _) = makeSetupController()
+        let window = try XCTUnwrap(controller.window)
+        controller.clientField.stringValue = setupWindowFakeClientID
+        controller.secretField.stringValue = setupWindowFakePasteSecret
+        controller.model.clientID = setupWindowFakeClientID
+        controller.model.secret = setupWindowFakePasteSecret
+        window.makeFirstResponder(controller.secretField)
+
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+
+        XCTAssertFalse(controller.model.canStart, "windowWillClose did not block starts synchronously")
+        XCTAssertEqual(controller.model.clientID, "", "model clientID stayed set on windowWillClose")
+        XCTAssertEqual(controller.model.secret, "", "model secret stayed set on windowWillClose")
+        XCTAssertEqual(controller.clientField.stringValue, "", "client field stayed set on windowWillClose")
+        XCTAssertEqual(controller.secretField.stringValue, "", "secret field stayed set on windowWillClose")
+        XCTAssertFalse(controller.setUpButton.isEnabled, "Set up stayed enabled on windowWillClose")
+        XCTAssertFalse(controller.clientField.isEnabled, "client field stayed enabled on windowWillClose")
+        XCTAssertFalse(controller.secretField.isEnabled, "secret field stayed enabled on windowWillClose")
+        XCTAssertNil(controller.secretField.currentEditor(), "secret field editor stayed active on windowWillClose")
+
+        let deadline = Date().addingTimeInterval(5)
+        while !controller.model.finished, Date() < deadline {
+            await Task.yield()
+        }
+        XCTAssertTrue(controller.model.finished, "windowWillClose never finished the run")
+        XCTAssertEqual(controller.model.refusal, .cancelled)
     }
 }
