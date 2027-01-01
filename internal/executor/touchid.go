@@ -120,11 +120,12 @@ func waitForApproval(ctx context.Context, s *approval.Session[plan.Plan], p plan
 // on the session's goroutine, once, whether or not anyone is still waiting, and it
 // takes no lock but the audit log's and the plan store's own.
 type touchIDRun struct {
-	a      App
-	st     plan.Store
-	p      plan.Plan
-	sealed []byte
-	gate   config.Gate
+	a          App
+	st         plan.Store
+	p          plan.Plan
+	sealed     []byte
+	gate       config.Gate
+	markDenied func(string) error
 }
 
 // finalize is the session's Finalize. A result that reports a write is checked and

@@ -101,7 +101,11 @@ func failedCode(status int) tkerr.Code {
 // plan whose deny was lost still cannot be applied again, and the failure is joined to
 // the error.
 func (r touchIDRun) denied() error {
-	markErr := r.st.MarkDenied(r.p.ID)
+	mark := r.st.MarkDenied
+	if r.markDenied != nil {
+		mark = r.markDenied
+	}
+	markErr := mark(r.p.ID)
 	recordErr := r.a.RecordResult(r.p, plan.Approval{}, plan.Result{Status: plan.StatusDenied})
 	var releaseErr error
 	if markErr == nil {

@@ -4,8 +4,9 @@
 // next approval of a full ten-minute window or a full day before it asks
 // Tailscale for anything; LimitsTests pins the budget itself, and these drive
 // it through the approval session. P4: one approval adds exactly one ledger
-// entry, whatever its outcome. Nothing here bounds the ledger: pruning is
-// S3's, and the growth this file measures is a finding in the report.
+// entry, whatever its outcome.
+// P4 also checks that ledger pruning (30 d / 48 h floor / 256 cap) bounds the
+// encoded state blob to <= 64 KiB on approval writes.
 
 import Foundation
 import XCTest
@@ -176,5 +177,375 @@ final class PerfControlsTests: XCTestCase {
             print("P4 measured: the \(scenario.label) approval grew the saved state by \(grew) bytes")
             XCTAssertLessThanOrEqual(grew, 256, "the \(scenario.label) approval grew the saved state by \(grew) bytes")
         }
+    }
+
+    func testP4LedgerPruningCapsStateBlobSize() async throws {
+        var seeded = HelperState()
+        let expiredBase = ctlNow.addingTimeInterval(-35 * 24 * 3600)
+        let oldBase = ctlNow.addingTimeInterval(-10 * 24 * 3600)
+        for index in 0..<20 {
+            seeded.ledger.append(LedgerEntry(
+                planID: ctlPlanID(1000 + index),
+                sealedSHA256Hex: String(repeating: "ab", count: 32),
+                at: expiredBase.addingTimeInterval(Double(index)),
+                keyClass: .passcode,
+                outcome: index.isMultiple(of: 2) ? "in_flight" : "applied"
+            ))
+        }
+        for index in 0..<270 {
+            let outcome = index < 40 ? "denied" : (index < 60 ? "not_run" : "applied")
+            seeded.ledger.append(LedgerEntry(
+                planID: ctlPlanID(2000 + index),
+                sealedSHA256Hex: String(repeating: "cd", count: 32),
+                at: oldBase.addingTimeInterval(Double(index)),
+                keyClass: .passcode,
+                outcome: outcome
+            ))
+        }
+        let state = CtlSpyStateStore(seeded)
+        let session = ctlMakeSession(
+            transport: CtlTransport(ctlApplyResponses()),
+            reviewer: CtlReviewer(answer: .approve),
+            state: state
+        )
+
+        let result = await run(session, plan: 1)
+
+        XCTAssertEqual(result.outcome, .applied)
+        let after = await state.snapshot()
+        XCTAssertEqual(after.ledger.count, HelperState.ledgerMaxEntries)
+        XCTAssertTrue(after.ledger.contains { $0.planID == ctlPlanID(1) && $0.outcome == "applied" })
+        XCTAssertFalse(after.ledger.contains { $0.planID == ctlPlanID(1000) })
+        XCTAssertFalse(after.ledger.contains { $0.planID == ctlPlanID(2000) })
+        let encodedBytes = try JSONEncoder().encode(after).count
+        XCTAssertLessThanOrEqual(encodedBytes, 65_536, "pruned state blob exceeded 64 KiB: \(encodedBytes) bytes")
+    }
+
+    func testP4ProtectedInFlightAtCapRefusesBeforePopupOrWrite() async throws {
+        var seeded = HelperState()
+        let base = ctlNow.addingTimeInterval(-5 * 24 * 3600)
+        for index in 0..<HelperState.ledgerMaxEntries {
+            seeded.ledger.append(LedgerEntry(
+                planID: ctlPlanID(3000 + index),
+                sealedSHA256Hex: String(repeating: "ef", count: 32),
+                at: base.addingTimeInterval(Double(index)),
+                keyClass: .passcode,
+                outcome: "in_flight"
+            ))
+        }
+        let state = CtlSpyStateStore(seeded)
+        let transport = CtlTransport(ctlApplyResponses())
+        let authenticator = CtlAuthenticator()
+        let reviewer = CtlReviewer()
+        let session = ctlMakeSession(
+            transport: transport,
+            authenticator: authenticator,
+            reviewer: reviewer,
+            state: state
+        )
+
+        let result = await run(session, plan: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.stateUnsaved))
+        let prompts = await authenticator.promptCount()
+        let sheets = await reviewer.sheetCount()
+        XCTAssertEqual(prompts, 0, "cap exhaustion opened the system sheet")
+        XCTAssertEqual(sheets, 0, "cap exhaustion opened the review popup")
+        let after = await state.snapshot()
+        XCTAssertEqual(after.ledger.count, HelperState.ledgerMaxEntries)
+        let encodedBytes = try JSONEncoder().encode(after).count
+        XCTAssertLessThanOrEqual(encodedBytes, 65_536, "saturated state blob exceeded 64 KiB: \(encodedBytes) bytes")
+    }
+
+    func testP4PreUpgradeBlobNeverExceeds64KiBAtAnySave() async throws {
+        let base = ctlNow.addingTimeInterval(-10 * 24 * 3600)
+        let entries: [[String: Any]] = (0..<320).map { index in
+            [
+                "planID": ctlPlanID(4000 + index),
+                "sealedSHA256Hex": String(repeating: "ab", count: 32),
+                "at": base.addingTimeInterval(Double(index)).timeIntervalSinceReferenceDate,
+                "keyClass": "passcode",
+                "outcome": "applied",
+                "passwordAsPresence": false,
+            ]
+        }
+        let legacyBlob: [String: Any] = [
+            "ledger": entries,
+            "limits": ["popups": []],
+            "highestEpoch": 1,
+            "killSwitch": false,
+            "configured": true,
+            "passwordAsPresence": false,
+        ]
+        let decoded = try JSONDecoder().decode(HelperState.self, from: JSONSerialization.data(withJSONObject: legacyBlob))
+        XCTAssertEqual(decoded.legacySpentIDs.count, 320)
+        let recorder = SaveSizeStateStore(decoded)
+        let session = ctlMakeSession(
+            transport: CtlTransport(ctlApplyResponses()),
+            reviewer: CtlReviewer(answer: .approve),
+            state: recorder
+        )
+
+        let result = await run(session, plan: 1)
+
+        XCTAssertEqual(result.outcome, .applied)
+        let sizes = await recorder.savedSizes
+        XCTAssertGreaterThanOrEqual(sizes.count, 2)
+        for (index, size) in sizes.enumerated() {
+            XCTAssertLessThanOrEqual(size, 65_536, "save #\(index + 1) exceeded 64 KiB: \(size) bytes")
+        }
+        let after = await recorder.snapshot()
+        XCTAssertLessThanOrEqual(after.ledger.count, HelperState.ledgerMaxEntries)
+        for index in 0..<320 {
+            XCTAssertTrue(after.used(planID: ctlPlanID(4000 + index)))
+        }
+    }
+
+    func testP4EarlyRefusalOnPreUpgradeBlobNeverExceeds64KiB() async throws {
+        let base = ctlNow.addingTimeInterval(-10 * 24 * 3600)
+        let entries: [[String: Any]] = (0..<320).map { index in
+            [
+                "planID": ctlPlanID(4000 + index),
+                "sealedSHA256Hex": String(repeating: "ab", count: 32),
+                "at": base.addingTimeInterval(Double(index)).timeIntervalSinceReferenceDate,
+                "keyClass": "passcode",
+                "outcome": "applied",
+                "passwordAsPresence": false,
+            ]
+        }
+        let legacyBlob: [String: Any] = [
+            "ledger": entries,
+            "limits": ["popups": []],
+            "highestEpoch": 1,
+            "killSwitch": false,
+            "configured": true,
+            "passwordAsPresence": false,
+        ]
+        let decoded = try JSONDecoder().decode(HelperState.self, from: JSONSerialization.data(withJSONObject: legacyBlob))
+        let recorder = SaveSizeStateStore(decoded)
+        let session = ctlMakeSession(
+            transport: CtlTransport([]),
+            reviewer: CtlReviewer(answer: .approve),
+            state: recorder
+        )
+
+        let result = await run(session, plan: 4000)
+
+        XCTAssertEqual(result.outcome, .refused(.alreadyUsed))
+        let sizes = await recorder.savedSizes
+        XCTAssertGreaterThanOrEqual(sizes.count, 1)
+        for (index, size) in sizes.enumerated() {
+            XCTAssertLessThanOrEqual(size, 65_536, "early-refusal save #\(index + 1) exceeded 64 KiB: \(size) bytes")
+        }
+        let after = await recorder.snapshot()
+        for index in 0..<320 {
+            XCTAssertTrue(after.used(planID: ctlPlanID(4000 + index)))
+        }
+    }
+
+    func testP4LargeLegacyHistoryRespects64KiBEncodedByteBudget() async throws {
+        var seeded = HelperState()
+        seeded.legacySpentIDs = (0..<1100).map { ctlPlanID(5000 + $0) }
+        seeded.publicKeys = [
+            StoredPublicKey(keyClass: .biometric, x963: [0x04] + Array(repeating: 0x11, count: 64)),
+            StoredPublicKey(keyClass: .passcode, x963: [0x04] + Array(repeating: 0x22, count: 64)),
+        ]
+        let base = ctlNow.addingTimeInterval(-10 * 24 * 3600)
+        for index in 0..<255 {
+            seeded.ledger.append(LedgerEntry(
+                planID: ctlPlanID(9000 + index),
+                sealedSHA256Hex: String(repeating: "cd", count: 32),
+                at: base.addingTimeInterval(Double(index)),
+                keyClass: .passcode,
+                outcome: "applied"
+            ))
+        }
+        XCTAssertGreaterThan(try JSONEncoder().encode(seeded).count, 65_536)
+        let recorder = SaveSizeStateStore(seeded)
+        let session = ctlMakeSession(
+            transport: CtlTransport(ctlApplyResponses()),
+            reviewer: CtlReviewer(answer: .approve),
+            state: recorder
+        )
+
+        let result = await run(session, plan: 1)
+
+        XCTAssertEqual(result.outcome, .applied)
+        let sizes = await recorder.savedSizes
+        XCTAssertGreaterThanOrEqual(sizes.count, 2)
+        for (index, size) in sizes.enumerated() {
+            XCTAssertLessThanOrEqual(size, 65_536, "byte-budget save #\(index + 1) exceeded 64 KiB: \(size) bytes")
+        }
+        let after = await recorder.snapshot()
+        XCTAssertNotNil(after.prunedSpendingThrough)
+        for index in 0..<1100 {
+            XCTAssertTrue(after.used(planID: ctlPlanID(5000 + index)))
+        }
+    }
+
+    func testP4EarlyRefusalAbortsOversizedNonLegacyOrMandatorySaves() async throws {
+        let base = ctlNow.addingTimeInterval(-10 * 24 * 3600)
+
+        // Case 1: mixed (1 applied + 360 not_run) stays > 64 KiB after legacy compaction.
+        var mixedEntries: [[String: Any]] = [[
+            "planID": ctlPlanID(4000),
+            "sealedSHA256Hex": String(repeating: "ab", count: 32),
+            "at": base.timeIntervalSinceReferenceDate,
+            "keyClass": "passcode",
+            "outcome": "applied",
+            "passwordAsPresence": false,
+        ]]
+        for index in 0..<360 {
+            mixedEntries.append([
+                "planID": ctlPlanID(6000 + index),
+                "sealedSHA256Hex": String(repeating: "ab", count: 32),
+                "at": base.addingTimeInterval(Double(index)).timeIntervalSinceReferenceDate,
+                "keyClass": "passcode",
+                "outcome": "not_run",
+                "passwordAsPresence": false,
+            ])
+        }
+        let mixedBlob: [String: Any] = [
+            "ledger": mixedEntries, "limits": ["popups": []],
+            "highestEpoch": 1, "killSwitch": false, "configured": true, "passwordAsPresence": false,
+        ]
+        let mixedRecorder = SaveSizeStateStore(try JSONDecoder().decode(HelperState.self, from: JSONSerialization.data(withJSONObject: mixedBlob)))
+        let mixedSession = ctlMakeSession(transport: CtlTransport([]), reviewer: CtlReviewer(), state: mixedRecorder)
+        let mixedResult = await run(mixedSession, plan: 4000)
+        XCTAssertEqual(mixedResult.outcome, .refused(.alreadyUsed))
+        let mixedSizes = await mixedRecorder.savedSizes
+        XCTAssertTrue(mixedSizes.isEmpty)
+
+        // Case 2: non-spending-only (360 not_run) hits no-change early refusal.
+        let nonSpendingEntries = Array(mixedEntries.dropFirst())
+        let nonSpendingBlob: [String: Any] = [
+            "ledger": nonSpendingEntries, "limits": ["popups": []],
+            "highestEpoch": 1, "killSwitch": false, "configured": true, "passwordAsPresence": false,
+        ]
+        let nonSpendingRecorder = SaveSizeStateStore(try JSONDecoder().decode(HelperState.self, from: JSONSerialization.data(withJSONObject: nonSpendingBlob)))
+        let nonSpendingSession = ctlMakeSession(transport: CtlTransport([]), reviewer: CtlReviewer(), state: nonSpendingRecorder)
+        let noChange = await nonSpendingSession.run(
+            sealed: ctlSealedPlan(id: ctlPlanID(1), before: ["tag:ci"], after: ["tag:ci"]),
+            explainerModelled: true, minAssurance: .session, peerEpoch: 1
+        )
+        XCTAssertEqual(noChange.outcome, .refused(.unsupportedTool))
+        let nonSpendingSizes = await nonSpendingRecorder.savedSizes
+        XCTAssertTrue(nonSpendingSizes.isEmpty)
+
+        // Case 3: mandatory oversized (4,500 legacySpentIDs) aborts save.
+        var mandatory = HelperState()
+        mandatory.legacySpentIDs = (0..<4500).map { ctlPlanID(10000 + $0) }
+        let mandatoryRecorder = SaveSizeStateStore(mandatory)
+        let mandatorySession = ctlMakeSession(transport: CtlTransport([]), reviewer: CtlReviewer(), state: mandatoryRecorder)
+        let mandatoryResult = await run(mandatorySession, plan: 10000)
+        XCTAssertEqual(mandatoryResult.outcome, .refused(.alreadyUsed))
+        let mandatorySizes = await mandatoryRecorder.savedSizes
+        XCTAssertTrue(mandatorySizes.isEmpty)
+    }
+
+    func testP4RecentLegacyInFlightEntriesCompactOnFreshApproval() async throws {
+        let recentAt = ctlNow.addingTimeInterval(-5 * 24 * 3600)
+        for count in [256, 257] {
+            let entries: [[String: Any]] = (0..<count).map { index in
+                [
+                    "planID": ctlPlanID(7000 + index),
+                    "sealedSHA256Hex": String(repeating: "ab", count: 32),
+                    "at": recentAt.addingTimeInterval(Double(index)).timeIntervalSinceReferenceDate,
+                    "keyClass": "passcode",
+                    "outcome": "in_flight",
+                    "passwordAsPresence": false,
+                ]
+            }
+            let blob: [String: Any] = [
+                "ledger": entries, "limits": ["popups": []],
+                "highestEpoch": 1, "killSwitch": false, "configured": true, "passwordAsPresence": false,
+            ]
+            let decoded = try JSONDecoder().decode(HelperState.self, from: JSONSerialization.data(withJSONObject: blob))
+            let recorder = SaveSizeStateStore(decoded)
+            let session = ctlMakeSession(transport: CtlTransport(ctlApplyResponses()), reviewer: CtlReviewer(answer: .approve), state: recorder)
+            let result = await run(session, plan: 1)
+            XCTAssertEqual(result.outcome, .applied, "count=\(count) should compact redundant legacy in_flight rows")
+            let sizes = await recorder.savedSizes
+            XCTAssertGreaterThanOrEqual(sizes.count, 2)
+            for size in sizes {
+                XCTAssertLessThanOrEqual(size, 65_536)
+            }
+            let after = await recorder.snapshot()
+            XCTAssertEqual(after.ledger.count, 1, "redundant legacy in_flight rows should be compacted")
+            XCTAssertEqual(after.ledger.first?.planID, ctlPlanID(1))
+            XCTAssertEqual(after.ledger.first?.outcome, "applied")
+            for index in 0..<count {
+                XCTAssertTrue(after.used(planID: ctlPlanID(7000 + index)))
+            }
+        }
+    }
+
+    func testP4PopupTimestampCrossingByteBudgetRefusesBeforePrompt() async throws {
+        var seeded = HelperState()
+        let budget = HelperState.ledgerMaxEncodedBytes - 512
+        var ids = (0..<4200).map { ctlPlanID(20000 + $0) }
+        seeded.legacySpentIDs = ids
+        var size = try JSONEncoder().encode(seeded).count
+        while size > budget - 4 {
+            ids.removeLast()
+            seeded.legacySpentIDs = ids
+            size = try JSONEncoder().encode(seeded).count
+        }
+        let targetDelta = (budget - 4) - size
+        ids.append(String(repeating: "z", count: max(1, targetDelta - 3)))
+        seeded.legacySpentIDs = ids
+        let finalBefore = try JSONEncoder().encode(seeded).count
+        XCTAssertLessThanOrEqual(finalBefore, budget)
+        XCTAssertGreaterThanOrEqual(finalBefore, budget - 8)
+
+        let recorder = SaveSizeStateStore(seeded)
+        let auth = CtlAuthenticator()
+        let reviewer = CtlReviewer()
+        let session = ctlMakeSession(
+            transport: CtlTransport(ctlApplyResponses()),
+            authenticator: auth,
+            reviewer: reviewer,
+            state: recorder
+        )
+
+        let result = await run(session, plan: 1)
+
+        XCTAssertEqual(result.outcome, .refused(.stateUnsaved))
+        let prompts = await auth.promptCount()
+        let sheets = await reviewer.sheetCount()
+        let sizes = await recorder.savedSizes
+        XCTAssertEqual(prompts, 0, "budget overflow from popup timestamp opened the system sheet")
+        XCTAssertEqual(sheets, 0, "budget overflow from popup timestamp opened the review popup")
+        XCTAssertTrue(sizes.isEmpty, "failed takeSlot persisted a state mutation")
+    }
+}
+
+private actor SaveSizeStateStore: StateStore {
+    private var stored: HelperState
+    private(set) var savedSizes: [Int] = []
+
+    init(_ state: HelperState) {
+        stored = state
+    }
+
+    func load() async throws -> HelperState {
+        stored
+    }
+
+    func save(_ state: HelperState) async throws {
+        stored = state
+        savedSizes.append(try JSONEncoder().encode(state).count)
+    }
+
+    func update<T: Sendable>(_ transform: @Sendable (inout HelperState) throws -> T) async throws -> T {
+        var copy = stored
+        let value = try transform(&copy)
+        stored = copy
+        savedSizes.append(try JSONEncoder().encode(copy).count)
+        return value
+    }
+
+    func snapshot() -> HelperState {
+        stored
     }
 }

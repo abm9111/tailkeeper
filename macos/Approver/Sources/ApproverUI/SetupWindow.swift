@@ -28,7 +28,7 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
     /// can tell the text an edit inserted from the text the field already had
     /// (review 5, E-C1). Keyed by the field's identity; the shared field
     /// editor serves both fields.
-    private var previousText: [ObjectIdentifier: String] = [:]
+    private(set) var previousText: [ObjectIdentifier: String] = [:]
     /// Brings the app forward when the window is shown (review 4, D-I5).
     private let activator: any AppActivating
 
@@ -85,6 +85,8 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
         window.title = "Set up tailkeeper changes"
         window.contentView = container
         window.delegate = self
+        window.level = .normal
+        window.collectionBehavior.insert(.moveToActiveSpace)
         self.window = window
         model.onChange = { [weak self] in
             self?.syncFromModel()
@@ -158,6 +160,7 @@ public final class SetupWindowController: NSWindowController, NSWindowDelegate, 
     }
 
     public override func showWindow(_ sender: Any?) {
+        window?.center()
         super.showWindow(sender)
         // The helper is exec'd without window-server focus: the window's
         // app brings itself forward so the person actually sees it (review 4,

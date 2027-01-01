@@ -211,12 +211,11 @@ final class AppLoopTests: XCTestCase {
         XCTAssertEqual(box.code, 42, "a body returning 42 did not end the launch with 42")
     }
 
-    /// approve and setup are accessory (review 4, D-I5), so the popup and
-    /// the setup window come up without a Dock icon; settings keeps the
-    /// default it has always had.
-    func testApproveAndSetupUseAccessoryPolicy() {
+    /// approve stays accessory (popup floats without a Dock icon); settings
+    /// and setup use regular so they activate cleanly and stay Cmd-Tab reachable.
+    func testActivationPoliciesByMode() {
         XCTAssertEqual(AppLoop.policy(for: .approve), .accessory, "approve did not choose the accessory policy")
-        XCTAssertEqual(AppLoop.policy(for: .setup), .accessory, "setup did not choose the accessory policy")
-        XCTAssertNil(AppLoop.policy(for: .settings), "settings must keep the policy it has always had")
+        XCTAssertEqual(AppLoop.policy(for: .setup), .regular, "setup did not choose the regular policy")
+        XCTAssertEqual(AppLoop.policy(for: .settings), .regular, "settings did not choose the regular policy")
     }
 }

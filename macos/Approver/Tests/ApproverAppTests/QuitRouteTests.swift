@@ -472,4 +472,37 @@ final class QuitRouteTests: XCTestCase {
         XCTAssertEqual(observed, .deny, "the popup probe did not answer deny on ⌘Q")
         _ = await probe.value
     }
+
+    @MainActor
+    func testWindowSetupRunnerQuitRouteBeginsClosingSynchronously() async throws {
+        try Self.requireWindowSession()
+        let recorder = QuitRouteRecorder()
+        let runner = WindowSetupRunner(session: Self.quitRouteSession(), termination: recorder)
+        let runDone = XCTestExpectation(description: "setup runner completed after Quit route")
+        let run = Task {
+            _ = try? await runner.run(body: Self.quitRouteBody)
+            runDone.fulfill()
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while runner.controller == nil || recorder.installedRoutes == 0, Date() < deadline {
+            await Task.yield()
+        }
+        let controller = try XCTUnwrap(runner.controller)
+        controller.model.clientID = "k1234567890abcdef"
+        controller.model.secret = "not-a-real-client-secret"
+
+        XCTAssertEqual(recorder.applicationShouldTerminate(NSApplication.shared), .terminateCancel)
+        XCTAssertEqual(controller.model.clientID, "", "Quit route did not clear clientID synchronously")
+        XCTAssertEqual(controller.model.secret, "", "Quit route did not clear secret synchronously")
+
+        let finishDeadline = Date().addingTimeInterval(5)
+        while !controller.model.finished, Date() < finishDeadline {
+            await Task.yield()
+        }
+        XCTAssertTrue(controller.model.finished, "Quit route did not finish within 5 s")
+        let result = await XCTWaiter().fulfillment(of: [runDone], timeout: 10)
+        XCTAssertEqual(result, .completed, "setup runner hung after Quit route")
+        guard result == .completed else { return }
+        _ = await run.value
+    }
 }

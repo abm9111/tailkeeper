@@ -654,4 +654,103 @@ final class SetupWindowTests: XCTestCase {
         XCTAssertTrue(controller.model.finished, "windowWillClose never finished the run")
         XCTAssertEqual(controller.model.refusal, .cancelled)
     }
+
+    @MainActor
+    func testSetupWindowUsesNormalLevelAndMovesToActiveSpace() throws {
+        try Self.requireWindowSession()
+        let (controller, _) = makeSetupController(activator: RecordingActivator())
+        let window = try XCTUnwrap(controller.window)
+
+        XCTAssertEqual(window.level, .normal, "the setup window stays at normal level for browser switching")
+        XCTAssertTrue(
+            window.collectionBehavior.contains(.moveToActiveSpace),
+            "the setup window must move to the active Space"
+        )
+    }
+
+    @MainActor
+    func testReClickingSetUpWhileInFlightIsIgnored() async throws {
+        try Self.requireWindowSession()
+        let transport = SetupWindowGatedHTTP()
+        let controller = makeGatedController(transport: transport)
+        controller.clientField.stringValue = setupWindowFakeClientID
+        controller.secretField.stringValue = setupWindowFakePasteSecret
+
+        controller.setUpButton.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while await transport.requestCount < 1, Date() < deadline {
+            await Task.yield()
+        }
+        let startedCount = await transport.requestCount
+        guard startedCount >= 1 else {
+            XCTFail("first setup click never reached the transport")
+            await transport.releaseWithFailure()
+            return
+        }
+        controller.setUpButton.performClick(nil)
+        await Task.yield()
+        let countWhileRunning = await transport.requestCount
+        XCTAssertEqual(countWhileRunning, 1, "re-clicking Set up while running started a second request")
+        XCTAssertFalse(controller.model.finished, "re-clicking finished the owning model early")
+        XCTAssertNil(controller.model.refusal, "re-clicking recorded a refusal while in flight")
+        XCTAssertEqual(controller.model.clientID, setupWindowFakeClientID)
+        XCTAssertEqual(controller.model.secret, setupWindowFakePasteSecret)
+
+        await transport.releaseWithFailure()
+        let finishDeadline = Date().addingTimeInterval(5)
+        while controller.model.refusal == nil, Date() < finishDeadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(controller.model.refusal, .tokenFailed)
+        XCTAssertFalse(controller.model.finished)
+        XCTAssertTrue(controller.setUpButton.isEnabled)
+        XCTAssertTrue(controller.clientField.isEnabled)
+        XCTAssertTrue(controller.secretField.isEnabled)
+        let finalCount = await transport.requestCount
+        XCTAssertEqual(finalCount, 1)
+    }
+
+    @MainActor
+    func testWindowWillCloseClearsClientFieldEditorAndPreviousTextSynchronously() async throws {
+        try Self.requireWindowSession()
+        let (controller, _) = makeSetupController()
+        let window = try XCTUnwrap(controller.window)
+        controller.secretField.stringValue = setupWindowFakePasteSecret
+        controller.model.clientID = setupWindowFakeClientID
+        controller.model.secret = setupWindowFakePasteSecret
+        window.makeFirstResponder(controller.clientField)
+        let editor = try XCTUnwrap(controller.clientField.currentEditor() as? NSTextView)
+        editor.insertText(setupWindowFakeClientID, replacementRange: editor.selectedRange())
+        XCTAssertFalse(controller.previousText.isEmpty, "editing did not populate previousText")
+
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+
+        XCTAssertNil(controller.clientField.currentEditor(), "client field editor stayed active on windowWillClose")
+        XCTAssertTrue(controller.previousText.isEmpty, "previousText was not cleared on windowWillClose")
+        let deadline = Date().addingTimeInterval(5)
+        while !controller.model.finished, Date() < deadline {
+            await Task.yield()
+        }
+        XCTAssertTrue(controller.model.finished)
+    }
+
+    @MainActor
+    func testFinishedRunClearsPreviousText() async throws {
+        try Self.requireWindowSession()
+        let (controller, _) = makeSucceedingController()
+        let window = try XCTUnwrap(controller.window)
+        controller.secretField.stringValue = setupWindowFakePasteSecret
+        window.makeFirstResponder(controller.clientField)
+        let editor = try XCTUnwrap(controller.clientField.currentEditor() as? NSTextView)
+        editor.insertText(setupWindowFakeClientID, replacementRange: editor.selectedRange())
+        XCTAssertFalse(controller.previousText.isEmpty)
+
+        controller.setUpButton.performClick(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while !controller.model.finished, Date() < deadline {
+            await Task.yield()
+        }
+        XCTAssertTrue(controller.model.finished)
+        XCTAssertTrue(controller.previousText.isEmpty, "previousText stayed populated after setup finished")
+    }
 }

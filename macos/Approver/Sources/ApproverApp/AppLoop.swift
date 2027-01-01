@@ -13,16 +13,15 @@ import Foundation
 
 @MainActor
 public enum AppLoop {
-    /// policy is the activation policy a mode runs under: approve and setup
-    /// are accessory (review 4, D-I5), so the popup and the setup window
-    /// come up without a Dock icon; settings keeps the default it has always
-    /// had, and the caller leaves the policy alone when this is nil.
+    /// policy is the activation policy a mode runs under: approve stays
+    /// accessory so the popup floats without a Dock icon; setup and settings
+    /// use regular so they activate cleanly and stay Cmd-Tab reachable.
     public static func policy(for mode: Mode) -> NSApplication.ActivationPolicy? {
         switch mode {
-        case .approve, .setup:
+        case .approve:
             return .accessory
-        case .settings:
-            return nil
+        case .setup, .settings:
+            return .regular
         }
     }
 
