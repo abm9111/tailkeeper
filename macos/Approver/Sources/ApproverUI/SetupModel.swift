@@ -99,6 +99,11 @@ public final class SetupModel {
     /// How often the pasteboard was cleared: the window clears it as soon as a
     /// paste lands in either field (ruling R4).
     public private(set) var pasteClears = 0
+    /// Single-subscriber hook called synchronously on the main actor after a
+    /// session run or close updates status, credentials, or finished state, so
+    /// the attached window controller updates and clears its fields before any
+    /// poller observes `finished`.
+    var onChange: (@MainActor () -> Void)?
 
     private let session: SetupSession
     private let body: SetupBody
@@ -107,9 +112,18 @@ public final class SetupModel {
     /// cancel it and wait for its undo (review 4, D-I1). It is never cleared
     /// when it finishes, so a close after a finished run still finds it.
     private var running: Task<Void, Never>?
+    /// Set as soon as windowClosed() or cancelRunning() begins, before it
+    /// awaits the owned run's undo, so no new run can start while closing and
+    /// a recoverable refusal from the cancelled run cannot re-enable controls.
+    private var closing = false
     /// Set once the window close (or the host's cancel) has reported: a
     /// refusal or result arriving after it is ignored (review 4, D-I1).
     private var closeReported = false
+
+    /// Whether the window can start or retry a setup run.
+    var canStart: Bool {
+        !finished && !closing && !closeReported
+    }
 
     public init(
         session: SetupSession,
@@ -135,12 +149,24 @@ public final class SetupModel {
         pasteClears += 1
     }
 
+    /// beginClosing marks the close synchronously on the main actor before any
+    /// async wait, clears pasted credentials, and notifies the attached window
+    /// so no queued start or recoverable refusal can re-enable controls or
+    /// repopulate fields.
+    func beginClosing() {
+        closing = true
+        clearCredentials()
+        onChange?()
+    }
+
     /// windowClosed is the close path (review 2, I4, review 4, D-I1): the
-    /// person abandoned setup, so the owned run is cancelled and its undo —
-    /// the stored secret and the created keys — is waited for before the
-    /// close is reported as the cancelled refusal. A run that already
-    /// finished keeps its own answer.
+    /// person abandoned setup, so closing starts at once, the owned run is
+    /// cancelled and its undo — the stored secret and the created keys — is
+    /// waited for before the close sets the cancelled refusal and message,
+    /// clears credentials, marks finished, and notifies the attached window.
+    /// A run that already finished keeps its own answer.
     public func windowClosed() async {
+        beginClosing()
         if let running {
             running.cancel()
             await running.value
@@ -148,7 +174,9 @@ public final class SetupModel {
         closeReported = true
         guard !finished else { return }
         refusal = SetupRefusal.cancelled
+        message = SetupMessage.text(for: .cancelled)
         finished = true
+        onChange?()
     }
 
     /// cancelRunning is the host's cancel path (review 4, D-I1): Go's cancel
@@ -181,6 +209,7 @@ public final class SetupModel {
     /// confirmation, the test approval — keeps the window up for a retry;
     /// success and every other refusal finish the run (review 2, I4).
     public func setUp() async {
+        guard canStart else { return }
         let task = Task { await self.runSession() }
         running = task
         await task.value
@@ -194,23 +223,26 @@ public final class SetupModel {
     /// and secret (VIGIL SEC-001); a recoverable refusal keeps them, because
     /// the retry needs them.
     private func runSession() async {
-        guard !closeReported else { return }
+        guard canStart else { return }
         refusal = nil
         do {
             let keys = try await session.run(body: body, clientID: clientID, secret: secret)
             guard !closeReported else { return }
             publicKeys = keys
             message = Self.successMessage
-            finished = true
             clearCredentials()
+            finished = true
+            onChange?()
         } catch {
             guard !closeReported else { return }
+            if closing, Self.isRecoverable(error) { return }
             refusal = error
             finished = !Self.isRecoverable(error)
             message = SetupMessage.text(for: error)
             if finished {
                 clearCredentials()
             }
+            onChange?()
         }
     }
 
