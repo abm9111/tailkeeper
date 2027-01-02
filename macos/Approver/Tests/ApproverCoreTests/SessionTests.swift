@@ -33,7 +33,8 @@ private func sealedPlanBytes(
     after: [String],
     tier: String = "reversible",
     created: String = sessionCreated,
-    expires: String = sessionExpires
+    expires: String = sessionExpires,
+    id: String = testPlanID
 ) -> [UInt8] {
     func tagArray(_ tags: [String]) -> JSONValue {
         .array(tags.map { .string($0) })
@@ -47,7 +48,7 @@ private func sealedPlanBytes(
             (key: "effective_tier", value: .string(tier)),
             (key: "expires", value: .string(expires)),
             (key: "flags", value: .array([])),
-            (key: "id", value: .string(testPlanID)),
+            (key: "id", value: .string(id)),
             (key: "requester", value: .object([
                 (key: "client", value: .string("claude-desktop")),
                 (key: "kind", value: .string("mcp")),
@@ -164,6 +165,10 @@ private actor PromptGate {
         let waiters = promptWaiters
         promptWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
+    }
+
+    func wasPrompted() -> Bool {
+        prompted
     }
 
     func waitUntilPrompted() async {
@@ -3440,5 +3445,663 @@ final class SessionFloorTests: XCTestCase {
     func testTierFloorRaisedUsesAnExistingWireName() {
         XCTAssertEqual(Messages.refusalName(.tierFloorRaised), "presence_unavailable")
         XCTAssertTrue(Messages.refusals.contains(Messages.refusalName(.tierFloorRaised)))
+    }
+
+    // When protected entries saturate ledgerMaxEntries after takeSlot while
+    // the sheet is open, recordDenial must stay within ledgerMaxEntries while
+    // still persisting the ten-minute deny suppression.
+    func testDenyAtCapAfterClockRollbackKeepsCapAndSuppression() async throws {
+        let protectedAt = sessionNow.addingTimeInterval(-5 * 24 * 3600)
+        var seeded = HelperState()
+        for index in 0..<(HelperState.ledgerMaxEntries - 1) {
+            seeded.ledger.append(LedgerEntry(
+                planID: String(format: "00000000%04x", index),
+                sealedSHA256Hex: String(repeating: "aa", count: 32),
+                at: protectedAt,
+                keyClass: .passcode,
+                outcome: "in_flight"
+            ))
+        }
+        seeded.ledger.append(LedgerEntry(
+            planID: "000000000fff",
+            sealedSHA256Hex: String(repeating: "bb", count: 32),
+            at: sessionNow.addingTimeInterval(-HelperState.ledgerReplayFloor),
+            keyClass: .passcode,
+            outcome: "applied"
+        ))
+        let stateStore = SessionStateStore(seeded)
+        let gate = PromptGate()
+        let deniedAt = sessionNow.addingTimeInterval(-1)
+        let clock = SteppingClock([sessionNow, deniedAt, sessionNow])
+        let session = makeSession(
+            transport: SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+            ]),
+            authenticator: SessionAuthenticator(touchIDAvailable: true, denies: true, gate: gate),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            clock: clock
+        )
+
+        async let firstRun = session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        let promptDeadline = Date().addingTimeInterval(5)
+        while !(await gate.wasPrompted()), Date() < promptDeadline {
+            await Task.yield()
+        }
+        guard await gate.wasPrompted() else {
+            XCTFail("first run never reached the prompt")
+            await gate.release()
+            return
+        }
+        do {
+            _ = try await stateStore.update { fresh in
+                try fresh.record(LedgerEntry(
+                    planID: "000000000ffe",
+                    sealedSHA256Hex: String(repeating: "cc", count: 32),
+                    at: protectedAt,
+                    keyClass: .passcode,
+                    outcome: "in_flight"
+                ))
+            }
+            await gate.release()
+        } catch {
+            await gate.release()
+            throw error
+        }
+        let first = await firstRun
+        XCTAssertEqual(first.outcome, .denied)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertEqual(snapshot.ledger.count, HelperState.ledgerMaxEntries)
+        XCTAssertFalse(snapshot.ledger.contains { $0.planID == testPlanID && $0.outcome == "denied" })
+
+        let second = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        XCTAssertEqual(
+            second.outcome,
+            .refused(.suppressedAfterDeny(until: deniedAt.addingTimeInterval(Limits.suppression)))
+        )
+    }
+
+    // Same post-takeSlot saturation on recordLedger: precondition_failed returns
+    // .refused(.stateUnsaved) without exceeding the cap or leaking a signature,
+    // while not_run returns .notRun without exceeding the cap.
+    func testPreconditionFailedAndNotRunAtCapAfterClockRollbackStayBounded() async throws {
+        func seededAtBoundary() -> SessionStateStore {
+            let protectedAt = sessionNow.addingTimeInterval(-5 * 24 * 3600)
+            var seeded = HelperState()
+            for index in 0..<(HelperState.ledgerMaxEntries - 1) {
+                seeded.ledger.append(LedgerEntry(
+                    planID: String(format: "00000000%04x", index),
+                    sealedSHA256Hex: String(repeating: "aa", count: 32),
+                    at: protectedAt,
+                    keyClass: .passcode,
+                    outcome: "in_flight"
+                ))
+            }
+            seeded.ledger.append(LedgerEntry(
+                planID: "000000000fff",
+                sealedSHA256Hex: String(repeating: "bb", count: 32),
+                at: sessionNow.addingTimeInterval(-HelperState.ledgerReplayFloor),
+                keyClass: .passcode,
+                outcome: "applied"
+            ))
+            return SessionStateStore(seeded)
+        }
+
+        let protectedAt = sessionNow.addingTimeInterval(-5 * 24 * 3600)
+        let driftedStore = seededAtBoundary()
+        let driftedGate = PromptGate()
+        let driftedSession = makeSession(
+            transport: SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+                deviceResponse(tags: ["tag:other"]),
+            ]),
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: driftedGate),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: driftedStore,
+            clock: SteppingClock([sessionNow, sessionNow, sessionNow.addingTimeInterval(-1)])
+        )
+        async let driftedRun = driftedSession.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        let driftedDeadline = Date().addingTimeInterval(5)
+        while !(await driftedGate.wasPrompted()), Date() < driftedDeadline {
+            await Task.yield()
+        }
+        guard await driftedGate.wasPrompted() else {
+            XCTFail("drifted run never reached the prompt")
+            await driftedGate.release()
+            return
+        }
+        do {
+            _ = try await driftedStore.update { fresh in
+                try fresh.record(LedgerEntry(
+                    planID: "000000000ffe",
+                    sealedSHA256Hex: String(repeating: "cc", count: 32),
+                    at: protectedAt,
+                    keyClass: .passcode,
+                    outcome: "in_flight"
+                ))
+            }
+            await driftedGate.release()
+        } catch {
+            await driftedGate.release()
+            throw error
+        }
+        let drifted = await driftedRun
+        XCTAssertEqual(drifted.outcome, .refused(.stateUnsaved))
+        XCTAssertNil(drifted.signature)
+        let driftedSnapshot = await driftedStore.snapshot()
+        XCTAssertEqual(driftedSnapshot.ledger.count, HelperState.ledgerMaxEntries)
+        XCTAssertFalse(driftedSnapshot.used(planID: testPlanID))
+
+        let notRunStore = seededAtBoundary()
+        let notRunGate = PromptGate()
+        let notRunSession = ApprovalSession(
+            auth: SessionAuthenticator(touchIDAvailable: true, result: .passcode, gate: notRunGate),
+            reviewer: SessionReviewer(),
+            signer: ThrowingSessionSigner(),
+            secrets: SessionSecrets(clientID: testClientID, clientCredential: testClientCredential),
+            state: notRunStore,
+            tailscale: TailscaleClient(transport: SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+            ])),
+            clock: SteppingClock([sessionNow, sessionNow, sessionNow.addingTimeInterval(-1)])
+        )
+        async let notRunTask = notRunSession.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        let notRunDeadline = Date().addingTimeInterval(5)
+        while !(await notRunGate.wasPrompted()), Date() < notRunDeadline {
+            await Task.yield()
+        }
+        guard await notRunGate.wasPrompted() else {
+            XCTFail("notRun run never reached the prompt")
+            await notRunGate.release()
+            return
+        }
+        do {
+            _ = try await notRunStore.update { fresh in
+                try fresh.record(LedgerEntry(
+                    planID: "000000000ffe",
+                    sealedSHA256Hex: String(repeating: "cc", count: 32),
+                    at: protectedAt,
+                    keyClass: .passcode,
+                    outcome: "in_flight"
+                ))
+            }
+            await notRunGate.release()
+        } catch {
+            await notRunGate.release()
+            throw error
+        }
+        let notRun = await notRunTask
+        XCTAssertEqual(notRun.outcome, .notRun)
+        let notRunSnapshot = await notRunStore.snapshot()
+        XCTAssertEqual(notRunSnapshot.ledger.count, HelperState.ledgerMaxEntries)
+    }
+
+    // A +35 d forward clock jump before postWrite must refuse .expired before
+    // touching state or Tailscale, preserving existing live replay markers.
+    func testPostWriteRefusesExpiredAndPreservesLivePlanAcrossForwardClockJump() async throws {
+        var seeded = HelperState()
+        let livePlanA = "aaaa11112222"
+        seeded.ledger.append(LedgerEntry(
+            planID: livePlanA,
+            sealedSHA256Hex: String(repeating: "dd", count: 32),
+            at: sessionNow.addingTimeInterval(-300),
+            keyClass: .passcode,
+            outcome: "applied"
+        ))
+        let stateStore = SessionStateStore(seeded)
+        let transport = SessionTransport(happyResponses())
+        let jumped = sessionNow.addingTimeInterval(35 * 24 * 3600)
+        let session = makeSession(
+            transport: transport,
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            clock: SteppingClock([sessionNow, sessionNow.addingTimeInterval(1), jumped])
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .refused(.expired))
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        var snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.used(planID: livePlanA))
+        snapshot.pruneLedger(now: sessionNow.addingTimeInterval(600))
+        XCTAssertTrue(snapshot.used(planID: livePlanA))
+    }
+
+    // Within 24 h, postWrite keeps the in_flight marker at now; if settle then
+    // sees a +35 d clock jump, pruning is skipped and live markers survive.
+    func testSettlePreservesLivePlanAcrossForwardClockJump() async throws {
+        var seeded = HelperState()
+        let livePlanA = "aaaa11112222"
+        seeded.ledger.append(LedgerEntry(
+            planID: livePlanA,
+            sealedSHA256Hex: String(repeating: "dd", count: 32),
+            at: sessionNow.addingTimeInterval(-300),
+            keyClass: .passcode,
+            outcome: "applied"
+        ))
+        let stateStore = SessionStateStore(seeded)
+        let recorder = PostLedgerObserver(stateStore: stateStore)
+        let transport = PostObservingTransport(responses: happyResponses(), observer: recorder)
+        let inFlightAt = sessionNow.addingTimeInterval(120)
+        let jumped = sessionNow.addingTimeInterval(35 * 24 * 3600)
+        let session = ApprovalSession(
+            auth: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            reviewer: SessionReviewer(),
+            signer: SessionSigner(signature: [0x30]),
+            secrets: SessionSecrets(clientID: testClientID, clientCredential: testClientCredential),
+            state: stateStore,
+            tailscale: TailscaleClient(transport: transport),
+            clock: SteppingClock([sessionNow, sessionNow.addingTimeInterval(1), inFlightAt, inFlightAt, jumped])
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        let observedDuringPost = await recorder.entries
+
+        XCTAssertEqual(result.outcome, .applied)
+        XCTAssertEqual(observedDuringPost.count, 2)
+        XCTAssertTrue(observedDuringPost.contains { $0.planID == livePlanA && $0.outcome == "applied" })
+        XCTAssertTrue(observedDuringPost.contains { $0.planID == testPlanID && $0.outcome == "in_flight" && $0.at == inFlightAt })
+        var snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.used(planID: livePlanA))
+        XCTAssertTrue(snapshot.ledger.contains { $0.planID == testPlanID && $0.outcome == "applied" && $0.at == inFlightAt })
+        snapshot.pruneLedger(now: sessionNow.addingTimeInterval(600))
+        XCTAssertTrue(snapshot.used(planID: livePlanA))
+        XCTAssertTrue(snapshot.used(planID: testPlanID))
+    }
+
+    // Cross-session forward jump + restore: pruning Plan A under a jumped clock
+    // advances prunedSpendingThrough so Session 3 (clock restored) refuses Plan A
+    // as .expired even after tombstone + re-setup, while a fresh Plan C past the
+    // 24 h watermark succeeds.
+    func testCrossSessionForwardClockJumpAndRestoreBlocksReplay() async throws {
+        let formatter = ISO8601DateFormatter()
+        let stateStore = SessionStateStore()
+        let planA = sealedPlanBytes(before: ["tag:ci"], after: [])
+
+        let session1 = makeSession(
+            transport: SessionTransport(happyResponses()),
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            clock: SessionClock(date: sessionNow)
+        )
+        let r1 = await session1.run(sealed: planA, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        XCTAssertEqual(r1.outcome, .applied)
+
+        let jumped = sessionNow.addingTimeInterval(35 * 24 * 3600)
+        let planB = sealedPlanBytes(
+            before: ["tag:ci"],
+            after: [],
+            created: formatter.string(from: jumped.addingTimeInterval(-5)),
+            expires: formatter.string(from: jumped.addingTimeInterval(600)),
+            id: "fedcba987654"
+        )
+        let session2 = ApprovalSession(
+            auth: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            reviewer: SessionReviewer(),
+            signer: ThrowingSessionSigner(),
+            secrets: SessionSecrets(clientID: testClientID, clientCredential: testClientCredential),
+            state: stateStore,
+            tailscale: TailscaleClient(transport: SessionTransport([tokenResponse(fakeReadAccess), deviceResponse(tags: ["tag:ci"])])),
+            clock: SessionClock(date: jumped)
+        )
+        let r2 = await session2.run(sealed: planB, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        XCTAssertEqual(r2.outcome, .notRun)
+        let afterPrune = await stateStore.snapshot()
+        XCTAssertFalse(afterPrune.used(planID: testPlanID))
+        XCTAssertEqual(afterPrune.prunedSpendingThrough, sessionNow)
+
+        let restoredAuth = SessionAuthenticator(touchIDAvailable: true, result: .passcode)
+        let restoredTransport = SessionTransport(happyResponses())
+        let session3 = makeSession(
+            transport: restoredTransport,
+            authenticator: restoredAuth,
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            clock: SessionClock(date: sessionNow.addingTimeInterval(60))
+        )
+        let r3 = await session3.run(sealed: planA, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        XCTAssertEqual(r3.outcome, .refused(.expired))
+        let prompts = await restoredAuth.promptCount()
+        let requests = await restoredTransport.recorded()
+        XCTAssertEqual(prompts, 0)
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+
+        _ = try await stateStore.update { fresh in
+            fresh.tombstone()
+            fresh.configured = true
+        }
+        let r3b = await session3.run(sealed: planA, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        XCTAssertEqual(r3b.outcome, .refused(.expired))
+
+        let later = sessionNow.addingTimeInterval(25 * 3600)
+        let planC = sealedPlanBytes(
+            before: ["tag:ci"],
+            after: [],
+            created: formatter.string(from: later.addingTimeInterval(-5)),
+            expires: formatter.string(from: later.addingTimeInterval(600)),
+            id: "112233445566"
+        )
+        let session4 = makeSession(
+            transport: SessionTransport(happyResponses()),
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            clock: SessionClock(date: later)
+        )
+        let r4 = await session4.run(sealed: planC, explainerModelled: true, minAssurance: .session, peerEpoch: 1)
+        XCTAssertEqual(r4.outcome, .applied)
+    }
+
+    // If the plan expires while postWrite's async state.update waits for the
+    // lock/Keychain, the post-update expiry check refuses without issuing POST
+    // and settles the in_flight entry to not_run.
+    func testPlanExpiringDuringInFlightStateUpdateRefusesWithoutPost() async throws {
+        let clock = MutableClock(sessionNow)
+        let inner = SessionStateStore()
+        let store = AdvancingStateStore(
+            inner: inner,
+            clock: clock,
+            advanceSequence: [sessionExpiry, sessionExpiry.addingTimeInterval(60)]
+        )
+        let transport = SessionTransport(happyResponses())
+        let session = ApprovalSession(
+            auth: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            reviewer: SessionReviewer(),
+            signer: SessionSigner(signature: [0x30]),
+            secrets: SessionSecrets(clientID: testClientID, clientCredential: testClientCredential),
+            state: store,
+            tailscale: TailscaleClient(transport: transport),
+            clock: clock
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .refused(.expired))
+        XCTAssertNil(result.signature)
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        let snapshot = await inner.snapshot()
+        XCTAssertEqual(snapshot.ledger.map(\.outcome), ["not_run"])
+        XCTAssertEqual(snapshot.ledger.first?.at, sessionExpiry, "expiry cleanup must reuse postCheck without a second clock read")
+    }
+
+    // If the post-expiry cleanup settle itself fails to save, surface
+    // .stateUnsaved rather than silently returning an ordinary .expired refusal.
+    func testPlanExpiringDuringInFlightStateUpdateSurfacesStateUnsavedWhenCleanupFails() async throws {
+        let clock = MutableClock(sessionNow)
+        let inner = SessionStateStore()
+        let store = AdvancingStateStore(
+            inner: inner,
+            clock: clock,
+            advanceTo: sessionExpiry,
+            failNextUpdateAfterAdvance: true
+        )
+        let transport = SessionTransport(happyResponses())
+        let session = ApprovalSession(
+            auth: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            reviewer: SessionReviewer(),
+            signer: SessionSigner(signature: [0x30]),
+            secrets: SessionSecrets(clientID: testClientID, clientCredential: testClientCredential),
+            state: store,
+            tailscale: TailscaleClient(transport: transport),
+            clock: clock
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .refused(.stateUnsaved))
+        XCTAssertNil(result.signature)
+        let requests = await transport.recorded()
+        XCTAssertTrue(tagWriteRequests(requests).isEmpty)
+        let snapshot = await inner.snapshot()
+        XCTAssertEqual(snapshot.ledger.map(\.outcome), ["in_flight"])
+    }
+
+    // Forward clock jump during a deny skips destructive pruning while still
+    // anchoring ten-minute deny suppression at the actual representable clock.
+    func testDenyAcrossForwardClockJumpStillSuppressesAtCurrentClock() async throws {
+        var seeded = HelperState()
+        let livePlanA = "aaaa11112222"
+        seeded.ledger.append(LedgerEntry(
+            planID: livePlanA,
+            sealedSHA256Hex: String(repeating: "dd", count: 32),
+            at: sessionNow.addingTimeInterval(-300),
+            keyClass: .passcode,
+            outcome: "applied"
+        ))
+        let stateStore = SessionStateStore(seeded)
+        let jumped = sessionNow.addingTimeInterval(35 * 24 * 3600)
+        let session = makeSession(
+            transport: SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+            ]),
+            authenticator: SessionAuthenticator(touchIDAvailable: true, denies: true),
+            signer: SessionSigner(signature: [0x30]),
+            stateStore: stateStore,
+            clock: SteppingClock([sessionNow, jumped, jumped.addingTimeInterval(1)])
+        )
+
+        let first = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        XCTAssertEqual(first.outcome, .denied)
+        let snapshot = await stateStore.snapshot()
+        XCTAssertTrue(snapshot.used(planID: livePlanA))
+
+        let second = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+        XCTAssertEqual(
+            second.outcome,
+            .refused(.suppressedAfterDeny(until: jumped.addingTimeInterval(Limits.suppression)))
+        )
+    }
+
+    // Valid admission followed by an unrepresentable post-sheet clock reading
+    // refuses .expired without trapping or signing.
+    func testPostSheetExtremeClockRefusesExpiredWithoutTrapping() async throws {
+        let signer = SessionSigner(signature: [0x30])
+        let session = makeSession(
+            transport: SessionTransport([
+                tokenResponse(fakeReadAccess),
+                deviceResponse(tags: ["tag:ci"]),
+            ]),
+            authenticator: SessionAuthenticator(touchIDAvailable: true, result: .passcode),
+            signer: signer,
+            stateStore: SessionStateStore(),
+            clock: SteppingClock([sessionNow, Date(timeIntervalSince1970: 10_000_000_000)])
+        )
+
+        let result = await session.run(
+            sealed: sealedPlanBytes(before: ["tag:ci"], after: []),
+            explainerModelled: true,
+            minAssurance: .session,
+            peerEpoch: 1
+        )
+
+        XCTAssertEqual(result.outcome, .refused(.expired))
+        let messages = await signer.recordedMessages()
+        XCTAssertTrue(messages.isEmpty)
+    }
+}
+
+private struct ThrowingSessionSigner: Signer {
+    func sign(_ message: [UInt8], keyClass: KeyClass) async throws -> [UInt8] {
+        throw SessionTestError.postFailed
+    }
+}
+
+private final class MutableClock: ApproverCore.Clock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+    private var sequence: [Date] = []
+
+    init(_ date: Date) {
+        current = date
+    }
+
+    func now() -> Date {
+        lock.withLock {
+            if !sequence.isEmpty {
+                let next = sequence.removeFirst()
+                current = next
+                return next
+            }
+            return current
+        }
+    }
+
+    func set(_ date: Date) {
+        lock.withLock {
+            sequence = []
+            current = date
+        }
+    }
+
+    func setSequence(_ dates: [Date]) {
+        lock.withLock {
+            sequence = dates
+            if let first = dates.first { current = first }
+        }
+    }
+}
+
+private actor AdvancingStateStore: StateStore {
+    private let inner: SessionStateStore
+    private let clock: MutableClock
+    private let advanceSequence: [Date]
+    private let failNextUpdateAfterAdvance: Bool
+    private var didAdvance = false
+    private var shouldFailNext = false
+
+    init(
+        inner: SessionStateStore,
+        clock: MutableClock,
+        advanceTo: Date,
+        failNextUpdateAfterAdvance: Bool = false
+    ) {
+        self.inner = inner
+        self.clock = clock
+        self.advanceSequence = [advanceTo]
+        self.failNextUpdateAfterAdvance = failNextUpdateAfterAdvance
+    }
+
+    init(
+        inner: SessionStateStore,
+        clock: MutableClock,
+        advanceSequence: [Date],
+        failNextUpdateAfterAdvance: Bool = false
+    ) {
+        self.inner = inner
+        self.clock = clock
+        self.advanceSequence = advanceSequence
+        self.failNextUpdateAfterAdvance = failNextUpdateAfterAdvance
+    }
+
+    func load() async throws -> HelperState {
+        try await inner.load()
+    }
+
+    func save(_ state: HelperState) async throws {
+        try await inner.save(state)
+    }
+
+    func update<T: Sendable>(_ transform: @Sendable (inout HelperState) throws -> T) async throws -> T {
+        if shouldFailNext {
+            shouldFailNext = false
+            throw SessionTestError.saveFailed
+        }
+        let value = try await inner.update(transform)
+        if !didAdvance, (await inner.snapshot()).ledger.contains(where: { $0.outcome == "in_flight" }) {
+            didAdvance = true
+            clock.setSequence(advanceSequence)
+            shouldFailNext = failNextUpdateAfterAdvance
+        }
+        return value
+    }
+}
+
+private actor PostLedgerObserver {
+    private let stateStore: SessionStateStore
+    private(set) var entries: [LedgerEntry] = []
+
+    init(stateStore: SessionStateStore) {
+        self.stateStore = stateStore
+    }
+
+    func capture() async {
+        entries = await stateStore.snapshot().ledger
+    }
+}
+
+private actor PostObservingTransport: Transport {
+    private var responses: [HTTPResponse]
+    private let observer: PostLedgerObserver
+
+    init(responses: [HTTPResponse], observer: PostLedgerObserver) {
+        self.responses = responses
+        self.observer = observer
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.method == "POST", request.url.path.hasSuffix("/tags") {
+            await observer.capture()
+        }
+        guard !responses.isEmpty else { throw SessionTestError.noResponse }
+        return responses.removeFirst()
     }
 }

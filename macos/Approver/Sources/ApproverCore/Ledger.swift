@@ -158,6 +158,16 @@ public struct HelperState: Codable, Equatable, Sendable {
     /// `configured`; Remove and an epoch move clear them, because the Secure
     /// Enclave keys they name are gone or do not move.
     public var publicKeys: [StoredPublicKey]
+    /// Plan IDs of spending entries decoded from a pre-pruning Keychain blob
+    /// (missing this key). Stored outside the bounded ledger so pre-upgrade
+    /// installations with 256+ historical entries remain usable while preserving
+    /// single-use replay protection forever.
+    public var legacySpentIDs: [String]
+    /// Highest timestamp of a post-upgrade spending entry that was pruned from
+    /// the bounded ledger. Plans expiring at or before this watermark plus
+    /// Policy.maxLifetimeNanos are refused as .expired even after a clock jump
+    /// and restore across separate helper sessions.
+    public var prunedSpendingThrough: Date?
 
     private enum CodingKeys: String, CodingKey {
         case ledger
@@ -168,6 +178,8 @@ public struct HelperState: Codable, Equatable, Sendable {
         case passwordAsPresence
         case tierFloor
         case publicKeys
+        case legacySpentIDs
+        case prunedSpendingThrough
     }
 
     public init() {
@@ -179,6 +191,8 @@ public struct HelperState: Codable, Equatable, Sendable {
         passwordAsPresence = false
         tierFloor = nil
         publicKeys = []
+        legacySpentIDs = []
+        prunedSpendingThrough = nil
     }
 
     /// A blob written before ruling S4 has no passwordAsPresence key: it loads
@@ -186,7 +200,8 @@ public struct HelperState: Codable, Equatable, Sendable {
     /// the tier floor has no tierFloor key: it loads as nil. A tierFloor this
     /// build does not know fails the decode (fail closed). A blob written
     /// before the helper kept its public keys has no publicKeys key: it loads
-    /// as no keys.
+    /// as no keys. A blob written before ledger pruning has no legacySpentIDs
+    /// key: existing spending plan IDs move into legacySpentIDs.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ledger = try container.decode([LedgerEntry].self, forKey: .ledger)
@@ -197,11 +212,16 @@ public struct HelperState: Codable, Equatable, Sendable {
         passwordAsPresence = try container.decodeIfPresent(Bool.self, forKey: .passwordAsPresence) ?? false
         tierFloor = try container.decodeIfPresent(TierFloor.self, forKey: .tierFloor)
         publicKeys = try container.decodeIfPresent([StoredPublicKey].self, forKey: .publicKeys) ?? []
+        if container.contains(.legacySpentIDs) {
+            legacySpentIDs = Array(Set(try container.decode([String].self, forKey: .legacySpentIDs))).sorted()
+        } else {
+            legacySpentIDs = Array(Set(ledger.filter { Self.isSpending($0.outcome) }.map(\.planID))).sorted()
+        }
+        prunedSpendingThrough = try container.decodeIfPresent(Date.self, forKey: .prunedSpendingThrough)
     }
 
-    /// The flag, the floor and the keys are always written, even when false, nil
-    /// or empty, so a reader never has to guess whether an absent key means
-    /// "before the field existed".
+    /// Optional fields are always written, even when false, nil or empty, so a
+    /// reader never has to guess whether an absent key predates the field.
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(ledger, forKey: .ledger)
@@ -212,6 +232,8 @@ public struct HelperState: Codable, Equatable, Sendable {
         try container.encode(passwordAsPresence, forKey: .passwordAsPresence)
         try container.encode(tierFloor, forKey: .tierFloor)
         try container.encode(publicKeys, forKey: .publicKeys)
+        try container.encode(legacySpentIDs, forKey: .legacySpentIDs)
+        try container.encode(prunedSpendingThrough, forKey: .prunedSpendingThrough)
     }
 
     /// used reports a plan that ran or may have run: it must never be approved
@@ -219,16 +241,212 @@ public struct HelperState: Codable, Equatable, Sendable {
     /// but did not run leave it reusable, so the next attempt opens a fresh
     /// popup.
     public func used(planID: String) -> Bool {
-        ledger.contains { $0.planID == planID && $0.outcome != "denied" && $0.outcome != "not_run" }
+        legacySpentIDs.contains(planID)
+            || ledger.contains { $0.planID == planID && Self.isSpending($0.outcome) }
     }
 
-    /// record appends an entry. A second non-denied entry for a plan that already
-    /// has one is refused with alreadyUsed; denials are always recorded.
+    /// requireNotPruned refuses a plan that could have been accepted at or
+    /// before prunedSpendingThrough (whose lifetime expires at or before
+    /// watermark + Policy.maxLifetimeNanos), closing cross-session replay
+    /// across forward clock jumps and restores.
+    public func requireNotPruned(_ plan: SealedPlan) throws(Refusal) {
+        guard let watermark = prunedSpendingThrough else { return }
+        guard let markNanos = Policy.checkedNanos(watermark) else { throw .expired }
+        let (floorNanos, overflow) = markNanos.addingReportingOverflow(Policy.maxLifetimeNanos)
+        guard !overflow, plan.expiresNanos > floorNanos else { throw .expired }
+    }
+
+    /// record appends an entry within ledgerMaxEntries. A second non-denied
+    /// entry for a plan that already has one is refused with alreadyUsed.
     public mutating func record(_ entry: LedgerEntry) throws(Refusal) {
         guard entry.outcome == "denied" || !used(planID: entry.planID) else {
             throw .alreadyUsed
         }
+        guard ledger.count < Self.ledgerMaxEntries else {
+            throw .stateUnsaved
+        }
         ledger.append(entry)
+    }
+
+    /// Entries older than thirty days are dropped unconditionally, including
+    /// stale in_flight markers, so repeated crashes cannot leak Keychain slots.
+    public static let ledgerMaxAge: TimeInterval = 30 * 24 * 3600
+    /// Entries strictly younger than 48 hours (twice Policy.maxLifetimeNanos)
+    /// are never evicted, absorbing up to 24 hours of backwards clock skew.
+    public static let ledgerReplayFloor: TimeInterval = 48 * 3600
+    /// Hard cap on the retained ledger (~58 KiB encoded at 203-231 B/entry).
+    public static let ledgerMaxEntries = 256
+    /// Maximum encoded HelperState size (64 KiB).
+    public static let ledgerMaxEncodedBytes = 65_536
+    /// Reserved headroom for one new ledger entry (~231 B plus slack).
+    private static let ledgerEntryHeadroomBytes = 512
+
+    /// pruneLedger bounds the ledger by age (30 d) and count (256), while
+    /// keeping entries younger than 48 h (including future-dated entries after
+    /// a clock rollback). Under the count cap, recent in_flight entries (< 30 d)
+    /// stay protected, and Tier 0 (denied, not_run) is evicted oldest-first
+    /// before Tier 1 (spending outcomes). Original order of survivors is kept.
+    public mutating func pruneLedger(now: Date, maxEntries: Int = Self.ledgerMaxEntries) {
+        let legacyIDs = Set(legacySpentIDs)
+        let maxAgeCutoff = now.addingTimeInterval(-Self.ledgerMaxAge)
+        var kept: [LedgerEntry] = []
+        kept.reserveCapacity(ledger.count)
+        for entry in ledger {
+            if !Self.isProtectedByAge(entry, now: now), entry.at <= maxAgeCutoff {
+                recordPrunedSpending(entry, legacyIDs: legacyIDs)
+            } else {
+                kept.append(entry)
+            }
+        }
+        ledger = kept
+        let limit = max(0, maxEntries)
+        guard ledger.count > limit else { return }
+        let evictable = evictableLedgerIndices(now: now)
+        let dropCount = min(ledger.count - limit, evictable.count)
+        guard dropCount > 0 else { return }
+        let dropped = Set(evictable.prefix(dropCount))
+        for index in dropped { recordPrunedSpending(ledger[index], legacyIDs: legacyIDs) }
+        ledger = ledger.enumerated().compactMap { dropped.contains($0.offset) ? nil : $0.element }
+    }
+
+    /// checkLedgerCapacity verifies one more ledger entry can fit within
+    /// ledgerMaxEntries without evicting protected entries (fail closed before
+    /// spending a popup slot or performing a write).
+    public func checkLedgerCapacity(now: Date) throws(Refusal) {
+        var copy = self
+        try copy.reserveLedgerSlot(now: now)
+    }
+
+    /// compactLegacyEntries drops redundant ledger rows whose planID is already
+    /// permanently recorded in legacySpentIDs when the state exceeds maxEntries
+    /// or maxEncodedBytes (clock-independent and lossless for replay safety).
+    public mutating func compactLegacyEntries(
+        maxEntries: Int = Self.ledgerMaxEntries,
+        maxEncodedBytes: Int = Self.ledgerMaxEncodedBytes
+    ) throws(Refusal) {
+        guard !legacySpentIDs.isEmpty, !ledger.isEmpty else { return }
+        guard let encoded = try? JSONEncoder().encode(self).count else { throw .stateUnsaved }
+        guard ledger.count > maxEntries || encoded > maxEncodedBytes else { return }
+        let legacyIDs = Set(legacySpentIDs)
+        ledger.removeAll { legacyIDs.contains($0.planID) }
+    }
+
+    /// requireWithinPersistenceBounds refuses to save a state that exceeds the
+    /// entry cap or 64 KiB encoded byte limit (used on admission-only updates).
+    public func requireWithinPersistenceBounds(
+        maxEntries: Int = Self.ledgerMaxEntries,
+        maxEncodedBytes: Int = Self.ledgerMaxEncodedBytes
+    ) throws(Refusal) {
+        guard ledger.count <= maxEntries else { throw .stateUnsaved }
+        guard let encoded = try? JSONEncoder().encode(self).count, encoded <= maxEncodedBytes else {
+            throw .stateUnsaved
+        }
+    }
+
+    /// reserveLedgerSlot compacts redundant legacy rows, prunes down to
+    /// ledgerMaxEntries - 1 and enforces the encoded 64 KiB byte budget (minus
+    /// headroom for the incoming entry), or throws .stateUnsaved if protected
+    /// entries or mandatory state fill it.
+    public mutating func reserveLedgerSlot(now: Date) throws(Refusal) {
+        let budget = Self.ledgerMaxEncodedBytes - Self.ledgerEntryHeadroomBytes
+        try compactLegacyEntries(maxEntries: Self.ledgerMaxEntries - 1, maxEncodedBytes: budget)
+        pruneLedger(now: now, maxEntries: Self.ledgerMaxEntries - 1)
+        guard ledger.count < Self.ledgerMaxEntries else { throw .stateUnsaved }
+        guard var encoded = try? JSONEncoder().encode(self).count else { throw .stateUnsaved }
+        while encoded > budget {
+            guard !ledger.isEmpty else { throw .stateUnsaved }
+            let beforeCount = ledger.count
+            let drop = max(1, (encoded - budget + 199) / 200)
+            pruneLedger(now: now, maxEntries: max(0, beforeCount - drop))
+            if ledger.count == beforeCount { throw .stateUnsaved }
+            guard let next = try? JSONEncoder().encode(self).count else { throw .stateUnsaved }
+            encoded = next
+        }
+    }
+
+    /// clockSane reports whether a clock reading is representable and within
+    /// one maximum plan lifetime of reference, guarding against anomalous jumps
+    /// erasing live replay markers during pruning.
+    public static func clockSane(_ now: Date, since reference: Date) -> Bool {
+        guard Policy.checkedNanos(now) != nil else { return false }
+        let delta = now.timeIntervalSince(reference)
+        return delta.isFinite && abs(delta) <= TimeInterval(Policy.maxLifetimeNanos / 1_000_000_000)
+    }
+
+    /// recordBounded enforces uniqueness and ledgerMaxEntries before appending.
+    /// When prune is false (anomalous clock reading), no existing entries are
+    /// evicted.
+    public mutating func recordBounded(_ entry: LedgerEntry, now: Date, prune: Bool = true) throws(Refusal) {
+        guard entry.outcome == "denied" || !used(planID: entry.planID) else {
+            throw .alreadyUsed
+        }
+        if prune {
+            try reserveLedgerSlot(now: now)
+        } else {
+            guard ledger.count < Self.ledgerMaxEntries else { throw .stateUnsaved }
+            let budget = Self.ledgerMaxEncodedBytes - Self.ledgerEntryHeadroomBytes
+            guard let encoded = try? JSONEncoder().encode(self).count, encoded <= budget else {
+                throw .stateUnsaved
+            }
+        }
+        try record(entry)
+    }
+
+    /// settleLedger replaces the matching in_flight entry (by planID and
+    /// sealed digest) in place, preserving ledger count and never moving its
+    /// timestamp backward, or falls back to recordBounded when none matches.
+    public mutating func settleLedger(_ entry: LedgerEntry, now: Date, prune: Bool) throws(Refusal) {
+        if let index = ledger.lastIndex(where: {
+            $0.planID == entry.planID
+                && $0.sealedSHA256Hex == entry.sealedSHA256Hex
+                && $0.outcome == "in_flight"
+        }) {
+            ledger[index] = LedgerEntry(
+                planID: entry.planID,
+                sealedSHA256Hex: ledger[index].sealedSHA256Hex,
+                at: max(ledger[index].at, entry.at),
+                keyClass: entry.keyClass,
+                outcome: entry.outcome,
+                passwordAsPresence: entry.passwordAsPresence
+            )
+            if prune { pruneLedger(now: now) }
+        } else {
+            try recordBounded(entry, now: now, prune: prune)
+        }
+    }
+
+    private mutating func recordPrunedSpending(_ entry: LedgerEntry, legacyIDs: Set<String>) {
+        guard Self.isSpending(entry.outcome), !legacyIDs.contains(entry.planID) else { return }
+        if let existing = prunedSpendingThrough {
+            prunedSpendingThrough = max(existing, entry.at)
+        } else {
+            prunedSpendingThrough = entry.at
+        }
+    }
+
+    private func evictableLedgerIndices(now: Date) -> [Int] {
+        ledger.indices
+            .filter { index in
+                let entry = ledger[index]
+                return !Self.isProtectedByAge(entry, now: now) && entry.outcome != "in_flight"
+            }
+            .sorted { lhs, rhs in
+                let left = ledger[lhs]
+                let right = ledger[rhs]
+                let leftTier = Self.isSpending(left.outcome) ? 1 : 0
+                let rightTier = Self.isSpending(right.outcome) ? 1 : 0
+                if leftTier != rightTier { return leftTier < rightTier }
+                if left.at != right.at { return left.at < right.at }
+                return lhs < rhs
+            }
+    }
+
+    private static func isProtectedByAge(_ entry: LedgerEntry, now: Date) -> Bool {
+        entry.at > now.addingTimeInterval(-Self.ledgerReplayFloor)
+    }
+
+    public static func isSpending(_ outcome: String) -> Bool {
+        outcome != "denied" && outcome != "not_run"
     }
 
     /// admit is the gate every approval session passes first: no kill switch, a

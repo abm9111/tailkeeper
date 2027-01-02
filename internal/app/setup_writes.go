@@ -237,26 +237,28 @@ func ownersLine(tag string, owners []string) string {
 // gives the same answer. Owners that point at each other end the walk, because a tag is
 // reached once. tag:tailkeeper is not in the map.
 func ownedTags(owners map[string][]string) map[string]string {
-	names := make([]string, 0, len(owners))
-	for tag := range owners {
-		names = append(names, tag)
+	children := make(map[string][]string, len(owners))
+	for tag, listed := range owners {
+		if tag == tailkeeperTag {
+			continue
+		}
+		for _, owner := range listed {
+			children[owner] = append(children[owner], tag)
+		}
 	}
-	sort.Strings(names)
 	via := map[string]string{}
 	for frontier := []string{tailkeeperTag}; len(frontier) > 0; {
 		var next []string
-		for _, tag := range names {
-			if _, reached := via[tag]; reached || tag == tailkeeperTag {
-				continue
-			}
-			for _, from := range frontier {
-				if slices.Contains(owners[tag], from) {
-					via[tag] = from
-					next = append(next, tag)
-					break
+		for _, from := range frontier {
+			for _, tag := range children[from] {
+				if _, reached := via[tag]; reached {
+					continue
 				}
+				via[tag] = from
+				next = append(next, tag)
 			}
 		}
+		sort.Strings(next)
 		frontier = next
 	}
 	return via

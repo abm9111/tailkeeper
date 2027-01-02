@@ -54,7 +54,9 @@ case $display in
 *"runtime)"*) ;;
 *) fail "the hardened-runtime flag is missing" ;;
 esac
-if find "$app" -type l -print -quit | grep -q .; then
+symlink=$(find "$app" -type l -print -quit) ||
+	fail "could not inspect the bundle for symlinks"
+if [ -n "$symlink" ]; then
 	fail "the bundle contains a symlink"
 fi
 if [ -e "$app/Contents/Frameworks" ]; then

@@ -541,4 +541,39 @@ final class WindowTests: XCTestCase {
         XCTAssertNil(controller.window, "pre-closed reviewer still created a window")
         XCTAssertEqual(activator.activateCount, 0, "pre-closed reviewer still activated the app")
     }
+
+    @MainActor
+    func testReviewWindowFloatsAndMovesToActiveSpace() async throws {
+        try Self.requireWindowSession()
+        let controller = ReviewWindowController(scheduler: WindowFakeScheduler(), activator: RecordingActivator())
+        let done = XCTestExpectation(description: "review completed")
+        let review = Task {
+            let answer = await controller.review(windowSheet())
+            done.fulfill()
+            return answer
+        }
+        let window = try await waitUntilWindow(controller)
+
+        XCTAssertEqual(window.level, .floating, "the approval popup must float above normal app windows")
+        XCTAssertTrue(
+            window.collectionBehavior.contains(.moveToActiveSpace),
+            "the approval popup must move to the active Space"
+        )
+
+        window.performClose(nil)
+        let wait = await XCTWaiter().fulfillment(of: [done], timeout: 10)
+        guard wait == .completed else {
+            XCTFail("review did not complete after closing window")
+            return
+        }
+        let answer = await review.value
+        XCTAssertEqual(answer, .deny)
+    }
+
+    func testMaximumContentHeightCapsTallDisplays() {
+        XCTAssertEqual(ReviewWindowController.maximumContentHeight(visibleHeight: 720), 480)
+        XCTAssertEqual(ReviewWindowController.maximumContentHeight(visibleHeight: 900), 600)
+        XCTAssertEqual(ReviewWindowController.maximumContentHeight(visibleHeight: 2160), 600)
+        XCTAssertEqual(ReviewWindowController.maximumContentHeight(visibleHeight: nil), 600)
+    }
 }

@@ -134,8 +134,12 @@ final class HelperMainTests: XCTestCase {
 
     /// The minimal menu is installed and approve runs accessory before the
     /// application's run is entered (review 3, I4; review 4, D-I5); settings
-    /// keeps the policy it already had.
+    /// uses regular so it activates cleanly and stays Cmd-Tab reachable.
     func testCompositionInstallsMenuAndPolicyBeforeRun() {
+        let app = NSApplication.shared
+        let before = app.activationPolicy()
+        defer { app.setActivationPolicy(before) }
+
         let log = StepLog()
         let approve = FakeApplication(log: log, watchdog: 5)
         HelperMain.run(arguments: ["approve"], wiring: simpleWiring(log: log), application: approve)
@@ -149,10 +153,9 @@ final class HelperMainTests: XCTestCase {
         )
 
         let settingsLog = StepLog()
-        let before = NSApplication.shared.activationPolicy()
         let settings = FakeApplication(log: settingsLog, watchdog: 5)
         HelperMain.run(arguments: ["settings"], wiring: simpleWiring(log: settingsLog), application: settings)
-        XCTAssertEqual(settings.policyAtEntry, before, "settings changed the activation policy")
+        XCTAssertEqual(settings.policyAtEntry, .regular, "settings did not use the regular activation policy")
         XCTAssertEqual(
             settings.mainMenuItemsAtEntry, 2,
             "the minimal menu was not installed before the application's run"
@@ -163,6 +166,10 @@ final class HelperMainTests: XCTestCase {
     /// launch order begins: a body that starts first is the review 4, D-C1
     /// shape, which in the real process hangs or dies before any window.
     func testCompositionCallsRunExactlyOnce() {
+        let app = NSApplication.shared
+        let before = app.activationPolicy()
+        defer { app.setActivationPolicy(before) }
+
         let log = StepLog()
         let fake = FakeApplication(log: log, watchdog: 5)
         HelperMain.run(arguments: ["settings"], wiring: simpleWiring(log: log), application: fake)

@@ -686,19 +686,61 @@ func (r *Registry) Profile(profile string, enableAlpha bool) ([]Tool, error) {
 	return r.ProfileWith(profile, enableAlpha, true)
 }
 
+// Areas returns every distinct tool area registered, sorted.
+func (r *Registry) Areas() []string {
+	set := map[string]bool{}
+	for _, t := range r.tools {
+		set[t.Meta.Area] = true
+	}
+	out := make([]string, 0, len(set))
+	for a := range set {
+		out = append(out, a)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // ProfileWith returns the tools a profile advertises. writeEnabled says whether
 // the selected context has a write credential: without one, write tools are
 // hidden from MCP (design §7.1). The CLI keeps them and answers
 // credential_class_disabled when one runs.
 func (r *Registry) ProfileWith(profile string, enableAlpha, writeEnabled bool) ([]Tool, error) {
+	return r.ProfileFiltered(profile, enableAlpha, writeEnabled, nil)
+}
+
+// ProfileFiltered returns the tools a profile advertises restricted strictly to
+// the named areas when areas is non-empty. It validates every requested area
+// against the registered areas and rejects empty or duplicate names.
+func (r *Registry) ProfileFiltered(profile string, enableAlpha, writeEnabled bool, areas []string) ([]Tool, error) {
 	switch profile {
 	case "", "reads", "core", "full":
 	default:
 		return nil, tkerr.New(tkerr.Usage, "profile must be reads, core or full", "")
 	}
+	var allowed map[string]bool
+	if len(areas) > 0 {
+		known := r.Areas()
+		knownSet := make(map[string]bool, len(known))
+		for _, k := range known {
+			knownSet[k] = true
+		}
+		allowed = make(map[string]bool, len(areas))
+		for _, a := range areas {
+			if a == "" {
+				return nil, tkerr.New(tkerr.Usage, fmt.Sprintf("area must not be empty; valid areas: %s", strings.Join(known, ", ")), "check --areas or mcp.areas")
+			}
+			if !knownSet[a] {
+				return nil, tkerr.New(tkerr.Usage, fmt.Sprintf("unknown area %q; valid areas: %s", a, strings.Join(known, ", ")), "check --areas or mcp.areas")
+			}
+			if allowed[a] {
+				return nil, tkerr.New(tkerr.Usage, fmt.Sprintf("area %q is listed more than once", a), "check --areas or mcp.areas")
+			}
+			allowed[a] = true
+		}
+	}
 	var out []Tool
 	for _, t := range r.All() {
-		if advertised(t, profile, enableAlpha, writeEnabled) {
+		if advertised(t, profile, enableAlpha, writeEnabled) && (allowed == nil || allowed[t.Meta.Area]) {
 			out = append(out, t)
 		}
 	}

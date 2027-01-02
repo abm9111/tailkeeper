@@ -411,6 +411,108 @@ final class PolicyTests: XCTestCase {
         }
     }
 
+    func testFutureDatedPlanBeyond24hFromNowRefused() {
+        let created = policyBase.addingTimeInterval(40 * 24 * 3600)
+        let plan = policyPlan(
+            tags: ["tag:a"],
+            preImage: ["tag:a"],
+            created: created,
+            lifetime: 24 * 3600,
+            lifetimeNanos: dayNanos
+        )
+        XCTAssertThrowsError(try sessionDecision(
+            plan: plan,
+            facts: policyFacts(tags: ["tag:a"]),
+            touchIDAvailable: true,
+            now: policyBase
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
+        }
+    }
+
+    func testNegativeLifetimeRefused() {
+        let createdNanos = nanos(policyBase.addingTimeInterval(600))
+        let expiresNanos = nanos(policyBase.addingTimeInterval(300))
+        let plan = policyPlan(
+            tags: ["tag:a"],
+            preImage: ["tag:a"],
+            createdNanos: createdNanos,
+            expiresNanos: expiresNanos
+        )
+        XCTAssertThrowsError(try sessionDecision(
+            plan: plan,
+            facts: policyFacts(tags: ["tag:a"]),
+            touchIDAvailable: true,
+            now: policyBase
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
+        }
+    }
+
+    func testRemainingLifetime24hBoundaryAndOverflow() throws {
+        let createdNanos = nanos(policyBase)
+        let exact = policyPlan(
+            tags: ["tag:a"],
+            preImage: ["tag:a"],
+            createdNanos: createdNanos,
+            expiresNanos: createdNanos + dayNanos
+        )
+        let decision = try sessionDecision(
+            plan: exact,
+            facts: policyFacts(tags: ["tag:a"]),
+            touchIDAvailable: true,
+            now: policyBase
+        )
+        XCTAssertEqual(decision.requirement, .either)
+
+        let oneNanoOver = policyPlan(
+            tags: ["tag:a"],
+            preImage: ["tag:a"],
+            createdNanos: createdNanos + 1,
+            expiresNanos: createdNanos + dayNanos + 1
+        )
+        XCTAssertThrowsError(try sessionDecision(
+            plan: oneNanoOver,
+            facts: policyFacts(tags: ["tag:a"]),
+            touchIDAvailable: true,
+            now: policyBase
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
+        }
+
+        let overflowing = policyPlan(
+            tags: ["tag:a"],
+            preImage: ["tag:a"],
+            createdNanos: Int64.max - 10,
+            expiresNanos: Int64.max - 1
+        )
+        XCTAssertThrowsError(try sessionDecision(
+            plan: overflowing,
+            facts: policyFacts(tags: ["tag:a"]),
+            touchIDAvailable: true,
+            now: Date(timeIntervalSince1970: -1_000_000)
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
+        }
+    }
+
+    func testExtremeFutureClockDateRefusesWithoutTrapping() {
+        let plan = policyPlan(
+            tags: ["tag:a"],
+            preImage: ["tag:a"],
+            created: policyBase,
+            lifetime: 600
+        )
+        XCTAssertThrowsError(try sessionDecision(
+            plan: plan,
+            facts: policyFacts(tags: ["tag:a"]),
+            touchIDAvailable: true,
+            now: Date(timeIntervalSince1970: 10_000_000_000)
+        )) { error in
+            XCTAssertEqual(error as? Refusal, .lifetimeTooLong)
+        }
+    }
+
     func testUsesFetchedTagsNotPlanPreImage() throws {
         // Read against the plan's pre-image the change looks like a narrowing:
         // it drops tag:d. The tags fetched now are the real state, and against

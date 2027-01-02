@@ -144,6 +144,15 @@ private final class SettingsWindowRemoveAlert: RemoveConfirming {
 }
 
 @MainActor
+private final class SettingsWindowRecordingActivator: AppActivating {
+    private(set) var activateCount = 0
+
+    func activate() {
+        activateCount += 1
+    }
+}
+
+@MainActor
 private func makeSettingsController(
     trail: SettingsWindowTrail,
     state: HelperState,
@@ -152,7 +161,8 @@ private func makeSettingsController(
     ownerRefuses: Bool = false,
     touchIDUsable: Bool = true,
     loadsFail: Bool = false,
-    loadsFailAfterSave: Bool = false
+    loadsFailAfterSave: Bool = false,
+    activator: any AppActivating = SettingsWindowRecordingActivator()
 ) -> SettingsWindowController {
     let session = SettingsSession(
         owner: SettingsWindowOwner(trail: trail, shouldRefuse: ownerRefuses),
@@ -169,7 +179,7 @@ private func makeSettingsController(
         probeTouchID: { touchIDUsable },
         confirm: { warning in confirm.confirm(warning) }
     )
-    return SettingsWindowController(model: model, removeConfirm: removeAlert)
+    return SettingsWindowController(model: model, removeConfirm: removeAlert, activator: activator)
 }
 
 @MainActor
@@ -478,5 +488,27 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertFalse(controller.stateErrorLabel.isHidden)
         XCTAssertEqual(controller.stateErrorLabel.stringValue, SettingsModel.unreadableLine)
         XCTAssertEqual(controller.model.message, SettingsModel.floorMessage(.everyChange))
+    }
+
+    @MainActor
+    func testShowActivatesAppAndMovesToActiveSpace() async throws {
+        try Self.requireWindowSession()
+        let trail = SettingsWindowTrail()
+        let activator = SettingsWindowRecordingActivator()
+        let controller = makeSettingsController(
+            trail: trail,
+            state: HelperState(),
+            confirm: SettingsWindowConfirm(answer: true, trail: trail),
+            removeAlert: SettingsWindowRemoveAlert(answer: true, trail: trail),
+            activator: activator
+        )
+
+        await controller.show()
+
+        XCTAssertEqual(activator.activateCount, 1, "showing settings must activate the app")
+        XCTAssertTrue(
+            controller.window?.collectionBehavior.contains(.moveToActiveSpace) == true,
+            "the settings window must move to the active Space"
+        )
     }
 }

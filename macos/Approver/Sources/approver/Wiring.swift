@@ -226,7 +226,6 @@ enum Wiring {
         )
         let controller = SettingsWindowController(model: model)
         await controller.show()
-        app.activate()
         await delegate.awaitTermination()
         return Int32(0)
     }
