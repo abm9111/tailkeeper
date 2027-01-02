@@ -39,6 +39,14 @@ func (f *archiveFile) UnmarshalYAML(n *yaml.Node) error {
 // The binary format, as an archive's format or an override for one OS, ships the bare
 // binary and no files at all, so it is refused too.
 func TestEveryArchiveCarriesTheLicences(t *testing.T) {
+	checkEveryArchiveCarries(t, "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES")
+}
+
+// checkEveryArchiveCarries verifies every archive in .goreleaser.yaml packs the
+// named files (all of which must exist in the repository) and never uses the bare
+// binary format.
+func checkEveryArchiveCarries(t *testing.T, required ...string) {
+	t.Helper()
 	data, err := os.ReadFile("../../.goreleaser.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +72,6 @@ func TestEveryArchiveCarriesTheLicences(t *testing.T) {
 	if len(cfg.Archives) == 0 {
 		t.Fatal(".goreleaser.yaml defines no archives")
 	}
-	required := []string{"LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"}
 	for _, name := range required {
 		if _, err := os.Stat("../../" + name); err != nil {
 			t.Errorf("%s is not in the repository: %v", name, err)
@@ -116,4 +123,11 @@ func archiveFilesProblems(id string, files []archiveFile, required []string) []s
 		}
 	}
 	return out
+}
+
+// TestEveryArchiveCarriesTheCLISkill ensures every release archive ships the
+// first-party CLI skill alongside the binary, and that the file exists in the
+// repository.
+func TestEveryArchiveCarriesTheCLISkill(t *testing.T) {
+	checkEveryArchiveCarries(t, "skills/tailkeeper/SKILL.md")
 }
