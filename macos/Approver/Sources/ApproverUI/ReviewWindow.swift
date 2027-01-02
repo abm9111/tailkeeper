@@ -326,6 +326,8 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
         popup.title = ReviewSheet.title
         popup.contentView = container
         popup.delegate = self
+        popup.level = .floating
+        popup.collectionBehavior.insert(.moveToActiveSpace)
         window = popup
         container.layoutSubtreeIfNeeded()
         popup.setContentSize(NSSize(width: 460, height: container.fittingSize.height))
@@ -344,11 +346,15 @@ public final class ReviewWindowController: NSWindowController, NSWindowDelegate,
     }
 
     /// maximumContentHeight is the scroll view's bound: two thirds of the
-    /// main screen's visible frame, so the button row below it stays on
-    /// screen (final F2, M-1). Without a screen the bound is 600 points.
+    /// main screen's visible frame capped at 600 points, so the button row
+    /// stays on screen without creating oversized popups on tall displays.
     static func maximumContentHeight() -> CGFloat {
-        guard let visibleHeight = NSScreen.main?.visibleFrame.height else { return 600 }
-        return visibleHeight * 2.0 / 3.0
+        maximumContentHeight(visibleHeight: NSScreen.main?.visibleFrame.height)
+    }
+
+    nonisolated static func maximumContentHeight(visibleHeight: CGFloat?) -> CGFloat {
+        guard let visibleHeight else { return 600 }
+        return min(visibleHeight * 2.0 / 3.0, 600)
     }
 
     private static func spacer() -> NSView {

@@ -280,6 +280,12 @@ public actor ApprovalSession {
             await persistAdmission(peerEpoch: peerEpoch)
             return .result(Self.refusedResult(.alreadyUsed))
         }
+        do {
+            try helper.requireNotPruned(plan)
+        } catch {
+            await persistAdmission(peerEpoch: peerEpoch)
+            return .result(Self.refusedResult(error))
+        }
         // A plan whose tags are its own pre-image changes nothing: there is no
         // line the sheet could show, so it is refused here, before a token is
         // fetched or a popup slot is spent.
@@ -406,7 +412,9 @@ public actor ApprovalSession {
             try await state.update { fresh in
                 try fresh.admit(peerEpoch: peerEpoch, minimum: securityEpoch)
                 guard !fresh.used(planID: plan.id) else { throw Refusal.alreadyUsed }
+                try fresh.requireNotPruned(plan)
                 try fresh.limits.begin(now: prepared.admitted.now)
+                try fresh.reserveLedgerSlot(now: prepared.admitted.now)
             }
         } catch let refusal as Refusal {
             return .result(Self.refusedResult(refusal))
@@ -484,7 +492,7 @@ public actor ApprovalSession {
                 passwordAsPresence: prepared.passwordAsPresence
             ))
         }
-        guard Policy.nanos(at) < prepared.plan.expiresNanos else {
+        guard let atNanos = Policy.checkedNanos(at), atNanos < prepared.plan.expiresNanos else {
             return .result(Self.refusedResult(.expired))
         }
 
@@ -497,23 +505,16 @@ public actor ApprovalSession {
 
     /// recordDenial writes the deny and starts the silence through one update.
     private func recordDenial(_ prepared: PreparedApproval) async -> ApprovalResult {
-        let at = clock.now()
+        let now = clock.now()
+        let prune = HelperState.clockSane(now, since: prepared.admitted.now)
+        let ledgerAt = prune ? now : prepared.admitted.now
+        let suppressAt = Policy.checkedNanos(now) != nil ? now : prepared.admitted.now
+        let entry = Self.ledgerEntry(plan: prepared.plan, at: ledgerAt, keyClass: Self.requiredKeyClass(prepared.requirement), outcome: "denied", passwordAsPresence: prepared.passwordAsPresence)
         _ = try? await state.update { fresh in
-            try? fresh.record(Self.ledgerEntry(
-                plan: prepared.plan,
-                at: at,
-                keyClass: Self.requiredKeyClass(prepared.requirement),
-                outcome: "denied",
-                passwordAsPresence: prepared.passwordAsPresence
-            ))
-            fresh.limits.end(approved: false, now: at)
+            fresh.limits.end(approved: false, now: suppressAt)
+            try? fresh.recordBounded(entry, now: ledgerAt, prune: prune)
         }
-        return ApprovalResult(
-            outcome: .denied,
-            keyClass: nil,
-            signature: nil,
-            passwordAsPresence: prepared.passwordAsPresence
-        )
+        return ApprovalResult(outcome: .denied, keyClass: nil, signature: nil, passwordAsPresence: prepared.passwordAsPresence)
     }
 
     /// signStage signs the exact message the flag lives in. A signature that
@@ -558,7 +559,9 @@ public actor ApprovalSession {
             )
         }
         guard PlanParser.projection(current.currentTags) == plan.step.precondition else {
-            await recordLedger(approved, outcome: "precondition_failed")
+            if let refusal = await recordLedger(approved, outcome: "precondition_failed") {
+                return Self.refusedResult(refusal)
+            }
             return signed.result(.preconditionFailed)
         }
 
@@ -598,21 +601,34 @@ public actor ApprovalSession {
     private func postWrite(_ signed: SignedApproval, writeToken: String) async -> ApprovalResult {
         let approved = signed.approved
         let plan = approved.plan
+        let now = clock.now()
+        guard let nowNanos = Policy.checkedNanos(now), nowNanos < plan.expiresNanos else {
+            return Self.refusedResult(.expired)
+        }
+        let prune = HelperState.clockSane(now, since: approved.prepared.admitted.now)
+        let at = prune ? now : approved.prepared.admitted.now
+        let entryAt = max(at, approved.prepared.admitted.now)
+        let entry = Self.ledgerEntry(plan: plan, at: entryAt, keyClass: approved.keyClass, outcome: "in_flight", passwordAsPresence: approved.passwordAsPresence)
         do {
             try await state.update { fresh in
                 try fresh.requireDecisionStands(approved.prepared.basis)
-                try fresh.record(Self.ledgerEntry(
-                    plan: plan,
-                    at: approved.at,
-                    keyClass: approved.keyClass,
-                    outcome: "in_flight",
-                    passwordAsPresence: approved.passwordAsPresence
-                ))
+                try fresh.requireNotPruned(plan)
+                try fresh.recordBounded(entry, now: at, prune: prune)
             }
         } catch let refusal as Refusal {
             return Self.refusedResult(refusal)
         } catch {
             return Self.refusedResult(.stateUnsaved)
+        }
+
+        let postCheck = clock.now()
+        guard let postNanos = Policy.checkedNanos(postCheck), postNanos < plan.expiresNanos else {
+            let settled = await settle(
+                plan: plan, keyClass: approved.keyClass, signature: signed.signature,
+                passwordAsPresence: approved.passwordAsPresence, admittedNow: approved.prepared.admitted.now,
+                outcome: .refused(.expired), ledger: "not_run", at: postCheck
+            )
+            return Self.refusedResult(settled.outcome == .refused(.expired) ? .expired : .stateUnsaved)
         }
 
         do {
@@ -641,91 +657,62 @@ public actor ApprovalSession {
     }
 
     /// recordLedger appends one outcome entry through an update.
-    private func recordLedger(_ approved: ApprovedApproval, outcome: String) async {
-        _ = try? await state.update { fresh in
-            try? fresh.record(Self.ledgerEntry(
-                plan: approved.plan,
-                at: approved.at,
-                keyClass: approved.keyClass,
-                outcome: outcome,
-                passwordAsPresence: approved.passwordAsPresence
-            ))
+    @discardableResult
+    private func recordLedger(_ approved: ApprovedApproval, outcome: String) async -> Refusal? {
+        let now = clock.now()
+        let prune = HelperState.clockSane(now, since: approved.prepared.admitted.now)
+        let at = prune ? now : approved.prepared.admitted.now
+        let entryAt = HelperState.isSpending(outcome) ? max(at, approved.prepared.admitted.now) : at
+        let entry = Self.ledgerEntry(plan: approved.plan, at: entryAt, keyClass: approved.keyClass, outcome: outcome, passwordAsPresence: approved.passwordAsPresence)
+        do {
+            try await state.update { fresh in try fresh.recordBounded(entry, now: at, prune: prune) }
+            return nil
+        } catch let refusal as Refusal {
+            return refusal
+        } catch {
+            return .stateUnsaved
         }
     }
 
     /// settle is the short form of the settle below, for a signed approval.
     private func settle(_ signed: SignedApproval, outcome: Outcome, ledger: String) async -> ApprovalResult {
         await settle(
-            plan: signed.approved.plan,
-            keyClass: signed.approved.keyClass,
-            signature: signed.signature,
-            passwordAsPresence: signed.approved.passwordAsPresence,
-            outcome: outcome,
-            ledger: ledger,
-            at: clock.now()
+            plan: signed.approved.plan, keyClass: signed.approved.keyClass, signature: signed.signature,
+            passwordAsPresence: signed.approved.passwordAsPresence, admittedNow: signed.approved.prepared.admitted.now,
+            outcome: outcome, ledger: ledger, at: clock.now()
         )
     }
 
-    /// persistAdmission raises the recorded epoch through one update.
+    /// persistAdmission raises the recorded epoch through one update,
+    /// compacts redundant legacy rows, and aborts before writing if oversized.
     private func persistAdmission(peerEpoch: Int) async {
         _ = try? await state.update { fresh in
             try fresh.admit(peerEpoch: peerEpoch, minimum: securityEpoch)
+            try fresh.compactLegacyEntries()
+            try fresh.requireWithinPersistenceBounds()
         }
     }
 
     /// settle replaces the in-flight entry with the outcome and releases the
     /// popup slot; a late failed save makes the outcome unknown.
     private func settle(
-        plan: SealedPlan,
-        keyClass: KeyClass,
-        signature: [UInt8],
-        passwordAsPresence: Bool,
-        outcome: Outcome,
-        ledger outcomeText: String,
-        at: Date
+        plan: SealedPlan, keyClass: KeyClass, signature: [UInt8], passwordAsPresence: Bool,
+        admittedNow: Date, outcome: Outcome, ledger outcomeText: String, at: Date
     ) async -> ApprovalResult {
+        let prune = HelperState.clockSane(at, since: admittedNow)
+        let effectiveAt = prune ? at : admittedNow
+        let entryAt = max(effectiveAt, admittedNow)
+        let entry = Self.ledgerEntry(plan: plan, at: entryAt, keyClass: keyClass, outcome: outcomeText, passwordAsPresence: passwordAsPresence)
         var saved = true
         do {
             try await state.update { fresh in
-                if let index = fresh.ledger.lastIndex(where: {
-                    $0.planID == plan.id && $0.outcome == "in_flight"
-                }) {
-                    fresh.ledger[index] = LedgerEntry(
-                        planID: plan.id,
-                        sealedSHA256Hex: fresh.ledger[index].sealedSHA256Hex,
-                        at: at,
-                        keyClass: keyClass,
-                        outcome: outcomeText,
-                        passwordAsPresence: passwordAsPresence
-                    )
-                } else {
-                    try? fresh.record(Self.ledgerEntry(
-                        plan: plan,
-                        at: at,
-                        keyClass: keyClass,
-                        outcome: outcomeText,
-                        passwordAsPresence: passwordAsPresence
-                    ))
-                }
-                fresh.limits.end(approved: true, now: at)
+                try fresh.settleLedger(entry, now: effectiveAt, prune: prune)
+                fresh.limits.end(approved: true, now: effectiveAt)
             }
         } catch {
             saved = false
         }
-        guard saved else {
-            return ApprovalResult(
-                outcome: .outcomeUnknown,
-                keyClass: keyClass,
-                signature: signature,
-                passwordAsPresence: passwordAsPresence
-            )
-        }
-        return ApprovalResult(
-            outcome: outcome,
-            keyClass: keyClass,
-            signature: signature,
-            passwordAsPresence: passwordAsPresence
-        )
+        return ApprovalResult(outcome: saved ? outcome : .outcomeUnknown, keyClass: keyClass, signature: signature, passwordAsPresence: passwordAsPresence)
     }
 
     private static func ledgerEntry(

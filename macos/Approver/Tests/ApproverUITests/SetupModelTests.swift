@@ -472,10 +472,10 @@ final class SetupModelTests: XCTestCase {
         }
     }
 
-    /// A second setUp while the first is still inside the session meets the
-    /// in-progress refusal, and it finishes the second run (review 2, M2).
-    /// The first run is parked in the transport's gate before the second one
-    /// starts, so the in-progress flag is already set.
+    /// A second model calling setUp() while the first model is still inside
+    /// the session meets the session's in-progress refusal and finishes only
+    /// itself; the owning model keeps running and finishes cleanly with no
+    /// stale refusal.
     @MainActor
     func testConcurrentSetUpRefusesInProgressAndFinishes() async {
         let pasteboard = RecordingPasteboard()
@@ -490,28 +490,63 @@ final class SetupModelTests: XCTestCase {
             state: SetupUIState(fault: .none, configured: false),
             tailscale: TailscaleClient(transport: http)
         )
-        let model = SetupModel(
-            session: session,
-            body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
-            pasteboard: pasteboard
-        )
-        model.clientID = setupUIClientID
-        model.secret = setupUIPasteSecret
+        let body = SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID)
+        let model1 = SetupModel(session: session, body: body, pasteboard: pasteboard)
+        model1.clientID = setupUIClientID
+        model1.secret = setupUIPasteSecret
+        let model2 = SetupModel(session: session, body: body, pasteboard: pasteboard)
+        model2.clientID = setupUIClientID
+        model2.secret = setupUIPasteSecret
 
-        let first = Task { await model.setUp() }
-        while !(await http.sawProbe()) {
+        let firstDone = XCTestExpectation(description: "first setup finished")
+        let firstFlag = SetupCloseFlag()
+        let first = Task {
+            await model1.setUp()
+            firstFlag.markReturned()
+            firstDone.fulfill()
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while !(await http.sawProbe()), Date() < deadline {
             await Task.yield()
         }
-        await model.setUp()
+        let sawProbe = await http.sawProbe()
+        guard sawProbe else {
+            XCTFail("first setup run never reached the transport probe")
+            await gate.release()
+            return
+        }
+        let secondDone = XCTestExpectation(description: "second setup finished")
+        let secondFlag = SetupCloseFlag()
+        let second = Task {
+            await model2.setUp()
+            secondFlag.markReturned()
+            secondDone.fulfill()
+        }
+        let secondWait = await XCTWaiter().fulfillment(of: [secondDone], timeout: 10)
+        guard secondWait == .completed, secondFlag.didReturn() else {
+            XCTFail("second setup run hung instead of returning inProgress")
+            await gate.release()
+            return
+        }
+        await second.value
 
-        XCTAssertEqual(model.refusal, .inProgress, "the second run refuses while the first is inside the session")
-        XCTAssertTrue(model.finished, "the in-progress refusal finishes the second run")
+        XCTAssertEqual(model2.refusal, .inProgress, "the second model refuses while the first is inside the session")
+        XCTAssertTrue(model2.finished, "the in-progress refusal finishes the second model")
+        XCTAssertFalse(model1.finished, "the second model finished the owning model early")
+        XCTAssertEqual(model1.clientID, setupUIClientID, "the second model cleared the owning model's clientID")
+        XCTAssertEqual(model1.secret, setupUIPasteSecret, "the second model cleared the owning model's secret")
 
         await gate.release()
+        let firstWait = await XCTWaiter().fulfillment(of: [firstDone], timeout: 10)
+        guard firstWait == .completed, firstFlag.didReturn() else {
+            XCTFail("first setup run hung after releasing probe gate")
+            return
+        }
         await first.value
-        XCTAssertFalse(model.publicKeys.isEmpty, "the first run still succeeds and returns its keys")
-        XCTAssertEqual(model.message, SetupModel.successMessage, "the first run reports success")
-        XCTAssertTrue(model.finished)
+        XCTAssertNil(model1.refusal, "the owning model kept a stale refusal after succeeding")
+        XCTAssertFalse(model1.publicKeys.isEmpty, "the first run still succeeds and returns its keys")
+        XCTAssertEqual(model1.message, SetupModel.successMessage, "the first run reports success")
+        XCTAssertTrue(model1.finished)
     }
 
     @MainActor
@@ -645,7 +680,7 @@ final class SetupModelTests: XCTestCase {
             closeReturned.fulfill()
         }
         await fulfillment(of: [closeReturned], timeout: 10)
-        guard await closeFlag.didReturn() else {
+        guard closeFlag.didReturn() else {
             XCTFail("the window close hung instead of finishing the run")
             return
         }
@@ -751,5 +786,249 @@ final class SetupModelTests: XCTestCase {
         XCTAssertTrue(model.finished, "storeFailed is not recoverable; the run must finish")
         XCTAssertEqual(model.clientID, "", "the pasted client ID outlived the failed run")
         XCTAssertEqual(model.secret, "", "the pasted secret outlived the failed run")
+    }
+
+    @MainActor
+    func testWindowClosedCancelsAndAwaitsConcurrentDirectSetUpRuns() async {
+        let pasteboard = RecordingPasteboard()
+        let sheet = CancellableSheetGate()
+        let writer = SetupUIWriter(fault: .none)
+        let keyMaker = SetupUIKeyMaker(fault: .none)
+        let state = SetupUIState(fault: .none, configured: false)
+        let session = SetupSession(
+            owner: SetupUIOwner(fault: .none),
+            auth: SetupUIAuthenticator(setupFault: .none, sheet: sheet),
+            signer: SetupUISigner(fault: .none),
+            keys: keyMaker,
+            secrets: writer,
+            state: state,
+            tailscale: TailscaleClient(transport: SetupUIHTTP(fault: .none))
+        )
+        let model = SetupModel(
+            session: session,
+            body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
+            pasteboard: pasteboard
+        )
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+
+        let firstDone = XCTestExpectation(description: "first direct setUp completed")
+        let firstFlag = SetupCloseFlag()
+        let first = Task {
+            await model.setUp()
+            firstFlag.markReturned()
+            firstDone.fulfill()
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while await sheet.holdCount < 1, Date() < deadline {
+            await Task.yield()
+        }
+        let holdCount = await sheet.holdCount
+        guard holdCount >= 1 else {
+            XCTFail("first run never reached the test-approval sheet")
+            await sheet.release()
+            return
+        }
+        // A second direct setUp() on the same model is a safe no-op while the
+        // first owns runs, so it neither sets .inProgress nor finishes early.
+        let secondDone = XCTestExpectation(description: "second direct setUp completed")
+        let secondFlag = SetupCloseFlag()
+        let second = Task {
+            await model.setUp()
+            secondFlag.markReturned()
+            secondDone.fulfill()
+        }
+        let secondWait = await XCTWaiter().fulfillment(of: [secondDone], timeout: 10)
+        guard secondWait == .completed, secondFlag.didReturn() else {
+            XCTFail("second direct setUp hung instead of returning immediately")
+            await sheet.release()
+            return
+        }
+        await second.value
+        XCTAssertFalse(model.finished)
+        XCTAssertNil(model.refusal)
+        XCTAssertEqual(model.clientID, setupUIClientID)
+        XCTAssertEqual(model.secret, setupUIPasteSecret)
+
+        let closeFlag = SetupCloseFlag()
+        let closeDone = XCTestExpectation(description: "windowClosed completed")
+        let close = Task {
+            await model.windowClosed()
+            closeFlag.markReturned()
+            closeDone.fulfill()
+        }
+        let closeWait = await XCTWaiter().fulfillment(of: [closeDone, firstDone], timeout: 10)
+        guard closeWait == .completed, closeFlag.didReturn(), firstFlag.didReturn() else {
+            XCTFail("windowClosed or first run hung instead of completing")
+            await sheet.release()
+            return
+        }
+        await close.value
+        await first.value
+
+        let removed = await writer.removed
+        XCTAssertEqual(removed, [setupUITailnetID], "windowClosed returned before the first run undid its secret")
+        XCTAssertEqual(keyMaker.deletions, 1, "windowClosed returned before the first run deleted its keys")
+        XCTAssertEqual(model.refusal, .cancelled)
+        XCTAssertTrue(model.finished)
+    }
+
+    /// Overlapping close/cancel calls must both wait for any in-flight run's
+    /// undo: a second windowClosed() arriving while the first is awaiting undo
+    /// must not see runs empty and mark finished before the undo completes.
+    @MainActor
+    func testOverlappingWindowClosedCallsBothAwaitInFlightUndo() async {
+        let pasteboard = RecordingPasteboard()
+        let sheet = CancellableSheetGate()
+        let writer = GatedRemovalWriter()
+        let keyMaker = SetupUIKeyMaker(fault: .none)
+        let state = SetupUIState(fault: .none, configured: false)
+        let session = SetupSession(
+            owner: SetupUIOwner(fault: .none),
+            auth: SetupUIAuthenticator(setupFault: .none, sheet: sheet),
+            signer: SetupUISigner(fault: .none),
+            keys: keyMaker,
+            secrets: writer,
+            state: state,
+            tailscale: TailscaleClient(transport: SetupUIHTTP(fault: .none))
+        )
+        let model = SetupModel(
+            session: session,
+            body: SetupBody(epoch: securityEpoch, tags: ["tag:tailkeeper"], tailnetID: setupUITailnetID),
+            pasteboard: pasteboard
+        )
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+
+        let runDone = XCTestExpectation(description: "setup run completed")
+        let runFlag = SetupCloseFlag()
+        let run = Task {
+            await model.setUp()
+            runFlag.markReturned()
+            runDone.fulfill()
+        }
+        let sheetDeadline = Date().addingTimeInterval(5)
+        while await sheet.holdCount < 1, Date() < sheetDeadline {
+            await Task.yield()
+        }
+        let holdCount = await sheet.holdCount
+        guard holdCount >= 1 else {
+            XCTFail("setup run never reached the test-approval sheet")
+            await sheet.release()
+            await writer.releaseRemove()
+            return
+        }
+
+        let firstFlag = SetupCloseFlag()
+        let firstReturned = XCTestExpectation(description: "first windowClosed returned")
+        let firstClose = Task {
+            await model.windowClosed()
+            firstFlag.markReturned()
+            firstReturned.fulfill()
+        }
+        let undoDeadline = Date().addingTimeInterval(5)
+        while !(await writer.enteredRemove), Date() < undoDeadline {
+            await Task.yield()
+        }
+        let didEnterRemove = await writer.enteredRemove
+        guard didEnterRemove else {
+            XCTFail("first windowClosed never entered secret removal undo")
+            await sheet.release()
+            await writer.releaseRemove()
+            return
+        }
+
+        let secondStarted = SetupCloseFlag()
+        let secondFlag = SetupCloseFlag()
+        let secondReturned = XCTestExpectation(description: "second windowClosed returned")
+        let secondClose = Task {
+            secondStarted.markReturned()
+            await model.windowClosed()
+            secondFlag.markReturned()
+            secondReturned.fulfill()
+        }
+        let startDeadline = Date().addingTimeInterval(5)
+        while !secondStarted.didReturn(), Date() < startDeadline {
+            await Task.yield()
+        }
+        guard secondStarted.didReturn() else {
+            XCTFail("second windowClosed task never started")
+            await sheet.release()
+            await writer.releaseRemove()
+            return
+        }
+        // Give the second close one turn to hit await task.value while undo is held.
+        await Task.yield()
+        XCTAssertFalse(firstFlag.didReturn(), "first windowClosed returned while undo was still in flight")
+        XCTAssertFalse(secondFlag.didReturn(), "second windowClosed returned while undo was still in flight")
+        XCTAssertFalse(model.finished, "overlapping windowClosed marked finished while undo was still in flight")
+
+        await writer.releaseRemove()
+        let waitResult = await XCTWaiter().fulfillment(of: [firstReturned, secondReturned, runDone], timeout: 10)
+        guard waitResult == .completed, firstFlag.didReturn(), secondFlag.didReturn(), runFlag.didReturn() else {
+            XCTFail("overlapping windowClosed calls or setup run hung after releasing undo")
+            return
+        }
+        await firstClose.value
+        await secondClose.value
+        await run.value
+
+        let removed = await writer.removed
+        XCTAssertEqual(removed, [setupUITailnetID])
+        XCTAssertEqual(keyMaker.deletions, 1)
+        XCTAssertTrue(model.finished)
+        XCTAssertEqual(model.refusal, .cancelled)
+    }
+
+    @MainActor
+    func testImmediateRetryTriggeredFromRecoverableRefusalOnChangeSucceeds() async {
+        let pasteboard = RecordingPasteboard()
+        let model = makeRetryModel(pasteboard: pasteboard)
+        model.clientID = setupUIClientID
+        model.secret = setupUIPasteSecret
+        let retryDone = XCTestExpectation(description: "immediate retry finished")
+        let retryFlag = SetupCloseFlag()
+        var triggeredRetry = false
+        model.onChange = { [weak model] in
+            guard let model, !triggeredRetry, model.refusal == .tokenFailed else { return }
+            triggeredRetry = true
+            Task {
+                await model.setUp()
+                retryFlag.markReturned()
+                retryDone.fulfill()
+            }
+        }
+
+        await model.setUp()
+        let wait = await XCTWaiter().fulfillment(of: [retryDone], timeout: 10)
+        guard wait == .completed, retryFlag.didReturn() else {
+            XCTFail("immediate retry from onChange was dropped or hung")
+            return
+        }
+        XCTAssertTrue(triggeredRetry)
+        XCTAssertTrue(model.finished)
+        XCTAssertNil(model.refusal)
+        XCTAssertEqual(model.message, SetupModel.successMessage)
+        XCTAssertFalse(model.publicKeys.isEmpty)
+    }
+}
+
+/// A SecretWriter that pauses inside remove(tailnetID:) until released, so a
+/// test can overlap a second windowClosed() while undo is actively running.
+private actor GatedRemovalWriter: SecretWriter {
+    private let gate = SetupUIGate()
+    private(set) var enteredRemove = false
+    private(set) var removed: [String] = []
+
+    func store(tailnetID: String, clientID: String, secret: String) async throws {}
+
+    func remove(tailnetID: String) async throws {
+        enteredRemove = true
+        await gate.hold()
+        removed.append(tailnetID)
+    }
+
+    func releaseRemove() async {
+        await gate.release()
     }
 }

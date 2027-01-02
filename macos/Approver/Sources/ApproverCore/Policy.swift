@@ -109,10 +109,14 @@ public enum Policy {
         now: Date
     ) throws(Refusal) -> Decision {
         // Checked: both timestamps parse within Int64 nanoseconds, but their
-        // difference need not; an overflow is a lifetime too long, not a trap.
+        // difference need not; an overflow, a negative lifetime, an unrepresentable
+        // clock date, or an expiry more than 24 h past now is a lifetime too long.
         let (lifetime, overflow) = plan.expiresNanos.subtractingReportingOverflow(plan.createdNanos)
-        guard !overflow, lifetime <= maxLifetimeNanos else { throw .lifetimeTooLong }
-        guard nanos(now) < plan.expiresNanos else { throw .expired }
+        guard !overflow, lifetime >= 0, lifetime <= maxLifetimeNanos else { throw .lifetimeTooLong }
+        guard let nowNanos = checkedNanos(now) else { throw .lifetimeTooLong }
+        guard nowNanos < plan.expiresNanos else { throw .expired }
+        let (remaining, remOverflow) = plan.expiresNanos.subtractingReportingOverflow(nowNanos)
+        guard !remOverflow, remaining <= maxLifetimeNanos else { throw .lifetimeTooLong }
         guard PlanParser.projection(facts.currentTags) == plan.step.precondition else {
             throw .preconditionDrift
         }
@@ -200,6 +204,22 @@ public enum Policy {
         let seconds = date.timeIntervalSince1970
         let whole = Int64(seconds.rounded(.down))
         return whole * 1_000_000_000 + Int64(((seconds - Double(whole)) * 1_000_000_000).rounded())
+    }
+
+    /// checkedNanos returns nil instead of trapping on non-finite or out-of-range
+    /// clock readings whose nanosecond timestamp does not fit in Int64.
+    public static func checkedNanos(_ date: Date) -> Int64? {
+        let seconds = date.timeIntervalSince1970
+        guard seconds.isFinite else { return nil }
+        let floored = seconds.rounded(.down)
+        guard let whole = Int64(exactly: floored) else { return nil }
+        let (wholeNanos, mulOverflow) = whole.multipliedReportingOverflow(by: 1_000_000_000)
+        guard !mulOverflow else { return nil }
+        let frac = ((seconds - floored) * 1_000_000_000).rounded()
+        guard let fracNanos = Int64(exactly: frac) else { return nil }
+        let (total, addOverflow) = wholeNanos.addingReportingOverflow(fracNanos)
+        guard !addOverflow else { return nil }
+        return total
     }
 }
 

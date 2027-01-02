@@ -211,6 +211,8 @@ public enum EpochMigration {
         merged.highestEpoch = max(current.highestEpoch, old.highestEpoch)
         merged.limits = current.limits.merged(with: old.limits)
         merged.tierFloor = TierFloor.stricter(current.tierFloor, old.tierFloor)
+        merged.legacySpentIDs = Array(Set(current.legacySpentIDs).union(old.legacySpentIDs)).sorted()
+        merged.prunedSpendingThrough = laterDate(current.prunedSpendingThrough, old.prunedSpendingThrough)
         let data: Data
         do {
             data = try JSONEncoder().encode(merged)
@@ -224,6 +226,15 @@ public enum EpochMigration {
             group: group,
             data: data
         )
+    }
+
+    private static func laterDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
+        switch (lhs, rhs) {
+        case let (first?, second?): return max(first, second)
+        case let (first?, nil): return first
+        case let (nil, second?): return second
+        case (nil, nil): return nil
+        }
     }
 
     /// finality ranks a ledger outcome by how finished the plan is: a plan
@@ -244,6 +255,34 @@ public enum EpochMigration {
         }
     }
 
+    /// combineEntries selects the higher-finality entry (tie-breaking per
+    /// preferIncomingOnTie) and, for spending winners, retains the newest
+    /// spending timestamp across both entries so merging never weakens replay
+    /// protection by discarding a newer spending timestamp.
+    private static func combineEntries(
+        kept: LedgerEntry,
+        incoming: LedgerEntry,
+        preferIncomingOnTie: Bool
+    ) -> LedgerEntry {
+        let keptRank = finality(of: kept.outcome)
+        let incomingRank = finality(of: incoming.outcome)
+        let winner = (preferIncomingOnTie ? incomingRank >= keptRank : incomingRank > keptRank) ? incoming : kept
+        guard HelperState.isSpending(winner.outcome) else { return winner }
+        let newestAt = [kept, incoming]
+            .filter { HelperState.isSpending($0.outcome) }
+            .map(\.at)
+            .max() ?? winner.at
+        guard newestAt > winner.at else { return winner }
+        return LedgerEntry(
+            planID: winner.planID,
+            sealedSHA256Hex: winner.sealedSHA256Hex,
+            at: newestAt,
+            keyClass: winner.keyClass,
+            outcome: winner.outcome,
+            passwordAsPresence: winner.passwordAsPresence
+        )
+    }
+
     /// reduceLedger collapses one ledger to its most final entry per plan ID
     /// in first-seen order; at equal finality within the same ledger, the
     /// later entry wins because it was appended later.
@@ -252,9 +291,7 @@ public enum EpochMigration {
         var order: [String] = []
         for entry in entries {
             if let kept = byPlan[entry.planID] {
-                if finality(of: entry.outcome) >= finality(of: kept.outcome) {
-                    byPlan[entry.planID] = entry
-                }
+                byPlan[entry.planID] = combineEntries(kept: kept, incoming: entry, preferIncomingOnTie: true)
             } else {
                 order.append(entry.planID)
                 byPlan[entry.planID] = entry
@@ -278,9 +315,7 @@ public enum EpochMigration {
         for planID in reducedPrevious.order {
             guard let entry = reducedPrevious.byPlan[planID] else { continue }
             if let kept = byPlan[planID] {
-                if finality(of: entry.outcome) > finality(of: kept.outcome) {
-                    byPlan[planID] = entry
-                }
+                byPlan[planID] = combineEntries(kept: kept, incoming: entry, preferIncomingOnTie: false)
             } else {
                 order.append(planID)
                 byPlan[planID] = entry
